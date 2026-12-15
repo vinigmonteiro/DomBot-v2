@@ -49,6 +49,23 @@ def _format_brasilia(value, fmt="%d/%m/%Y %H:%M:%S"):
         return str(value)
 
 
+def _age_label(value):
+    """Return elapsed age for a source snapshot without assuming server timezone."""
+    try:
+        from datetime import timezone
+        stamp = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        seconds = max(0, int((datetime.now(timezone.utc) - stamp.astimezone(timezone.utc)).total_seconds()))
+        if seconds < 60:
+            return f"há {seconds}s"
+        if seconds < 3600:
+            return f"há {seconds // 60} min"
+        return f"há {seconds // 3600}h {(seconds % 3600) // 60}min"
+    except Exception:
+        return "idade indisponível"
+
+
 def _entry_state(result):
     """Return a transparent state without changing any strategy eligibility rule."""
     if result.get("eligible") and int(result.get("score", 0)) >= 75:
@@ -344,16 +361,29 @@ async def macro(u, c):
     if not await guard(u):
         return
     from .macro import collect
-    from .store import record_macro_events
+    from .store import record_macro_events, put
     try:
         data = collect(force=True)
         record_macro_events(data.get("items", []))
+        # Mantém o resumo persistido nas chaves já existentes, sem alterar o esquema do banco.
+        for key, value in {
+            "macro_last_checked_at": data.get("checked_at", ""),
+            "macro_risk_state": data.get("risk_state", "INDEFINIDO"),
+            "macro_risk_multiplier": data.get("risk_multiplier", 0.0),
+            "macro_sources_status": f"{data.get('sources_ok', 0)}/{data.get('sources_total', 5)}",
+            "macro_status": data.get("status", "INDEFINIDO"),
+            "macro_last_error": " | ".join(data.get("errors", []))[:1000],
+        }.items():
+            put(key, value)
         lines = [
             "🌐 INTELIGÊNCIA MACROECONÔMICA E GEOPOLÍTICA",
             f"Estado: {data.get('risk_state', 'INDEFINIDO')} | coleta: {_format_brasilia(data.get('checked_at'))} (Brasília)",
             f"Fontes disponíveis: {data.get('sources_ok', 0)}/{data.get('sources_total', 5)} | status: {data.get('status', 'INDEFINIDO')}",
             f"Eventos de risco alto: {data.get('high_count', 0)} | moderado: {data.get('moderate_count', 0)}",
             f"Multiplicador de risco: {float(data.get('risk_multiplier', 1.0)):.2f}x (somente reduz o risco-base; nunca aumenta)",
+            "\nEstado individual das fontes:",
+            *[f"• {name}: {info.get('status', 'INDEFINIDO')} | consulta {_format_brasilia(info.get('checked_at'))} ({_age_label(info.get('checked_at'))}) | itens {info.get('items', 0)}"
+              for name, info in data.get('source_status', {}).items()],
             "\nFontes: Federal Reserve, BLS, BEA e GDELT.",
             "ℹ️ Notícias e indicadores são contexto; não comprovam causalidade nem geram sinais de compra.",
         ]
@@ -625,6 +655,17 @@ async def saude(u, c):
     macro_error = get("macro_last_error")
     if macro_error:
         lines.append(f"⚠️ Último detalhe de falha macro: {macro_error}")
+    try:
+        from .macro import last_snapshot
+        source_snapshot = (last_snapshot() or {}).get("source_status", {})
+        if source_snapshot:
+            lines.append("📡 Estado individual das fontes macro (snapshot em memória da coleta mais recente):")
+            for source_name, info in source_snapshot.items():
+                lines.append(f"• {source_name}: {info.get('status', 'INDEFINIDO')} | consulta {_format_brasilia(info.get('checked_at'))} ({_age_label(info.get('checked_at'))}) | itens {info.get('items', 0)}" + (f" | timeout {info['timeout_seconds'].get('read')}s leitura" if info.get("timeout_seconds") else ""))
+        else:
+            lines.append("ℹ️ Detalhe individual das fontes macro será exibido após a próxima coleta; resumo persistido acima não dispara consulta.")
+    except Exception:
+        lines.append("⚠️ Estado individual das fontes macro indisponível nesta sessão.")
     latest_snapshot = score_history(None, 1)
     snapshot_stamp = _format_brasilia(latest_snapshot[0]["ts"]) if latest_snapshot else "nenhum"
     last_cycle_raw = get("last_cycle_at")

@@ -1,6 +1,10 @@
 # DomBot Intelligence
 Telegram-based autonomous paper-trading research bot for SOL, HYPE and BTC.
 
+## Versão 2.6.3 — Macro Reliability (PAPER)
+
+A 2.6.3 corrige a tolerância a observações ausentes do BLS, aplica retry controlado e cache em memória com idade explícita para dados BEA, expõe o timeout efetivo do GDELT (mínimo de 15s), sincroniza o snapshot macro em memória entre `/macro` e `/saude`, sem alterar o esquema do SQLite e evita reapresentar releases FED antigos como notícias recentes. A formatação de `/comandos` e todas as regras de estratégia permanecem inalteradas. Consulte `RELEASE_NOTES_2.6.3.md`.
+
 ## Start
 1. Copy `.env.example` to `.env`.
 2. Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USER_IDS`.

@@ -126,3 +126,102 @@ class MacroClassificationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class MacroReliability263Tests(unittest.TestCase):
+    def test_bls_dash_values_are_skipped_without_discarding_valid_series(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        payload = {"status": "REQUEST_SUCCEEDED", "Results": {"series": [
+            {"seriesID": "LNS14000000", "data": [
+                {"year": "2026", "period": "M10", "value": "4.1"},
+                {"year": "2026", "period": "M11", "value": "-"}]},
+            {"seriesID": "CES0000000001", "data": [
+                {"year": "2026", "period": "M11", "value": "158000"}]},
+        ]}}
+        response = type("Response", (), {"raise_for_status": lambda self: None,
+                                         "json": lambda self: payload})()
+        with patch.object(macro.requests, "post", return_value=response):
+            items = macro._bls_latest()
+        self.assertEqual(len(items), 2)
+        self.assertIn("4.1", items[0]["title"])
+        self.assertIn("158000", items[1]["title"])
+
+    def test_bea_retries_503_and_masks_key_in_terminal_error(self):
+        from unittest.mock import patch
+        import requests
+        import app.macro as macro
+        class Response:
+            status_code = 503
+            headers = {}
+            def raise_for_status(self):
+                error = requests.HTTPError("503 Server Error")
+                error.response = self
+                raise error
+        with patch.object(macro, "BEA_API_KEY", "secret-key"), \
+             patch.object(macro.requests, "get", return_value=Response()) as get_call, \
+             patch.object(macro.time, "sleep") as sleeper:
+            with self.assertRaisesRegex(RuntimeError, "BEA HTTP 503") as caught:
+                macro._bea_api_request("NIUnderlyingDetail", "U20304", "M", (2025, 2026))
+        self.assertEqual(get_call.call_count, 3)
+        self.assertEqual(sleeper.call_count, 2)
+        self.assertNotIn("secret-key", str(caught.exception))
+
+    def test_gdelt_timeout_can_only_be_configured_at_or_above_15_seconds(self):
+        import app.macro as macro
+        self.assertGreaterEqual(macro.GDELT_READ_TIMEOUT_SECONDS, 15)
+
+    def test_macro_collection_exposes_individual_source_status(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        old_cache = dict(macro._cache)
+        macro._cache.update(at=0.0, data=None)
+        try:
+            with patch.object(macro, "_read_rss", side_effect=[[], []]), \
+                 patch.object(macro, "_bls_latest", return_value=[{"title":"BLS","source":"BLS API","severity":"INFORMATIVO"}]), \
+                 patch.object(macro, "_bea_nipa_items", return_value=[]), \
+                 patch.object(macro, "_gdelt_geopolitics", return_value=[]):
+                result = macro.collect(force=True)
+            self.assertEqual(result["sources_total"], 5)
+            self.assertEqual(set(result["source_status"]), {"FED", "BLS RSS", "BLS API", "BEA", "GDELT"})
+            self.assertEqual(result["source_status"]["BLS API"]["status"], "OK")
+        finally:
+            macro._cache.update(old_cache)
+
+    def test_fed_old_releases_are_not_relisted_as_current_events(self):
+        from unittest.mock import patch
+        from datetime import datetime, timezone, timedelta
+        import app.macro as macro
+        old_cache = dict(macro._cache)
+        macro._cache.update(at=0.0, data=None)
+        now = datetime.now(timezone.utc)
+        fresh = {"title":"FOMC monetary policy update", "source":"FED", "url":"https://fed.gov/new",
+                 "severity":"BAIXO", "published_at":now.isoformat()}
+        old = {"title":"FOMC old policy update", "source":"FED", "url":"https://fed.gov/old",
+               "severity":"BAIXO", "published_at":(now-timedelta(days=60)).isoformat()}
+        try:
+            with patch.object(macro, "_read_rss", side_effect=[[fresh, old], []]), \
+                 patch.object(macro, "_bls_latest", return_value=[]), \
+                 patch.object(macro, "_bea_nipa_items", return_value=[]), \
+                 patch.object(macro, "_gdelt_geopolitics", return_value=[]):
+                result = macro.collect(force=True)
+            fed_titles = [x["title"] for x in result["items"] if x.get("source") == "FED"]
+            self.assertEqual(fed_titles, ["FOMC monetary policy update"])
+        finally:
+            macro._cache.update(old_cache)
+
+    def test_bea_uses_bounded_stale_cache_after_live_failure(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        old_cache = dict(macro._bea_cache)
+        macro._bea_cache.update(at=__import__('time').time(), items=[{
+            "title": "PCE cache", "url": "https://bea.gov/data", "source": "BEA",
+            "severity": "INFORMATIVO", "summary": "último dado válido"}])
+        try:
+            with patch.object(macro, "BEA_API_KEY", "test-key"), \
+                 patch.object(macro, "_bea_nipa_items_live", side_effect=RuntimeError("HTTP 503")):
+                items = macro._bea_nipa_items()
+            self.assertTrue(items[0]["stale"])
+            self.assertIn("não conta como fonte disponível", items[0]["summary"])
+            self.assertIn("cache_age_seconds", items[0])
+        finally:
+            macro._bea_cache.update(old_cache)

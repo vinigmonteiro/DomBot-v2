@@ -35,9 +35,13 @@ BLS_SERIES = {
 
 CACHE_SECONDS = 900
 GDELT_CACHE_MAX_AGE_SECONDS = 1800
-GDELT_CONNECT_TIMEOUT_SECONDS = 5
-GDELT_READ_TIMEOUT_SECONDS = 15
+GDELT_CONNECT_TIMEOUT_SECONDS = max(3, int(os.getenv("GDELT_CONNECT_TIMEOUT_SECONDS", "5")))
+GDELT_READ_TIMEOUT_SECONDS = max(15, int(os.getenv("GDELT_READ_TIMEOUT_SECONDS", "15")))
 BEA_TIMEOUT = (5, 20)
+BEA_MAX_ATTEMPTS = 3
+BEA_CACHE_MAX_AGE_SECONDS = 48 * 3600
+_bea_cache = {"at": 0.0, "items": []}
+FED_MAX_AGE_DAYS = 30
 _cache = {"at": 0.0, "data": None}
 _gdelt_cache = {"at": 0.0, "items": []}
 _lock = Lock()
@@ -119,7 +123,7 @@ def _item(title, url, source, published_at=None, summary=""):
 
 
 def _read_rss(url, source, timeout=(3, 7)):
-    response = requests.get(url, headers={"User-Agent": "DomBot-Intelligence/2.6.2-paper"}, timeout=timeout)
+    response = requests.get(url, headers={"User-Agent": "DomBot-Intelligence/2.6.3-paper"}, timeout=timeout)
     response.raise_for_status()
     root = ET.fromstring(response.content)
     out = []
@@ -158,7 +162,7 @@ def _bls_latest():
     """Fetch public BLS observations and calculate CPI monthly/annual changes."""
     year = datetime.now(timezone.utc).year
     payload = {"seriesid": list(BLS_SERIES), "startyear": str(year - 1), "endyear": str(year)}
-    response = requests.post(BLS_API, json=payload, headers={"User-Agent": "DomBot-Intelligence/2.6.2-paper"}, timeout=(3, 10))
+    response = requests.post(BLS_API, json=payload, headers={"User-Agent": "DomBot-Intelligence/2.6.3-paper"}, timeout=(3, 10))
     response.raise_for_status()
     data = response.json()
     if data.get("status") != "REQUEST_SUCCEEDED":
@@ -167,16 +171,39 @@ def _bls_latest():
     for series in data.get("Results", {}).get("series", []):
         sid = series.get("seriesID")
         points = [p for p in series.get("data", []) if str(p.get("period", "")).startswith("M") and p.get("period") != "M13"]
+        valid_points = []
+        for candidate in points:
+            try:
+                numeric = float(candidate.get("value"))
+                if __import__("math").isfinite(numeric):
+                    valid_points.append(candidate)
+            except (TypeError, ValueError):
+                continue
+        points = sorted(valid_points, key=_period_key)
         if not points:
             continue
-        points = sorted(points, key=_period_key)
         point = points[-1]
         observation = f"{point.get('year')}-{point.get('period')}"
-        value = float(point.get("value"))
+        raw_value = point.get("value")
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            # BLS usa '-' quando a observação não está disponível; isso não invalida
+            # as outras séries da mesma resposta.
+            continue
+        if not __import__("math").isfinite(value):
+            continue
         title = f"{BLS_SERIES.get(sid, sid)}: {value:g} ({observation})"
         summary = "Última observação mensal disponível; o período entre parênteses é o mês observado, não a data de publicação."
         if sid in ("CUSR0000SA0", "CUSR0000SA0L1E"):
-            lookup = {_period_key(p): float(p.get("value")) for p in points}
+            lookup = {}
+            for candidate in points:
+                try:
+                    candidate_value = float(candidate.get("value"))
+                    if __import__("math").isfinite(candidate_value):
+                        lookup[_period_key(candidate)] = candidate_value
+                except (TypeError, ValueError):
+                    continue
             year_num, month_num = _period_key(point)
             prior_month = (year_num - 1, 12) if month_num == 1 else (year_num, month_num - 1)
             prior_year = (year_num - 1, month_num)
@@ -206,23 +233,49 @@ def _bea_api_request(dataset_name, table_name, frequency, years):
         "TableName": table_name, "Frequency": frequency,
         "Year": ",".join(str(y) for y in years), "ResultFormat": "JSON",
     }
-    response = requests.get(BEA_API, params=params,
-                            headers={"User-Agent": "DomBot-Intelligence/2.6.2-paper"}, timeout=BEA_TIMEOUT)
-    response.raise_for_status()
-    payload = response.json().get("BEAAPI", {})
-    results = payload.get("Results", {})
-    errors = results.get("Error", [])
-    if errors:
-        errors = errors if isinstance(errors, list) else [errors]
-        descriptions = [str(e.get("APIErrorDescription", e)) if isinstance(e, dict) else str(e) for e in errors[:2]]
-        raise RuntimeError("BEA API: " + "; ".join(descriptions))
-    rows = results.get("Data", [])
-    if not isinstance(rows, list) or not rows:
-        raise RuntimeError(f"BEA API não retornou dados para {table_name}.")
-    return rows
+    last_error = None
+    for attempt in range(BEA_MAX_ATTEMPTS):
+        try:
+            response = requests.get(BEA_API, params=params,
+                                    headers={"User-Agent": "DomBot-Intelligence/2.6.3-paper"}, timeout=BEA_TIMEOUT)
+            if getattr(response, "status_code", None) == 503 and attempt < BEA_MAX_ATTEMPTS - 1:
+                retry_after = response.headers.get("Retry-After") if getattr(response, "headers", None) else None
+                try:
+                    delay = min(8.0, max(1.0, float(retry_after))) if retry_after else 2.0 ** attempt
+                except (TypeError, ValueError):
+                    delay = 2.0 ** attempt
+                time.sleep(delay)
+                continue
+            response.raise_for_status()
+            payload = response.json().get("BEAAPI", {})
+            results = payload.get("Results", {})
+            errors = results.get("Error", [])
+            if errors:
+                errors = errors if isinstance(errors, list) else [errors]
+                descriptions = [str(e.get("APIErrorDescription", e)) if isinstance(e, dict) else str(e) for e in errors[:2]]
+                raise RuntimeError("BEA API: " + "; ".join(descriptions))
+            rows = results.get("Data", [])
+            if not isinstance(rows, list) or not rows:
+                raise RuntimeError(f"BEA API não retornou dados para {table_name}.")
+            return rows
+        except requests.HTTPError as exc:
+            last_error = exc
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            # Nunca propagar a URL completa: ela contém o UserID da BEA.
+            if status == 503 and attempt < BEA_MAX_ATTEMPTS - 1:
+                time.sleep(2.0 ** attempt)
+                continue
+            raise RuntimeError(f"BEA HTTP {status or 'erro'} em {table_name}; UserID ocultado.") from None
+        except Exception as exc:
+            last_error = exc
+            if attempt < BEA_MAX_ATTEMPTS - 1 and isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+                time.sleep(2.0 ** attempt)
+                continue
+            raise
+    raise RuntimeError(f"BEA indisponível após {BEA_MAX_ATTEMPTS} tentativas para {table_name}.") from last_error
 
 
-def _bea_nipa_items():
+def _bea_nipa_items_live():
     """Fetch actual NIPA observations; no calendar-only item counts as BEA coverage."""
     current_year = datetime.now(timezone.utc).year
     years = (current_year - 1, current_year)
@@ -276,6 +329,30 @@ def _bea_nipa_items():
     return out
 
 
+def _bea_nipa_items():
+    """Use fresh BEA observations or a clearly marked, bounded-age persistent cache."""
+    if not BEA_API_KEY:
+        raise RuntimeError("BEA_API_KEY não configurada; a API oficial do BEA exige chave de usuário.")
+    try:
+        items = _bea_nipa_items_live()
+        _bea_cache.update(at=time.time(), items=[dict(item) for item in items])
+        return items
+    except Exception:
+        age = time.time() - _bea_cache["at"] if _bea_cache["at"] else None
+        if _bea_cache["items"] and age is not None and age <= BEA_CACHE_MAX_AGE_SECONDS:
+            stale = []
+            for cached in _bea_cache["items"]:
+                item = dict(cached)
+                item["stale"] = True
+                item["cache_age_seconds"] = int(age)
+                item["summary"] = (item.get("summary", "") +
+                    f" | CACHE BEA desatualizado: {int(age)}s; não conta como fonte disponível nesta coleta.").strip(" |")
+                stale.append(item)
+            log.warning("BEA indisponível; usando %d observações em cache com idade %ss apenas como contexto.", len(stale), int(age))
+            return stale
+        raise
+
+
 def _gdelt_geopolitics():
     """Fetch recent GDELT articles; retry once and expose cached results as stale only."""
     query = '(war OR invasion OR missile OR airstrike OR sanctions OR blockade OR "military escalation" OR "strait of hormuz" OR taiwan)'
@@ -285,7 +362,7 @@ def _gdelt_geopolitics():
     for attempt in range(2):
         try:
             response = requests.get(GDELT_API, params=params,
-                                    headers={"User-Agent": "DomBot-Intelligence/2.6.2-paper"}, timeout=(GDELT_CONNECT_TIMEOUT_SECONDS, GDELT_READ_TIMEOUT_SECONDS))
+                                    headers={"User-Agent": "DomBot-Intelligence/2.6.3-paper"}, timeout=(GDELT_CONNECT_TIMEOUT_SECONDS, GDELT_READ_TIMEOUT_SECONDS))
             response.raise_for_status()
             data = response.json()
             break
@@ -338,30 +415,46 @@ def collect(force=False):
         if not force and _cache["data"] is not None and now - _cache["at"] < CACHE_SECONDS:
             return _cache["data"]
         items, errors = [], []
-        for url, source in ((FED_FEED, "FED"), (BLS_FEED, "BLS")):
+        source_status = {}
+        def run_source(name, callback, *, counts=True):
+            started = datetime.now(timezone.utc).isoformat()
             try:
-                items.extend(_read_rss(url, source))
+                values = callback()
+                stale = any(x.get("stale") for x in values if isinstance(x, dict))
+                source_status[name] = {"status": "STALE" if stale else "OK", "checked_at": started,
+                                       "items": len(values), "counts_as_available": bool(counts and not stale)}
+                if name == "GDELT":
+                    source_status[name]["timeout_seconds"] = {"connect": GDELT_CONNECT_TIMEOUT_SECONDS,
+                                                               "read": GDELT_READ_TIMEOUT_SECONDS}
+                if stale:
+                    ages = [int(x.get("cache_age_seconds", 0)) for x in values if x.get("stale")]
+                    age = max(ages) if ages else 0
+                    errors.append(f"{name}: cache desatualizado ({age}s); não conta como fonte disponível")
+                return values
             except Exception as exc:
-                errors.append(f"{source}: {type(exc).__name__}: {exc}")
-                log.warning("Fonte macro %s indisponível: %s", source, exc)
-        try:
-            items.extend(_bls_latest())
-        except Exception as exc:
-            errors.append(f"BLS API: {type(exc).__name__}: {exc}")
-            log.warning("BLS API indisponível: %s", exc)
-        try:
-            items.extend(_bea_nipa_items())
-        except Exception as exc:
-            errors.append(f"BEA: {type(exc).__name__}: {exc}")
-            log.warning("Dados NIPA do BEA indisponíveis: %s", exc)
-        try:
-            gdelt_items = _gdelt_geopolitics()
-            items.extend(gdelt_items)
-            if any(item.get("stale") for item in gdelt_items):
-                errors.append("GDELT: cache recente utilizado; fonte não respondeu nesta coleta")
-        except Exception as exc:
-            errors.append(f"GDELT: {type(exc).__name__}: {exc}")
-            log.warning("GDELT indisponível: %s", exc)
+                message = f"{type(exc).__name__}: {exc}"
+                # Defesa adicional contra vazamento de credenciais em exceções de URL.
+                if name == "BEA" and BEA_API_KEY:
+                    message = message.replace(BEA_API_KEY, "***")
+                errors.append(f"{name}: {message}")
+                source_status[name] = {"status": "ERROR", "checked_at": started, "items": 0,
+                                       "counts_as_available": False, "error": message}
+                log.warning("Fonte macro %s indisponível: %s", name, message)
+                return []
+
+        fed_items = run_source("FED", lambda: _read_rss(FED_FEED, "FED"))
+        # Releases antigos continuam acessíveis no feed, mas não são republicados
+        # como acontecimentos atuais no radar de notícias.
+        cutoff = datetime.now(timezone.utc).timestamp() - FED_MAX_AGE_DAYS * 86400
+        fed_items = [x for x in fed_items if x.get("published_at") and
+                     datetime.fromisoformat(x["published_at"].replace("Z", "+00:00")).timestamp() >= cutoff]
+        items.extend(fed_items)
+        source_status["FED"]["items"] = len(fed_items)
+        items.extend(run_source("BLS RSS", lambda: _read_rss(BLS_FEED, "BLS")))
+        items.extend(run_source("BLS API", _bls_latest))
+        items.extend(run_source("BEA", _bea_nipa_items))
+        gdelt_items = run_source("GDELT", _gdelt_geopolitics)
+        items.extend(gdelt_items)
 
         dedup, seen = [], set()
         for item in items:
@@ -372,12 +465,14 @@ def collect(force=False):
         high = [x for x in dedup if x["severity"] == "ALTO"]
         moderate = [x for x in dedup if x["severity"] == "MODERADO"]
         # Contextual multiplier only reduces planned risk; it never raises risk or creates entries.
-        sources_ok = max(0, 5 - len(errors))
+        sources_ok = sum(1 for source in source_status.values() if source.get("counts_as_available"))
+        sources_total = len(source_status)
         risk_multiplier, risk_state = _risk_policy(sources_ok, len(high), len(moderate))
+        checked_at = datetime.now(timezone.utc).isoformat()
         result = {
-            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "checked_at": checked_at, "source_status": source_status,
             "items": dedup[:60], "errors": errors,
-            "sources_ok": sources_ok, "sources_total": 5,
+            "sources_ok": sources_ok, "sources_total": sources_total,
             "risk_state": risk_state, "risk_multiplier": risk_multiplier,
             "high_count": len(high), "moderate_count": len(moderate),
             "status": "PARCIAL" if errors else "OK",
@@ -390,3 +485,8 @@ def collect(force=False):
 def summary(force=False):
     data = collect(force=force)
     return data
+
+
+def last_snapshot():
+    """Return the latest in-process macro snapshot without triggering network I/O."""
+    return _cache.get("data")
