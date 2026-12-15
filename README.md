@@ -15,21 +15,20 @@ no fixed per-asset or total exposure caps, up to five open positions, minimum 2:
 risk/reward. Entries remain spot-only and are limited by available USD cash; no leverage,
 borrowing, shorting, or automatic sale of the initial wallet. Fees are simulated at 0.10%.
 
-Data sources: Hyperliquid public SPOT candles quoted in USDC for SOL, HYPE and BTC; RSS feeds for news. Spot pair identifiers are resolved dynamically from the exchange spotMeta endpoint. News feeds are not authoritative event verification. Validate this paper system over an extended period before considering real execution.
+Data sources: Hyperliquid public SPOT candles quoted in USDC are the primary indicator/volume series for SOL, HYPE and BTC; Binance public SPOT candles quoted in USDT are fetched in parallel for independent validation. RSS feeds provide news context. Validate this paper system over an extended period before considering any real execution.
 
 Render: deploy as a Docker Background Worker and mount a persistent disk at `/data`.
 Set `DB_PATH=/data/dombot.sqlite3`.
 
 
-## Fonte única de dados de mercado — revisão 2.3.4
-O motor utiliza exclusivamente a API pública de dados da Hyperliquid, em mercados SPOT cotados em USDC para os três ativos:
-- SOL: par spot USOL/USDC (identificador resolvido dinamicamente pela metadata);
-- HYPE: par spot HYPE/USDC (identificador resolvido dinamicamente);
-- BTC: par spot UBTC/USDC (identificador resolvido dinamicamente).
+## Fontes de dados de mercado — revisão 2.5.0
+O motor consulta em paralelo duas APIs públicas de mercado, sem chave de autenticação: Hyperliquid Spot em USDC e Binance Spot em USDT, para SOL, HYPE e BTC. A Hyperliquid permanece como série primária para indicadores e volume; a Binance atua como validação cruzada independente.
+- Hyperliquid: SOL/USDC, HYPE/USDC e BTC/USDC (identificadores internos resolvidos dinamicamente);
+- Binance: SOLUSDT, HYPEUSDT e BTCUSDT (símbolos confirmados via `exchangeInfo`).
 
-Os identificadores internos `@index` não são fixados no código: o bot consulta `spotMeta` e resolve o par pela combinação de ativo-base e USDC. A metadata fica em cache por até seis horas. Candles são solicitados ao endpoint `candleSnapshot`; somente candles fechados, recentes e com OHLCV válido são aceitos. A fonte é somente leitura: não há chamadas de ordens, autenticação ou permissões de negociação.
+Os identificadores internos `@index` da Hyperliquid não são fixados no código: o bot consulta `spotMeta` e resolve o par pela combinação de ativo-base e USDC. A metadata de ambas as fontes fica em cache por até seis horas. Candles são solicitados aos endpoints públicos de cada exchange; somente candles fechados, recentes e com OHLCV válido são aceitos. As integrações são somente leitura: não há chamadas de ordens, autenticação ou permissões de negociação.
 
-A fonte spot mantém coerência com a carteira simulada spot, evitando misturar candles de mercado perpétuo com a simulação de compras à vista. Os preços e volumes refletem especificamente a liquidez dos pares Hyperliquid, não uma consolidação de todas as exchanges. Se um par não existir, houver ambiguidade de pares USDC ou a metadata falhar, o ativo fica indisponível e novas entradas são bloqueadas; o bot não troca silenciosamente para outra exchange.
+A Hyperliquid usa pares USDC resolvidos dinamicamente pela metadata spot. A Binance usa SOLUSDT, HYPEUSDT e BTCUSDT, validados via `exchangeInfo` para confirmar status TRADING e mercado Spot. A validação compara candles fechados sincronizados, com pelo menos três candles comuns e divergência máxima de fechamento de 1,00%. Se qualquer fonte falhar, os candles não sincronizarem ou a divergência superar o limite, o ativo fica indisponível para novas entradas. Não há fallback silencioso. Indicadores e volume continuam sendo calculados sobre a série Hyperliquid; volumes entre exchanges não são somados nem comparados diretamente.
 
 
 ## Carteira-base e posições do robô
@@ -130,6 +129,21 @@ A versão continua PAPER. Pesos são heurísticos e ainda não foram calibrados 
 - Os filtros e pesos da estratégia permanecem inalterados.
 - Testes locais: 30 testes aprovados.
 
+
+## Versão 2.5.0 — Validação cruzada Hyperliquid + Binance (PAPER)
+- Binance Spot adicionada como segunda fonte de dados pública, sem autenticação, para SOLUSDT, HYPEUSDT e BTCUSDT.
+- Hyperliquid Spot permanece como série primária para indicadores e volume.
+- Validação de candles fechados, sincronizados e divergência máxima de 1,00%.
+- Falha de qualquer fonte, falta de sincronização ou divergência acima do limite bloqueia novas entradas do ativo.
+- `/saude` apresenta status das fontes, pares e divergências.
+- Histórico do ciclo de vida de oportunidades da 2.4.0 preservado.
+- Sem alterações no risco, filtros, score mínimo, RR ou modo PAPER.
+
+## Versão 2.4.0 — Histórico do ciclo de vida das oportunidades (PAPER)
+- SQLite registra transições OBSERVAÇÃO, PRÉ-ENTRADA, BLOQUEADA e ELEGÍVEL.
+- `/oportunidades` mostra a duração do estado atual; `/evolucao` mostra transições recentes.
+- Estratégia e parâmetros de risco permanecem inalterados.
+- Coinbase não integrada ao motor devido às restrições de uso automatizado nos termos de Market Data.
 
 ## Versão 2.3.4 — Fonte única Hyperliquid Spot (PAPER)
 - Coinbase removida do caminho de dados de mercado.

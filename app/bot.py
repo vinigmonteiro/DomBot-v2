@@ -5,8 +5,8 @@ import logging
 from zoneinfo import ZoneInfo
 from .config import TOKEN,ALLOWED,DAILY_HOUR,RISK,MAX_POS,RR
 from .store import (init,balances,paused,set_paused,history,open_positions,performance,
-                    equity,FEE,get,score_history,score_statistics)
-from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map
+                    equity,FEE,get,score_history,score_statistics,opportunity_status,opportunity_events)
+from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map, binance_market_map, source_health
 from .engine import cycle
 from .analysis import inspect
 from .strategy import evaluate, resample_4h
@@ -245,6 +245,17 @@ def _adaptive_snapshot():
     return results
 
 
+def _opportunity_age(state):
+    if not state: return "sem histórico"
+    try:
+        start = datetime.fromisoformat(state["since_ts"].replace("Z", "+00:00"))
+        end = datetime.fromisoformat(state["last_ts"].replace("Z", "+00:00"))
+        seconds = max(0, int((end - start).total_seconds()))
+        return f"{seconds // 3600}h {(seconds % 3600) // 60}min"
+    except Exception:
+        return "duração indisponível"
+
+
 async def oportunidades(u, c):
     if not await guard(u): return
     results = _adaptive_snapshot()
@@ -265,6 +276,11 @@ async def oportunidades(u, c):
                   f"MACD: {'acima' if r['fast']['macd'] > r['fast']['signal'] else 'abaixo'} da linha de sinal | histograma: {'positivo' if r['momentum'].get('histogram', 0) > 0 else 'negativo'}",
                   f"Volume exigido: {'0,75x' if r['strategy'] == 'TENDÊNCIA' else ('1,20x' if r['strategy'] == 'ROMPIMENTO' else 'ponderado; reversão não usa corte fixo de elegibilidade')} | atual: {r['fast']['vol_ratio']:.2f}x",
                   f"Divergência altista RSI: {'SIM' if r['bullish_divergence'] else 'não detectada'}"]
+        lifecycle = opportunity_status(asset)
+        if lifecycle:
+            lines.append(f"Ciclo da oportunidade: {lifecycle['status']} há {_opportunity_age(lifecycle)} | última amostra: {_format_brasilia(lifecycle['last_ts'])}")
+        else:
+            lines.append("Ciclo da oportunidade: aguardando primeiro registro automático")
         if r["score"] >= 75 and not r["eligible"]:
             lines.append("⛔ BLOQUEIOS DE ENTRADA: " + "; ".join(r.get("blockers", []) or ["condição técnica adicional não satisfeita"]))
         if r.get("pre_entry"):
@@ -365,6 +381,13 @@ async def evolucao(u, c):
         lines.append(" → ".join(str(value) for value in scores))
         last = rows[-1]
         lines.append(f"Atual: {last['score']}/100 | {last['strategy']} | {last['regime']} | {'pré-entrada' if last['pre_entry'] else ('elegível' if last['eligible'] else 'observação')}")
+    lines.append("\n🧭 TRANSIÇÕES DO CICLO DE VIDA")
+    for asset in ("SOL", "HYPE", "BTC"):
+        events = list(reversed(opportunity_events(asset, 5)))
+        if events:
+            lines.append(asset + ": " + " → ".join(f"{row['status']} ({row['score']})" for row in events))
+        else:
+            lines.append(asset + ": aguardando transições registradas.")
     lines.append("\nℹ️ Os registros são gravados pelo ciclo automático. Scores são heurísticos, não probabilidades de lucro.")
     await u.message.reply_text("\n".join(lines))
 
@@ -505,12 +528,14 @@ async def saude(u, c):
         return
     frames, errors = market_snapshot(interval="15m", limit=3)
     hourly, hourly_errors = market_snapshot(interval="1h", limit=250)
-    lines = ["🩺 SAÚDE OPERACIONAL — DOMBOT", "🧪 Ambiente: PAPER | Somente leitura de mercado", f"📡 Fonte única de mercado: {MARKET_PROVIDER}"]
+    lines = ["🩺 SAÚDE OPERACIONAL — DOMBOT", "🧪 Ambiente: PAPER | Somente leitura de mercado", f"📡 Fontes paralelas: {MARKET_PROVIDER}"]
     try:
-        pair_map = spot_market_map()
-        lines.append("🔎 Pares consultados: " + " | ".join(f"{a}: {pair_map[a]}" for a in ("SOL", "HYPE", "BTC")))
+        hl_pairs = spot_market_map()
+        bn_pairs = binance_market_map()
+        lines.append("🔎 Hyperliquid: " + " | ".join(f"{a}: {hl_pairs[a]}" for a in ("SOL", "HYPE", "BTC")))
+        lines.append("🔎 Binance: " + " | ".join(f"{a}: {bn_pairs[a]}" for a in ("SOL", "HYPE", "BTC")))
     except Exception as exc:
-        lines.append(f"⚠️ Metadata dos pares indisponível: {type(exc).__name__}: {exc}")
+        lines.append(f"⚠️ Metadata de uma das fontes indisponível: {type(exc).__name__}: {exc}")
     for asset in ("SOL", "HYPE", "BTC"):
         if asset not in frames:
             lines.append(f"🔴 {asset}: 15m FALHA | {errors.get(asset, 'sem informação')}")
@@ -530,6 +555,18 @@ async def saude(u, c):
             f"último candle 15m: {_format_brasilia(stamp, '%d/%m %H:%M Brasília')} | "
             f"US$ {float(frames[asset].iloc[-1].close):,.4f}"
         )
+    health = source_health()
+    for asset in ("SOL", "HYPE", "BTC"):
+        checks = []
+        for interval in ("15m", "1h"):
+            item = health.get(f"{asset}_{interval}", {})
+            if item.get("status") == "OK":
+                checks.append(f"{interval}: divergência máx. {item.get('max_divergence_pct', 0):.3f}%")
+            elif item:
+                checks.append(f"{interval}: FALHA ({item.get('error', 'sem detalhe')})")
+        if checks:
+            lines.append(f"🔁 {asset} validação cruzada: " + " | ".join(checks))
+    lines.append("ℹ️ Indicadores e volume calculados sobre Hyperliquid; Binance é fonte independente de validação. Divergência acima de 1,00% ou falha de qualquer fonte bloqueia novas entradas.")
     latest_snapshot = score_history(None, 1)
     snapshot_stamp = _format_brasilia(latest_snapshot[0]["ts"]) if latest_snapshot else "nenhum"
     last_cycle_raw = get("last_cycle_at")
@@ -616,7 +653,7 @@ async def comandos(u, c):
         ("/operacoes", "Lista as operações PAPER registradas no histórico."),
         ("/resultado", "Mostra P&L realizado e não realizado estimado das posições do bot."),
         ("/desempenho", "Apresenta métricas de desempenho e estatísticas das avaliações."),
-        ("/evolucao", "Mostra a evolução recente dos scores por ativo."),
+        ("/evolucao", "Mostra a evolução dos scores e as transições do ciclo de vida das oportunidades."),
         ("/correlacao", "Calcula a correlação recente entre os retornos de SOL, HYPE e BTC."),
         ("/risco", "Mostra parâmetros de risco e posições abertas."),
         ("/pausar", "Pausa novas entradas; o monitoramento de posições continua ativo."),

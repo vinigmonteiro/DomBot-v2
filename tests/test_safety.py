@@ -204,8 +204,25 @@ class AdaptiveMonitoringTests(unittest.TestCase):
         store.record_score_snapshot(result)
         rows = store.score_history("HYPE", 10)
         self.assertEqual(len(rows), 1)
+        self.assertEqual(len(store.opportunity_events("HYPE", 10)), 1)
         self.assertEqual(int(rows[0]["score"]), 69)
         self.assertEqual(int(rows[0]["pre_entry"]), 1)
+
+    def test_opportunity_lifecycle_records_only_state_transitions(self):
+        base = {"asset": "HYPE", "strategy": "TENDÊNCIA", "regime": "ALTA",
+                "score_gap": 15, "eligible": False, "pre_entry": True,
+                "fast": {"vol_ratio": 0.8}, "momentum": {"acceleration": 0.01},
+                "bullish_divergence": False, "trend_1h": True, "trend_4h": True,
+                "blockers": ["MACD pendente"]}
+        store.record_score_snapshot(dict(base, score=60, candle_time="2026-12-15T15:00:00+00:00"))
+        store.record_score_snapshot(dict(base, score=64, candle_time="2026-12-15T15:15:00+00:00"))
+        store.record_score_snapshot(dict(base, score=100, score_gap=0, eligible=True,
+                                         pre_entry=False, blockers=[], candle_time="2026-12-15T15:30:00+00:00"))
+        state = store.opportunity_status("HYPE")
+        events = store.opportunity_events("HYPE", 10)
+        self.assertEqual(state["status"], "ELEGÍVEL")
+        self.assertEqual(len(events), 2)
+        self.assertEqual([row["status"] for row in reversed(events)], ["PRÉ-ENTRADA", "ELEGÍVEL"])
 
     def test_score_statistics_count_near_and_threshold_opportunities(self):
         base = {

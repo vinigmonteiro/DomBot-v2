@@ -56,6 +56,17 @@ def init():
             trend_1h INTEGER NOT NULL DEFAULT 0, trend_4h INTEGER NOT NULL DEFAULT 0
         )""")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_score_snapshots_symbol_ts ON score_snapshots(symbol, ts)")
+        c.execute("""CREATE TABLE IF NOT EXISTS opportunity_state (
+            symbol TEXT PRIMARY KEY, status TEXT NOT NULL, since_ts TEXT NOT NULL,
+            last_ts TEXT NOT NULL, score INTEGER NOT NULL, strategy TEXT NOT NULL,
+            regime TEXT NOT NULL, details TEXT NOT NULL DEFAULT ''
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS opportunity_events (
+            id INTEGER PRIMARY KEY, ts TEXT NOT NULL, candle_time TEXT NOT NULL,
+            symbol TEXT NOT NULL, status TEXT NOT NULL, score INTEGER NOT NULL,
+            strategy TEXT NOT NULL, regime TEXT NOT NULL, details TEXT NOT NULL DEFAULT ''
+        )""")
+        c.execute("CREATE INDEX IF NOT EXISTS ix_opportunity_events_symbol_ts ON opportunity_events(symbol, ts DESC)")
         position_columns = {row[1] for row in c.execute("PRAGMA table_info(positions)").fetchall()}
         if "realized_pnl" not in position_columns:
             c.execute("ALTER TABLE positions ADD COLUMN realized_pnl REAL NOT NULL DEFAULT 0")
@@ -230,7 +241,7 @@ def record_score_snapshot(result, ts=None):
     fast = result.get("fast", {})
     momentum = result.get("momentum", {})
     with db() as c:
-        c.execute(
+        snapshot_cursor = c.execute(
             """INSERT INTO score_snapshots(
                 ts,symbol,score,strategy,regime,score_gap,eligible,pre_entry,
                 volume_ratio,momentum_acceleration,bullish_divergence,trend_1h,trend_4h
@@ -242,6 +253,36 @@ def record_score_snapshot(result, ts=None):
              float(momentum.get("acceleration", 0)), int(bool(result.get("bullish_divergence"))),
              int(bool(result.get("trend_1h"))), int(bool(result.get("trend_4h")))),
         )
+        # A closed 15m candle is the unit of observation. Repeated cycles for
+        # the same candle must not create duplicate lifecycle transitions.
+        if snapshot_cursor.rowcount == 0:
+            return
+        symbol = str(result["asset"]).upper()
+        score = int(result["score"])
+        if score >= 75 and bool(result.get("eligible")):
+            status = "ELEGÍVEL"
+        elif score >= 75:
+            status = "BLOQUEADA"
+        elif bool(result.get("pre_entry")):
+            status = "PRÉ-ENTRADA"
+        else:
+            status = "OBSERVAÇÃO"
+        details = "; ".join(result.get("blockers", []) or result.get("reasons", []))[:1200]
+        current = c.execute("SELECT * FROM opportunity_state WHERE symbol=?", (symbol,)).fetchone()
+        changed = current is None or current["status"] != status
+        since_ts = ts if changed else current["since_ts"]
+        if changed:
+            c.execute("""INSERT INTO opportunity_events(
+                ts,candle_time,symbol,status,score,strategy,regime,details
+            ) VALUES(?,?,?,?,?,?,?,?)""",
+            (datetime.now(timezone.utc).isoformat(), ts, symbol, status, score,
+             result["strategy"], result["regime"], details))
+        c.execute("""INSERT INTO opportunity_state(
+            symbol,status,since_ts,last_ts,score,strategy,regime,details
+        ) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(symbol) DO UPDATE SET
+            status=excluded.status,since_ts=excluded.since_ts,last_ts=excluded.last_ts,
+            score=excluded.score,strategy=excluded.strategy,regime=excluded.regime,details=excluded.details""",
+            (symbol, status, since_ts, ts, score, result["strategy"], result["regime"], details))
 
 
 def score_history(symbol=None, limit=30):
@@ -266,3 +307,17 @@ def score_statistics():
                FROM score_snapshots GROUP BY symbol"""
         ).fetchall()
     return {row["symbol"]: dict(row) for row in rows}
+
+
+def opportunity_status(symbol=None):
+    with db() as c:
+        if symbol:
+            row = c.execute("SELECT * FROM opportunity_state WHERE symbol=?", (symbol.upper(),)).fetchone()
+            return dict(row) if row else None
+        return {row["symbol"]: dict(row) for row in c.execute("SELECT * FROM opportunity_state ORDER BY symbol").fetchall()}
+
+
+def opportunity_events(symbol, limit=8):
+    with db() as c:
+        return c.execute("SELECT * FROM opportunity_events WHERE symbol=? ORDER BY id DESC LIMIT ?",
+                         (symbol.upper(), int(limit))).fetchall()

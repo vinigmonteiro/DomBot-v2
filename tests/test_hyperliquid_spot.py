@@ -44,14 +44,18 @@ class HyperliquidSpotMarketTests(unittest.TestCase):
         candle = {"t": start * 1000, "T": (start + 899) * 1000,
                   "o": "100", "h": "105", "l": "99", "c": "103",
                   "v": "250", "n": 12, "s": "@156", "i": "15m"}
-        with patch.object(market, "_load_spot_markets", return_value={"SOL": "@156", "HYPE": "@107", "BTC": "@142"}), \
-             patch.object(market, "_post_info", return_value=[candle]) as request:
-            frame = market.candles("SOL", interval="15m", limit=1)
-        payload = request.call_args.args[0]
-        self.assertEqual(payload["req"]["coin"], "@156")
-        self.assertEqual(payload["req"]["interval"], "15m")
-        self.assertAlmostEqual(float(frame.iloc[-1].close), 103.0)
-        self.assertAlmostEqual(float(frame.iloc[-1].volume), 250.0)
+        frame = market._to_frame([[start, "100", "105", "99", "103", "250"]])
+        frame = market._closed_and_fresh(frame, "15m")
+        with patch.object(market, "MIN_COMMON_CANDLES", 1), \
+             patch.object(market, "_hyperliquid_candles", return_value=(frame, "@156")), \
+             patch.object(market, "_binance_candles", return_value=(frame.copy(), "SOLUSDT")):
+            result = market.candles("SOL", interval="15m", limit=1)
+        self.assertAlmostEqual(float(result.iloc[-1].close), 103.0)
+        self.assertAlmostEqual(float(result.iloc[-1].volume), 250.0)
+        status = market.source_health()["SOL_15m"]
+        self.assertEqual(status["status"], "OK")
+        self.assertEqual(status["hyperliquid_pair"], "@156")
+        self.assertEqual(status["binance_pair"], "SOLUSDT")
 
     def test_asset_whitelist_and_supported_timeframes(self):
         with self.assertRaisesRegex(ValueError, "Ativo não suportado"):

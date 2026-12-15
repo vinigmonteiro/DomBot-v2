@@ -1,8 +1,9 @@
-"""Single-source, read-only Hyperliquid SPOT market data adapter.
+"""Dual-source read-only market adapter: Hyperliquid Spot + Binance Spot.
 
-The bot uses spot pairs quoted in USDC for SOL, HYPE and BTC. Pair identifiers
-are resolved dynamically from spotMeta; numeric @indices are never hard-coded.
-Only closed, fresh and structurally valid OHLCV candles are returned.
+Hyperliquid USDC spot candles remain the primary analysis series. Binance USDT
+spot candles are fetched independently and used as a cross-exchange integrity
+check. New entries are blocked for an asset if either source is unavailable,
+stale, structurally invalid, or materially divergent.
 """
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,9 +13,10 @@ import time
 import pandas as pd
 import requests
 
-HEADERS = {"User-Agent": "DomBot-Intelligence/2.3.4-paper", "Content-Type": "application/json"}
+HEADERS = {"User-Agent": "DomBot-Intelligence/2.5.0-paper", "Content-Type": "application/json"}
 HYPERLIQUID_URL = "https://api.hyperliquid.xyz/info"
-MARKET_PROVIDER = "Hyperliquid Spot (pares USDC)"
+BINANCE_DATA_URL = "https://data-api.binance.vision"
+MARKET_PROVIDER = "Hyperliquid Spot + Binance Spot (validação cruzada)"
 GRANULARITY = {"1m": 60, "3m": 180, "5m": 300, "15m": 900,
                "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400,
                "8h": 28800, "12h": 43200, "1d": 86400}
@@ -24,10 +26,18 @@ ASSET_TOKEN_ALIASES = {
     "HYPE": {"HYPE"},
     "BTC": {"BTC", "UBTC"},
 }
+BINANCE_SYMBOLS = {"SOL": "SOLUSDT", "HYPE": "HYPEUSDT", "BTC": "BTCUSDT"}
 SPOT_META_TTL_SECONDS = 6 * 60 * 60
+BINANCE_INFO_TTL_SECONDS = 6 * 60 * 60
+MAX_CROSS_SOURCE_DIVERGENCE_PCT = 1.0
+MIN_COMMON_CANDLES = 3
 _spot_market_cache = {}
 _spot_meta_loaded_at = 0.0
-_spot_meta_lock = Lock()
+_binance_market_cache = {}
+_binance_info_loaded_at = 0.0
+_market_meta_lock = Lock()
+_status_lock = Lock()
+_last_source_status = {}
 
 
 def _post_info(payload):
@@ -37,18 +47,17 @@ def _post_info(payload):
 
 
 def _load_spot_markets(force=False):
-    """Resolve current asset -> spot pair name from live spotMeta metadata."""
+    """Resolve current Hyperliquid asset -> USDC spot pair from live metadata."""
     global _spot_market_cache, _spot_meta_loaded_at
     now = time.monotonic()
     if not force and _spot_market_cache and now - _spot_meta_loaded_at < SPOT_META_TTL_SECONDS:
         return dict(_spot_market_cache)
-    with _spot_meta_lock:
+    with _market_meta_lock:
         now = time.monotonic()
         if not force and _spot_market_cache and now - _spot_meta_loaded_at < SPOT_META_TTL_SECONDS:
             return dict(_spot_market_cache)
         meta = _post_info({"type": "spotMeta"})
-        tokens = meta.get("tokens", [])
-        pairs = meta.get("universe", [])
+        tokens, pairs = meta.get("tokens", []), meta.get("universe", [])
         if not isinstance(tokens, list) or not isinstance(pairs, list):
             raise RuntimeError("Resposta spotMeta inválida: tokens/universe ausentes.")
         token_names = {}
@@ -57,7 +66,6 @@ def _load_spot_markets(force=False):
                 token_names[int(token["index"])] = str(token["name"]).upper()
             except (KeyError, TypeError, ValueError):
                 continue
-
         resolved = {}
         for asset, aliases in ASSET_TOKEN_ALIASES.items():
             candidates = []
@@ -67,36 +75,65 @@ def _load_spot_markets(force=False):
                     pair_name = str(pair["name"])
                 except (KeyError, TypeError, ValueError):
                     continue
-                if len(pair_tokens) != 2:
-                    continue
-                base, quote = (token_names.get(pair_tokens[0]), token_names.get(pair_tokens[1]))
-                if base in aliases and quote == "USDC":
-                    # API coin identifiers are normally @<spot-universe-index>.
-                    # Keep the exact name returned by metadata rather than guessing.
-                    candidates.append(pair_name)
+                if len(pair_tokens) == 2:
+                    base, quote = (token_names.get(pair_tokens[0]), token_names.get(pair_tokens[1]))
+                    if base in aliases and quote == "USDC":
+                        candidates.append(pair_name)
             if len(candidates) == 1:
                 resolved[asset] = candidates[0]
             elif len(candidates) > 1:
                 raise RuntimeError(f"Mais de um par spot USDC encontrado para {asset}: {candidates}")
             else:
                 raise RuntimeError(f"Par spot {asset}/USDC não encontrado na metadata atual da Hyperliquid.")
-        _spot_market_cache = resolved
-        _spot_meta_loaded_at = time.monotonic()
+        _spot_market_cache, _spot_meta_loaded_at = resolved, time.monotonic()
         return dict(_spot_market_cache)
 
 
 def spot_market_map(force_refresh=False):
-    """Public read-only mapping useful for diagnostics and tests."""
     return _load_spot_markets(force=force_refresh)
 
 
-def _to_frame(rows):
+def _load_binance_markets(force=False):
+    """Verify all configured symbols are currently active Binance Spot markets."""
+    global _binance_market_cache, _binance_info_loaded_at
+    now = time.monotonic()
+    if not force and _binance_market_cache and now - _binance_info_loaded_at < BINANCE_INFO_TTL_SECONDS:
+        return dict(_binance_market_cache)
+    with _market_meta_lock:
+        now = time.monotonic()
+        if not force and _binance_market_cache and now - _binance_info_loaded_at < BINANCE_INFO_TTL_SECONDS:
+            return dict(_binance_market_cache)
+        response = requests.get(f"{BINANCE_DATA_URL}/api/v3/exchangeInfo", timeout=(5, 15), headers=HEADERS)
+        response.raise_for_status()
+        payload = response.json()
+        symbols = payload.get("symbols", [])
+        available = {str(item.get("symbol", "")): item for item in symbols}
+        resolved = {}
+        for asset, symbol in BINANCE_SYMBOLS.items():
+            item = available.get(symbol)
+            if not item or item.get("status") != "TRADING" or item.get("baseAsset") != asset or item.get("quoteAsset") != "USDT":
+                raise RuntimeError(f"Par Binance Spot {symbol} ausente ou não está em negociação.")
+            permissions = set(item.get("permissions") or [])
+            for permission_set in (item.get("permissionSets") or []):
+                permissions.update(permission_set or [])
+            if permissions and "SPOT" not in permissions:
+                raise RuntimeError(f"Par Binance {symbol} não possui permissão Spot.")
+            resolved[asset] = symbol
+        _binance_market_cache, _binance_info_loaded_at = resolved, time.monotonic()
+        return dict(_binance_market_cache)
+
+
+def binance_market_map(force_refresh=False):
+    return _load_binance_markets(force=force_refresh)
+
+
+def _to_frame(rows, time_unit="s"):
     if not rows:
         raise RuntimeError("A fonte de dados não retornou candles.")
     frame = pd.DataFrame(rows, columns=["time", "open", "high", "low", "close", "volume"])
     for col in ("open", "high", "low", "close", "volume"):
         frame[col] = pd.to_numeric(frame[col], errors="coerce")
-    frame["time"] = pd.to_datetime(frame["time"], unit="s", utc=True, errors="coerce")
+    frame["time"] = pd.to_datetime(frame["time"], unit=time_unit, utc=True, errors="coerce")
     frame = frame.dropna().sort_values("time").drop_duplicates("time").reset_index(drop=True)
     if frame.empty:
         raise RuntimeError("Nenhum candle válido foi recebido.")
@@ -119,7 +156,6 @@ def _closed_and_fresh(frame, interval="15m", now=None, max_age_intervals=2):
     now = now or datetime.now(timezone.utc)
     now_ts = int(now.timestamp())
     current_bucket = (now_ts // seconds) * seconds
-    # O candle que começa no bucket atual ainda está em formação.
     frame = frame.loc[frame.time < pd.to_datetime(current_bucket, unit="s", utc=True)].copy()
     if frame.empty:
         raise RuntimeError("Ainda não há candle fechado disponível.")
@@ -130,13 +166,7 @@ def _closed_and_fresh(frame, interval="15m", now=None, max_age_intervals=2):
     return frame.reset_index(drop=True)
 
 
-def candles(asset, interval="15m", limit=250):
-    asset = str(asset).upper()
-    if asset not in ASSETS:
-        raise ValueError(f"Ativo não suportado: {asset}")
-    if interval not in GRANULARITY:
-        raise ValueError(f"Intervalo não suportado: {interval}")
-    limit = max(1, min(int(limit), 5000))
+def _hyperliquid_candles(asset, interval, limit):
     pair_map = _load_spot_markets()
     coin = pair_map[asset]
     end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -148,25 +178,96 @@ def candles(asset, interval="15m", limit=250):
     }}
     raw = _post_info(payload)
     if not isinstance(raw, list):
-        raise RuntimeError(f"Resposta de candles inválida para {asset} ({coin}).")
+        raise RuntimeError(f"Resposta Hyperliquid inválida para {asset} ({coin}).")
     rows = []
     for item in raw:
         try:
-            rows.append([int(item["t"] / 1000), item["o"], item["h"],
-                         item["l"], item["c"], item["v"]])
+            rows.append([int(item["t"] / 1000), item["o"], item["h"], item["l"], item["c"], item["v"]])
         except (KeyError, TypeError, ValueError):
             continue
-    return _closed_and_fresh(_to_frame(rows), interval).tail(limit).reset_index(drop=True)
+    return _closed_and_fresh(_to_frame(rows), interval).tail(limit).reset_index(drop=True), coin
+
+
+def _binance_candles(asset, interval, limit):
+    symbols = _load_binance_markets()
+    symbol = symbols[asset]
+    response = requests.get(f"{BINANCE_DATA_URL}/api/v3/klines", params={
+        "symbol": symbol, "interval": interval, "limit": min(1000, limit + 3)
+    }, timeout=(5, 15), headers=HEADERS)
+    response.raise_for_status()
+    raw = response.json()
+    if not isinstance(raw, list):
+        raise RuntimeError(f"Resposta Binance inválida para {asset} ({symbol}).")
+    rows = []
+    for item in raw:
+        try:
+            rows.append([int(item[0]), item[1], item[2], item[3], item[4], item[5]])
+        except (IndexError, TypeError, ValueError):
+            continue
+    return _closed_and_fresh(_to_frame(rows, time_unit="ms"), interval).tail(limit).reset_index(drop=True), symbol
+
+
+def _validate_cross_source(primary, secondary, asset, interval):
+    left = primary[["time", "close"]].rename(columns={"close": "hl_close"})
+    right = secondary[["time", "close"]].rename(columns={"close": "bn_close"})
+    common = left.merge(right, on="time", how="inner")
+    if len(common) < MIN_COMMON_CANDLES:
+        raise RuntimeError(f"Validação cruzada {asset} {interval}: apenas {len(common)} candles sincronizados; mínimo {MIN_COMMON_CANDLES}.")
+    common["divergence_pct"] = (common["hl_close"] / common["bn_close"] - 1.0).abs() * 100.0
+    max_divergence = float(common["divergence_pct"].max())
+    if max_divergence > MAX_CROSS_SOURCE_DIVERGENCE_PCT:
+        raise RuntimeError(
+            f"Divergência entre Hyperliquid e Binance em {asset} {interval}: "
+            f"{max_divergence:.3f}% (limite {MAX_CROSS_SOURCE_DIVERGENCE_PCT:.2f}%)."
+        )
+    latest_left, latest_right = primary.iloc[-1].time, secondary.iloc[-1].time
+    if latest_left != latest_right:
+        raise RuntimeError(f"Último candle não sincronizado entre as fontes para {asset} {interval}.")
+    return {"common_candles": len(common), "max_divergence_pct": max_divergence,
+            "hyperliquid_latest": latest_left.isoformat(), "binance_latest": latest_right.isoformat()}
+
+
+def _set_status(asset, interval, status):
+    with _status_lock:
+        _last_source_status[(asset, interval)] = dict(status)
+
+
+def source_health():
+    with _status_lock:
+        return {f"{asset}_{interval}": dict(value)
+                for (asset, interval), value in _last_source_status.items()}
+
+
+def candles(asset, interval="15m", limit=250):
+    asset = str(asset).upper()
+    if asset not in ASSETS:
+        raise ValueError(f"Ativo não suportado: {asset}")
+    if interval not in GRANULARITY:
+        raise ValueError(f"Intervalo não suportado: {interval}")
+    limit = max(1, min(int(limit), 5000))
+    # Fetch both exchanges concurrently. Either source failing blocks the asset.
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="source") as pool:
+        hl_future = pool.submit(_hyperliquid_candles, asset, interval, limit)
+        bn_future = pool.submit(_binance_candles, asset, interval, limit)
+        try:
+            primary, hl_pair = hl_future.result()
+            secondary, bn_pair = bn_future.result()
+            validation = _validate_cross_source(primary, secondary, asset, interval)
+        except Exception as exc:
+            _set_status(asset, interval, {"status": "FAIL", "error": f"{type(exc).__name__}: {exc}"})
+            raise
+    _set_status(asset, interval, {
+        "status": "OK", "hyperliquid_pair": hl_pair, "binance_pair": bn_pair,
+        **validation,
+    })
+    # Hyperliquid remains the primary indicator/volume series; Binance validates it.
+    return primary.tail(limit).reset_index(drop=True)
 
 
 def market_snapshot(interval="15m", limit=250):
-    """Fetch assets concurrently and return validated frames plus per-asset errors."""
     frames, errors = {}, {}
     with ThreadPoolExecutor(max_workers=len(ASSETS), thread_name_prefix="market") as pool:
-        futures = {
-            pool.submit(candles, asset, interval=interval, limit=limit): asset
-            for asset in ASSETS
-        }
+        futures = {pool.submit(candles, asset, interval=interval, limit=limit): asset for asset in ASSETS}
         for future in as_completed(futures):
             asset = futures[future]
             try:
@@ -181,5 +282,5 @@ def prices():
     frames, errors = market_snapshot(interval="15m", limit=3)
     latest = {asset: float(frame.iloc[-1].close) for asset, frame in frames.items()}
     if errors:
-        raise RuntimeError("Falha ao consultar preços: " + " | ".join(f"{a}: {e}" for a, e in errors.items()))
+        raise RuntimeError("Falha na validação cruzada de preços: " + " | ".join(f"{a}: {e}" for a, e in errors.items()))
     return latest
