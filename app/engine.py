@@ -1,4 +1,4 @@
-from .config import RISK, ASSET_CAP, TOTAL_CAP, MAX_POS, RR
+from .config import RISK, MAX_POS, RR
 from .store import balances, equity, open_position, close_position, open_positions, paused
 from .analysis import inspect
 from .market import prices
@@ -72,14 +72,11 @@ def cycle():
         risk_cash = eq * RISK
         qty_by_risk = risk_cash / risk_per_unit
 
-        current_asset_value = b[asset] * p[asset]
-        current_total_exposure = sum(b[a] * p[a] for a in ASSETS)
-        # A compra reduz o patrimônio pelo custo da taxa; calcula a folga já
-        # considerando o denominador pós-compra para não exceder os tetos por arredondamento.
-        room_asset = max(0.0, (eq * ASSET_CAP - current_asset_value) / (1 + ASSET_CAP * fee_rate))
-        room_total = max(0.0, (eq * TOTAL_CAP - current_total_exposure) / (1 + TOTAL_CAP * fee_rate))
+        # Sem tetos fixos de concentração por ativo ou exposição total.
+        # A autonomia continua limitada pelo risco monetário até o stop,
+        # pelo caixa USD disponível (spot, sem empréstimo) e por MAX_POS.
         cash_room = max(0.0, b["USD"] / (1 + fee_rate))
-        qty = min(qty_by_risk, room_asset / px, room_total / px, cash_room / px)
+        qty = min(qty_by_risk, cash_room / px)
         if qty * px < 10:
             continue
 
@@ -103,4 +100,4 @@ def cycle():
         else:
             notes.append(f"{asset}: sinal identificado, mas compra PAPER não executada (caixa insuficiente).")
 
-    return notes or ["Nenhuma operação: filtros técnicos ou limites de risco não atendidos."]
+    return notes or ["Nenhuma operação: filtros técnicos, risco por trade, caixa disponível ou limite de posições não atendidos."]

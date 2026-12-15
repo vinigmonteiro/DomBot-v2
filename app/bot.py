@@ -56,12 +56,12 @@ async def resultado(u,c):
     )
 async def risco(u,c):
     if not await guard(u): return
-    from .config import RISK, ASSET_CAP, TOTAL_CAP, MAX_POS, RR
+    from .config import RISK, MAX_POS, RR
     positions = open_positions()
     await u.message.reply_text(
-        f"Moderado-agressivo | risco planejado {RISK:.1%} por trade | "
-        f"máximo {ASSET_CAP:.0%} por ativo | {TOTAL_CAP:.0%} exposição total | "
-        f"até {MAX_POS} posições | RR mínimo {RR:.1f}:1 | spot sem alavancagem.\n"
+        f"Moderado-agressivo | risco planejado máximo {RISK:.1%} por trade | "
+        f"sem teto fixo de exposição por ativo ou total | até {MAX_POS} posições | "
+        f"RR mínimo {RR:.1f}:1 | spot sem alavancagem; compras limitadas ao caixa disponível.\n"
         f"Posições do bot abertas: {len(positions)}. Carteira inicial: referência patrimonial, sem stops automáticos."
     )
 async def pausar(u,c):
