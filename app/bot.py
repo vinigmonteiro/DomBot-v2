@@ -388,6 +388,8 @@ async def macro(u, c):
             *[f"• {name}: {info.get('status', 'INDEFINIDO')} | consulta {_format_brasilia(info.get('checked_at'))} ({_age_label(info.get('checked_at'))}) | itens {info.get('items', 0)}"
               + (f" | timeout connect/read {info['timeout_seconds'].get('connect')}/{info['timeout_seconds'].get('read')}s" if info.get('timeout_seconds') else "")
               + (f" | tentativas {info.get('attempts')}" if info.get('attempts') is not None else "")
+              + (f" | circuit breaker {info.get('circuit_breaker')}" if info.get('circuit_breaker') else "")
+              + (f" | cooldown restante {info.get('cooldown_remaining_seconds')}s" if info.get('cooldown_remaining_seconds') else "")
               + (f" | timeout transporte connect/read {info['transport_timeout_seconds'].get('connect')}/{info['transport_timeout_seconds'].get('read')}s" if info.get('transport_timeout_seconds') else "")
               + (f" | requests/urllib3 {info['transport_runtime'].get('requests')}/{info['transport_runtime'].get('urllib3')}" if info.get('transport_runtime') else "")
               + (f" | duração tentativa/total {info.get('attempt_duration_seconds')}/{info.get('total_duration_seconds')}s" if info.get('attempt_duration_seconds') is not None else "")

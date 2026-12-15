@@ -3,6 +3,13 @@ from datetime import datetime, timezone
 from app.macro import _severity, _category, _item, _risk_policy
 
 class MacroClassificationTests(unittest.TestCase):
+    def setUp(self):
+        # Each test starts with an isolated GDELT breaker/cache state.
+        import app.macro as macro
+        macro._gdelt_circuit.update(until=0.0, reason=None)
+        macro._gdelt_cache.update(at=0.0, items=[])
+        macro._gdelt_state_loaded = True
+
     def test_high_risk_geopolitical_term(self):
         self.assertEqual(_severity("Missile attack escalates conflict"), "ALTO")
 
@@ -48,6 +55,22 @@ class MacroClassificationTests(unittest.TestCase):
         request.assert_called_once()
         self.assertEqual(request.call_args.args[1], (15, 20))
         self.assertEqual(macro._gdelt_diagnostics["attempts"], 1)
+
+    def test_gdelt_429_opens_breaker_without_retry_or_probe(self):
+        from unittest.mock import patch
+        import requests
+        import app.macro as macro
+        response = requests.Response()
+        response.status_code = 429
+        error = requests.HTTPError("429 rate limited", response=response)
+        with patch.object(macro, "_gdelt_request", side_effect=error) as request, \
+             patch.object(macro, "_gdelt_connectivity_probe") as probe:
+            with self.assertRaises(requests.HTTPError):
+                macro._gdelt_geopolitics()
+        request.assert_called_once()
+        probe.assert_not_called()
+        self.assertEqual(macro._gdelt_diagnostics["circuit_breaker"], "OPEN")
+        self.assertEqual(macro._gdelt_diagnostics["http_status"], 429)
 
     def test_gdelt_request_session_passes_timeout_tuple_to_requests(self):
         from unittest.mock import patch, MagicMock

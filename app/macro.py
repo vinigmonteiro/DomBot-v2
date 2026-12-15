@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import json
 import time
 import socket
 import ssl
@@ -40,6 +41,9 @@ BLS_SERIES = {
 
 CACHE_SECONDS = 900
 GDELT_CACHE_MAX_AGE_SECONDS = 1800
+GDELT_429_COOLDOWN_SECONDS = max(900, int(os.getenv("GDELT_429_COOLDOWN_SECONDS", "1800")))
+GDELT_ERROR_COOLDOWN_SECONDS = max(300, int(os.getenv("GDELT_ERROR_COOLDOWN_SECONDS", "600")))
+GDELT_CACHE_STATE_KEY = "macro.gdelt_state.v1"
 # TLS negotiation occurs inside urllib3's connect phase. A 5s connect timeout
 # was expiring during TLS before the 20s response-read timeout could apply.
 # Enforce a 15s floor even if an older Render variable still says 5.
@@ -54,6 +58,8 @@ _bea_cache = {"at": 0.0, "items": []}
 FED_MAX_AGE_DAYS = 30
 _cache = {"at": 0.0, "data": None}
 _gdelt_cache = {"at": 0.0, "items": []}
+_gdelt_circuit = {"until": 0.0, "reason": None}
+_gdelt_state_loaded = False
 _gdelt_diagnostics = {"attempts": 0, "timeout_seconds": {"connect": GDELT_CONNECT_TIMEOUT_SECONDS, "read": GDELT_READ_TIMEOUT_SECONDS}, "transport_timeout_seconds": None, "attempt_duration_seconds": None, "total_duration_seconds": None, "last_exception_type": None, "last_exception": None, "exception_chain": [], "request_host": "api.gdeltproject.org", "proxy_configured": False, "proxy_hosts": [], "connectivity_probe": None, "fallback_filter_counts": {}}
 _lock = Lock()
 
@@ -559,8 +565,64 @@ def _gdelt_connectivity_probe():
     return result
 
 
+def _load_gdelt_state():
+    """Load bounded GDELT cache/circuit state from the existing persistent SQLite DB."""
+    global _gdelt_state_loaded
+    if _gdelt_state_loaded:
+        return
+    _gdelt_state_loaded = True
+    try:
+        from .store import db
+        with db() as conn:
+            row = conn.execute("SELECT v FROM state WHERE k=?", (GDELT_CACHE_STATE_KEY,)).fetchone()
+        if not row:
+            return
+        payload = json.loads(row[0])
+        cached_at = float(payload.get("cache_at", 0) or 0)
+        cached_items = payload.get("items", [])
+        if cached_at and isinstance(cached_items, list) and time.time() - cached_at <= GDELT_CACHE_MAX_AGE_SECONDS:
+            _gdelt_cache.update(at=cached_at, items=[x for x in cached_items[:50] if isinstance(x, dict)])
+        _gdelt_circuit.update(until=float(payload.get("circuit_until", 0) or 0),
+                              reason=str(payload.get("circuit_reason") or "") or None)
+    except Exception as exc:
+        log.warning("Não foi possível carregar estado persistente GDELT: %s", type(exc).__name__)
+
+
+def _save_gdelt_state():
+    """Persist only small, non-secret cache and breaker metadata."""
+    try:
+        from .store import db
+        payload = {
+            "cache_at": float(_gdelt_cache.get("at", 0) or 0),
+            "items": list(_gdelt_cache.get("items", []))[:50],
+            "circuit_until": float(_gdelt_circuit.get("until", 0) or 0),
+            "circuit_reason": _gdelt_circuit.get("reason"),
+        }
+        with db() as conn:
+            conn.execute("INSERT INTO state(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                         (GDELT_CACHE_STATE_KEY, json.dumps(payload, ensure_ascii=False)))
+    except Exception as exc:
+        log.warning("Não foi possível persistir estado GDELT: %s", type(exc).__name__)
+
+
+def _gdelt_cached_items():
+    age = time.time() - _gdelt_cache["at"] if _gdelt_cache["at"] else None
+    if not _gdelt_cache["items"] or age is None or age > GDELT_CACHE_MAX_AGE_SECONDS:
+        return None
+    stale = []
+    for cached in _gdelt_cache["items"]:
+        item = dict(cached)
+        item["stale"] = True
+        item["cache_age_seconds"] = int(age)
+        item["cache_fetched_at"] = datetime.fromtimestamp(_gdelt_cache["at"], timezone.utc).isoformat()
+        item["summary"] = (item.get("summary", "") + f" | CACHE GDELT desatualizado: {int(age)}s; não conta como fonte disponível.").strip(" |")
+        stale.append(item)
+    return stale
+
+
 def _gdelt_geopolitics():
-    """Fetch GDELT articles; retry once and retain bounded cache only as stale context."""
+    """Fetch GDELT with persistent cooldown, no retry on 429, and stale context cache."""
+    _load_gdelt_state()
     query = '(war OR invasion OR missile OR airstrike OR sanctions OR blockade OR "military escalation" OR "strait of hormuz" OR taiwan)'
     params = {"query": query, "mode": "ArtList", "format": "json",
               "timespan": "24h", "maxrecords": 25, "sort": "DateDesc"}
@@ -569,19 +631,27 @@ def _gdelt_geopolitics():
     _gdelt_diagnostics.update(
         attempts=0,
         timeout_seconds={"connect": effective_timeout[0], "read": effective_timeout[1]},
-        transport_timeout_seconds=None,
-        attempt_duration_seconds=None,
-        total_duration_seconds=None,
-        last_exception_type=None,
-        last_exception=None,
-        exception_chain=[],
+        transport_timeout_seconds=None, attempt_duration_seconds=None, total_duration_seconds=None,
+        last_exception_type=None, last_exception=None, exception_chain=[],
         request_host=urlparse(GDELT_API).netloc,
         requests_version=getattr(requests, "__version__", "unknown"),
         urllib3_version=__import__("urllib3").__version__,
-        proxy_configured=False,
-        proxy_hosts=[],
+        proxy_configured=False, proxy_hosts=[], connectivity_probe=None,
+        http_status=None, circuit_breaker="CLOSED", cooldown_remaining_seconds=0,
     )
+    now = time.time()
+    if _gdelt_circuit["until"] > now:
+        remaining = int(_gdelt_circuit["until"] - now)
+        _gdelt_diagnostics.update(circuit_breaker="OPEN", cooldown_remaining_seconds=remaining,
+                                  circuit_reason=_gdelt_circuit.get("reason"))
+        stale = _gdelt_cached_items()
+        log.warning("GDELT circuit breaker OPEN por %ss (motivo=%s); consulta ignorada.", remaining, _gdelt_circuit.get("reason"))
+        if stale is not None:
+            return stale
+        raise RuntimeError(f"GDELT circuit breaker OPEN; nova tentativa em {remaining}s")
+
     last_error = None
+    data = None
     for attempt in range(2):
         attempt_started = time.monotonic()
         _gdelt_diagnostics["attempts"] = attempt + 1
@@ -601,35 +671,50 @@ def _gdelt_geopolitics():
             safe_error = _safe_gdelt_exception(exc)
             _gdelt_diagnostics["last_exception"] = safe_error
             _gdelt_diagnostics["exception_chain"] = _exception_chain(exc)
-            log.warning(
-                "GDELT failed version=%s attempt=%s/2 elapsed=%.3fs configured_timeout=%r transport_timeout=%r proxy=%s proxy_hosts=%s exception_chain=%s",
-                APP_VERSION, attempt + 1, elapsed, effective_timeout,
-                _gdelt_diagnostics.get("transport_timeout_seconds"),
-                _gdelt_diagnostics.get("proxy_configured"),
-                _gdelt_diagnostics.get("proxy_hosts"),
-                _gdelt_diagnostics.get("exception_chain"),
-            )
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            _gdelt_diagnostics["http_status"] = status_code
+            if status_code == 429:
+                _gdelt_circuit.update(until=time.time() + GDELT_429_COOLDOWN_SECONDS, reason="HTTP_429_RATE_LIMIT")
+                _gdelt_diagnostics.update(circuit_breaker="OPEN", cooldown_seconds=GDELT_429_COOLDOWN_SECONDS,
+                                          http_status=429)
+                _save_gdelt_state()
+            elif status_code and status_code >= 500:
+                _gdelt_circuit.update(until=time.time() + GDELT_ERROR_COOLDOWN_SECONDS, reason=f"HTTP_{status_code}")
+                _gdelt_diagnostics.update(circuit_breaker="OPEN", cooldown_seconds=GDELT_ERROR_COOLDOWN_SECONDS,
+                                          http_status=status_code)
+                _save_gdelt_state()
+            log.warning("GDELT failed version=%s attempt=%s/2 elapsed=%.3fs status=%s timeout=%r transport_timeout=%r exception=%s",
+                        APP_VERSION, attempt + 1, elapsed, status_code, effective_timeout,
+                        _gdelt_diagnostics.get("transport_timeout_seconds"), safe_error)
+            # Rate limits are authoritative: do not hammer the endpoint with a second request.
+            if status_code == 429 or (status_code and status_code >= 500):
+                break
             if attempt == 0:
                 time.sleep(1.0)
-    else:
+
+    if data is None:
         _gdelt_diagnostics["total_duration_seconds"] = round(time.monotonic() - started_total, 3)
-        age = time.time() - _gdelt_cache["at"] if _gdelt_cache["at"] else None
-        if _gdelt_cache["items"] and age is not None and age <= GDELT_CACHE_MAX_AGE_SECONDS:
-            stale = []
-            for cached in _gdelt_cache["items"]:
-                item = dict(cached)
-                item["stale"] = True
-                item["cache_age_seconds"] = int(age)
-                item["summary"] = (item.get("summary", "") + f" | CACHE GDELT desatualizado: {int(age)}s; não conta como fonte disponível.").strip(" |")
-                stale.append(item)
-            log.warning("GDELT indisponível; usando %d itens de cache com idade %ss apenas como contexto.", len(stale), int(age))
+        if _gdelt_circuit["until"] <= time.time():
+            _gdelt_circuit.update(until=time.time() + GDELT_ERROR_COOLDOWN_SECONDS,
+                                  reason=type(last_error).__name__ if last_error else "UNKNOWN_ERROR")
+            _gdelt_diagnostics.update(circuit_breaker="OPEN", cooldown_seconds=GDELT_ERROR_COOLDOWN_SECONDS)
+            _save_gdelt_state()
+        stale = _gdelt_cached_items()
+        if stale is not None:
+            log.warning("GDELT indisponível; usando %d itens do cache persistente como contexto.", len(stale))
             return stale
-        try:
-            _gdelt_diagnostics["connectivity_probe"] = _gdelt_connectivity_probe()
-        except Exception as probe_exc:
-            _gdelt_diagnostics["connectivity_probe"] = {"overall": "ERROR", "exception_type": type(probe_exc).__name__,
-                                                          "message": _safe_gdelt_exception(probe_exc)[:240]}
-        raise last_error
+        # The active circuit breaker already tells us this is a service/rate-limit failure;
+        # a connectivity probe would add latency and another request immediately after a 429.
+        if not (_gdelt_diagnostics.get("http_status") == 429):
+            try:
+                _gdelt_diagnostics["connectivity_probe"] = _gdelt_connectivity_probe()
+            except Exception as probe_exc:
+                _gdelt_diagnostics["connectivity_probe"] = {"overall": "ERROR", "exception_type": type(probe_exc).__name__,
+                                                              "message": _safe_gdelt_exception(probe_exc)[:240]}
+        raise last_error or RuntimeError("GDELT indisponível")
+
+    _gdelt_circuit.update(until=0.0, reason=None)
+    _gdelt_diagnostics.update(circuit_breaker="CLOSED", cooldown_remaining_seconds=0)
     _gdelt_diagnostics["connectivity_probe"] = None
     _gdelt_diagnostics["total_duration_seconds"] = round(time.monotonic() - started_total, 3)
     out = []
@@ -643,6 +728,7 @@ def _gdelt_geopolitics():
             item["summary"] = (item["summary"] + " | notícia agregada pelo GDELT; requer confirmação editorial.").strip(" |")
             out.append(item)
     _gdelt_cache.update(at=time.time(), items=[dict(x) for x in out])
+    _save_gdelt_state()
     return out
 
 
@@ -792,6 +878,8 @@ def collect(force=False):
                     source_status[name]["proxy_configured"] = _gdelt_diagnostics.get("proxy_configured")
                     source_status[name]["proxy_hosts"] = _gdelt_diagnostics.get("proxy_hosts", [])
                     source_status[name]["connectivity_probe"] = _gdelt_diagnostics.get("connectivity_probe")
+                    source_status[name]["circuit_breaker"] = _gdelt_diagnostics.get("circuit_breaker", "CLOSED")
+                    source_status[name]["cooldown_remaining_seconds"] = _gdelt_diagnostics.get("cooldown_remaining_seconds", 0)
                 if stale:
                     cache_ages = [int(x.get("cache_age_seconds", 0)) for x in values if x.get("stale")]
                     source_status[name]["cache_age_seconds"] = max(cache_ages) if cache_ages else None
@@ -826,6 +914,8 @@ def collect(force=False):
                     source_status[name]["proxy_configured"] = _gdelt_diagnostics.get("proxy_configured")
                     source_status[name]["proxy_hosts"] = _gdelt_diagnostics.get("proxy_hosts", [])
                     source_status[name]["connectivity_probe"] = _gdelt_diagnostics.get("connectivity_probe")
+                    source_status[name]["circuit_breaker"] = _gdelt_diagnostics.get("circuit_breaker", "CLOSED")
+                    source_status[name]["cooldown_remaining_seconds"] = _gdelt_diagnostics.get("cooldown_remaining_seconds", 0)
                 log.warning("Fonte macro %s indisponível: %s", name, message)
                 return []
 
