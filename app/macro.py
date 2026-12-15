@@ -12,7 +12,7 @@ import time
 from datetime import datetime, timezone
 from threading import Lock
 from urllib.parse import urlparse
-from requests.adapters import HTTPAdapter
+from requests.adapters import HTTPAdapter, TimeoutSauce
 from .version import APP_VERSION
 
 import xml.etree.ElementTree as ET
@@ -27,6 +27,7 @@ BLS_API = "https://api.bls.gov/publicAPI/v1/timeseries/data/"
 BEA_API = "https://apps.bea.gov/api/data"
 BEA_API_KEY = os.getenv("BEA_API_KEY", "").strip()
 GDELT_API = "https://api.gdeltproject.org/api/v2/doc/doc"
+BBC_WORLD_FEED = "https://feeds.bbci.co.uk/news/world/rss.xml"
 BLS_SERIES = {
     "LNS14000000": "Taxa de desemprego dos EUA",
     "CES0000000001": "Emprego não agrícola (payroll) dos EUA",
@@ -46,7 +47,7 @@ _bea_cache = {"at": 0.0, "items": []}
 FED_MAX_AGE_DAYS = 30
 _cache = {"at": 0.0, "data": None}
 _gdelt_cache = {"at": 0.0, "items": []}
-_gdelt_diagnostics = {"attempts": 0, "timeout_seconds": {"connect": GDELT_CONNECT_TIMEOUT_SECONDS, "read": GDELT_READ_TIMEOUT_SECONDS}, "last_exception_type": None, "last_exception": None, "request_host": "api.gdeltproject.org"}
+_gdelt_diagnostics = {"attempts": 0, "timeout_seconds": {"connect": GDELT_CONNECT_TIMEOUT_SECONDS, "read": GDELT_READ_TIMEOUT_SECONDS}, "transport_timeout_seconds": None, "attempt_duration_seconds": None, "total_duration_seconds": None, "last_exception_type": None, "last_exception": None, "exception_chain": [], "request_host": "api.gdeltproject.org", "proxy_configured": False, "proxy_hosts": []}
 _lock = Lock()
 
 FED_TERMS = ("fomc", "federal funds", "monetary policy", "interest rate", "policy rate", "inflation", "balance sheet")
@@ -368,12 +369,54 @@ def _bea_nipa_items():
 
 
 class _GDELTTimeoutAuditAdapter(HTTPAdapter):
-    """Log the exact timeout tuple received by Requests' transport adapter."""
+    """Convert and audit the exact urllib3 timeout object used by the transport."""
 
     def send(self, request, **kwargs):
-        timeout = kwargs.get("timeout")
-        log.info("GDELT transport send host=%s timeout_argument=%r", urlparse(request.url).netloc, timeout)
+        configured = kwargs.get("timeout")
+        if isinstance(configured, tuple):
+            effective = TimeoutSauce(connect=configured[0], read=configured[1])
+        elif isinstance(configured, (int, float)):
+            effective = TimeoutSauce(total=float(configured))
+        else:
+            effective = configured
+        if effective is not None and hasattr(effective, "connect_timeout"):
+            actual = {
+                "connect": effective.connect_timeout,
+                "read": effective.read_timeout,
+            }
+        else:
+            actual = {"connect": None, "read": None}
+        _gdelt_diagnostics["transport_timeout_seconds"] = actual
+        log.info(
+            "GDELT urllib3 timeout host=%s configured=%r effective_connect=%r effective_read=%r",
+            urlparse(request.url).netloc, configured, actual["connect"], actual["read"]
+        )
+        kwargs["timeout"] = effective
         return super().send(request, **kwargs)
+
+
+def _proxy_diagnostics(session, url):
+    """Expose proxy presence and host only; never log proxy credentials or query data."""
+    try:
+        proxies = requests.utils.get_environ_proxies(url) if session.trust_env else {}
+        hosts = []
+        for proxy in proxies.values():
+            parsed = urlparse(str(proxy))
+            if parsed.hostname:
+                hosts.append(f"{parsed.scheme or 'proxy'}://{parsed.hostname}:{parsed.port or 'default'}")
+        return {"proxy_configured": bool(hosts), "proxy_hosts": sorted(set(hosts))}
+    except Exception:
+        return {"proxy_configured": None, "proxy_hosts": []}
+
+
+def _exception_chain(exc):
+    """Return a short, cycle-safe chain of transport exception types/messages."""
+    chain, seen, current = [], set(), exc
+    while current is not None and id(current) not in seen and len(chain) < 5:
+        seen.add(id(current))
+        chain.append({"type": type(current).__name__, "message": _safe_gdelt_exception(current)})
+        current = current.__cause__ or current.__context__
+    return chain
 
 
 def _safe_gdelt_exception(exc):
@@ -385,9 +428,10 @@ def _safe_gdelt_exception(exc):
 
 
 def _gdelt_request(params, timeout, attempt):
-    """Perform GDELT request through an isolated session with an auditable timeout."""
+    """Perform GDELT request and audit the timeout object passed to urllib3."""
     with requests.Session() as session:
         session.mount("https://", _GDELTTimeoutAuditAdapter(max_retries=0))
+        _gdelt_diagnostics.update(_proxy_diagnostics(session, GDELT_API))
         return session.get(
             GDELT_API,
             params=params,
@@ -397,20 +441,28 @@ def _gdelt_request(params, timeout, attempt):
 
 
 def _gdelt_geopolitics():
-    """Fetch recent GDELT articles; retry once and expose cached results as stale only."""
+    """Fetch GDELT articles; retry once and retain bounded cache only as stale context."""
     query = '(war OR invasion OR missile OR airstrike OR sanctions OR blockade OR "military escalation" OR "strait of hormuz" OR taiwan)'
     params = {"query": query, "mode": "ArtList", "format": "json",
               "timespan": "24h", "maxrecords": 25, "sort": "DateDesc"}
     effective_timeout = (GDELT_CONNECT_TIMEOUT_SECONDS, GDELT_READ_TIMEOUT_SECONDS)
+    started_total = time.monotonic()
     _gdelt_diagnostics.update(
         attempts=0,
         timeout_seconds={"connect": effective_timeout[0], "read": effective_timeout[1]},
+        transport_timeout_seconds=None,
+        attempt_duration_seconds=None,
+        total_duration_seconds=None,
         last_exception_type=None,
         last_exception=None,
+        exception_chain=[],
         request_host=urlparse(GDELT_API).netloc,
+        proxy_configured=False,
+        proxy_hosts=[],
     )
     last_error = None
     for attempt in range(2):
+        attempt_started = time.monotonic()
         _gdelt_diagnostics["attempts"] = attempt + 1
         try:
             log.info("GDELT request version=%s host=%s timeout connect/read=%s/%ss attempt=%s",
@@ -418,17 +470,28 @@ def _gdelt_geopolitics():
             response = _gdelt_request(params, effective_timeout, attempt + 1)
             response.raise_for_status()
             data = response.json()
+            _gdelt_diagnostics["attempt_duration_seconds"] = round(time.monotonic() - attempt_started, 3)
             break
         except Exception as exc:
             last_error = exc
+            elapsed = round(time.monotonic() - attempt_started, 3)
+            _gdelt_diagnostics["attempt_duration_seconds"] = elapsed
             _gdelt_diagnostics["last_exception_type"] = type(exc).__name__
             safe_error = _safe_gdelt_exception(exc)
             _gdelt_diagnostics["last_exception"] = safe_error
-            log.warning("GDELT request failed version=%s attempt=%s/2 timeout_argument=%r exception_type=%s exception=%s",
-                        APP_VERSION, attempt + 1, effective_timeout, type(exc).__name__, safe_error)
+            _gdelt_diagnostics["exception_chain"] = _exception_chain(exc)
+            log.warning(
+                "GDELT failed version=%s attempt=%s/2 elapsed=%.3fs configured_timeout=%r transport_timeout=%r proxy=%s proxy_hosts=%s exception_chain=%s",
+                APP_VERSION, attempt + 1, elapsed, effective_timeout,
+                _gdelt_diagnostics.get("transport_timeout_seconds"),
+                _gdelt_diagnostics.get("proxy_configured"),
+                _gdelt_diagnostics.get("proxy_hosts"),
+                _gdelt_diagnostics.get("exception_chain"),
+            )
             if attempt == 0:
                 time.sleep(1.0)
     else:
+        _gdelt_diagnostics["total_duration_seconds"] = round(time.monotonic() - started_total, 3)
         age = time.time() - _gdelt_cache["at"] if _gdelt_cache["at"] else None
         if _gdelt_cache["items"] and age is not None and age <= GDELT_CACHE_MAX_AGE_SECONDS:
             stale = []
@@ -436,11 +499,12 @@ def _gdelt_geopolitics():
                 item = dict(cached)
                 item["stale"] = True
                 item["cache_age_seconds"] = int(age)
-                item["summary"] = (item.get("summary", "") + f" | CACHE GDELT desatualizado: {int(age)}s; não conta como fonte disponível nesta coleta.").strip(" |")
+                item["summary"] = (item.get("summary", "") + f" | CACHE GDELT desatualizado: {int(age)}s; não conta como fonte disponível.").strip(" |")
                 stale.append(item)
             log.warning("GDELT indisponível; usando %d itens de cache com idade %ss apenas como contexto.", len(stale), int(age))
             return stale
         raise last_error
+    _gdelt_diagnostics["total_duration_seconds"] = round(time.monotonic() - started_total, 3)
     out = []
     for article in data.get("articles", []):
         title = article.get("title", "")
@@ -453,6 +517,30 @@ def _gdelt_geopolitics():
             out.append(item)
     _gdelt_cache.update(at=time.time(), items=[dict(x) for x in out])
     return out
+
+
+def _geopolitical_rss_fallback():
+    """Secondary editorial RSS context; never substitutes for GDELT health/coverage."""
+    candidates = _read_rss(BBC_WORLD_FEED, "BBC World RSS (fallback)", timeout=(5, 12))
+    now = datetime.now(timezone.utc).timestamp()
+    selected = []
+    for item in candidates:
+        text = f"{item.get('title', '')} {item.get('summary', '')}".lower()
+        published = item.get("published_at")
+        if not any(term in text for term in GEO_TERMS):
+            continue
+        if published:
+            try:
+                age = now - datetime.fromisoformat(published.replace("Z", "+00:00")).timestamp()
+                if age > 48 * 3600 or age < -3600:
+                    continue
+            except Exception:
+                continue
+        else:
+            continue
+        item["summary"] = (item.get("summary", "") + " | FONTE ALTERNATIVA: BBC World RSS; GDELT primário indisponível. Contexto, não sinal de trading.").strip(" |")
+        selected.append(item)
+    return selected[:15]
 
 
 def _risk_policy(sources_ok, high_count, moderate_count):
@@ -489,6 +577,11 @@ def collect(force=False):
                     source_status[name]["timeout_seconds"] = dict(_gdelt_diagnostics.get("timeout_seconds", timeout_info))
                     source_status[name]["attempts"] = int(_gdelt_diagnostics.get("attempts", 0))
                     source_status[name]["request_host"] = _gdelt_diagnostics.get("request_host", "api.gdeltproject.org")
+                    source_status[name]["transport_timeout_seconds"] = _gdelt_diagnostics.get("transport_timeout_seconds")
+                    source_status[name]["attempt_duration_seconds"] = _gdelt_diagnostics.get("attempt_duration_seconds")
+                    source_status[name]["total_duration_seconds"] = _gdelt_diagnostics.get("total_duration_seconds")
+                    source_status[name]["proxy_configured"] = _gdelt_diagnostics.get("proxy_configured")
+                    source_status[name]["proxy_hosts"] = _gdelt_diagnostics.get("proxy_hosts", [])
                 if stale:
                     cache_ages = [int(x.get("cache_age_seconds", 0)) for x in values if x.get("stale")]
                     source_status[name]["cache_age_seconds"] = max(cache_ages) if cache_ages else None
@@ -515,6 +608,12 @@ def collect(force=False):
                     source_status[name]["request_host"] = _gdelt_diagnostics.get("request_host", "api.gdeltproject.org")
                     source_status[name]["transport_exception_type"] = _gdelt_diagnostics.get("last_exception_type")
                     source_status[name]["transport_exception"] = _gdelt_diagnostics.get("last_exception")
+                    source_status[name]["exception_chain"] = _gdelt_diagnostics.get("exception_chain", [])
+                    source_status[name]["transport_timeout_seconds"] = _gdelt_diagnostics.get("transport_timeout_seconds")
+                    source_status[name]["attempt_duration_seconds"] = _gdelt_diagnostics.get("attempt_duration_seconds")
+                    source_status[name]["total_duration_seconds"] = _gdelt_diagnostics.get("total_duration_seconds")
+                    source_status[name]["proxy_configured"] = _gdelt_diagnostics.get("proxy_configured")
+                    source_status[name]["proxy_hosts"] = _gdelt_diagnostics.get("proxy_hosts", [])
                 log.warning("Fonte macro %s indisponível: %s", name, message)
                 return []
 
@@ -531,6 +630,13 @@ def collect(force=False):
         items.extend(run_source("BEA", _bea_nipa_items))
         gdelt_items = run_source("GDELT", _gdelt_geopolitics)
         items.extend(gdelt_items)
+        if source_status.get("GDELT", {}).get("status") == "ERROR":
+            fallback_items = run_source("GDELT fallback", _geopolitical_rss_fallback, counts=False)
+            items.extend(fallback_items)
+            source_status["GDELT fallback"]["role"] = "CONTEXT_ONLY_NOT_PRIMARY_COVERAGE"
+            source_status["GDELT fallback"]["primary_source"] = "GDELT"
+            if fallback_items:
+                errors.append(f"GDELT: fonte primária indisponível; BBC World RSS forneceu {len(fallback_items)} notícias de contexto, sem substituir a cobertura primária")
 
         dedup, seen = [], set()
         for item in items:

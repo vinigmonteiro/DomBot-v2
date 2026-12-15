@@ -1,4 +1,8 @@
-DomBot Intelligence 2.6.5 — PAPER ONLY
+DomBot Intelligence 2.6.6 — PAPER ONLY
+
+## Versão 2.6.6 — Diagnóstico de transporte GDELT e fallback geopolítico (PAPER)
+
+A camada HTTP converte explicitamente o timeout de conexão/leitura em `urllib3.util.Timeout` e registra o objeto efetivo entregue ao transporte, duração das tentativas, cadeia de exceções e presença/host de proxy sem credenciais. Quando GDELT falha, BBC World RSS é consultado como fonte editorial secundária, filtrada por termos geopolíticos e recência de até 48 horas. O fallback é exibido separadamente e não conta como cobertura primária disponível: o estado macro permanece parcial e a política conservadora de risco não é relaxada. Estratégia, parâmetros de risco, `/comandos` e banco persistente permanecem inalterados. Consulte `RELEASE_NOTES_2.6.6.md`.
 
 # DomBot Intelligence
 Telegram-based autonomous paper-trading research bot for SOL, HYPE and BTC.

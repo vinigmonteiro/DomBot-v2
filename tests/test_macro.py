@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timezone
 from app.macro import _severity, _category, _item, _risk_policy
 
 class MacroClassificationTests(unittest.TestCase):
@@ -68,7 +69,9 @@ class MacroClassificationTests(unittest.TestCase):
         with patch.object(HTTPAdapter, "send", return_value=fake_response) as send:
             result = macro._gdelt_request({"query": "test"}, (5, 15), 1)
         self.assertIs(result, fake_response)
-        self.assertEqual(send.call_args.kwargs["timeout"], (5, 15))
+        effective = send.call_args.kwargs["timeout"]
+        self.assertEqual(effective.connect_timeout, 5)
+        self.assertEqual(effective.read_timeout, 15)
 
     def test_gdelt_exception_redacts_query_string(self):
         import app.macro as macro
@@ -345,3 +348,65 @@ class MacroReliability264Tests(unittest.TestCase):
             rss.assert_not_called()
         finally:
             macro._cache.update(old_cache)
+
+
+class MacroReliability266Tests(unittest.TestCase):
+    def test_gdelt_transport_uses_explicit_urllib3_timeout_object(self):
+        from unittest.mock import patch
+        import requests
+        import app.macro as macro
+        from requests.adapters import HTTPAdapter
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b"{}"
+        with patch.object(HTTPAdapter, "send", return_value=response) as send:
+            macro._gdelt_request({"query": "x"}, (5, 15), 1)
+        actual = send.call_args.kwargs["timeout"]
+        self.assertEqual(actual.connect_timeout, 5)
+        self.assertEqual(actual.read_timeout, 15)
+        self.assertEqual(macro._gdelt_diagnostics["transport_timeout_seconds"], {"connect": 5, "read": 15})
+
+    def test_proxy_diagnostics_never_expose_proxy_credentials(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        session = type("Session", (), {"trust_env": True})()
+        with patch.object(macro.requests.utils, "get_environ_proxies", return_value={"https": "http://user:secret@proxy.example:8080"}):
+            result = macro._proxy_diagnostics(session, macro.GDELT_API)
+        self.assertTrue(result["proxy_configured"])
+        self.assertEqual(result["proxy_hosts"], ["http://proxy.example:8080"])
+        self.assertNotIn("secret", str(result))
+
+    def test_bbc_fallback_filters_non_geopolitical_and_old_items(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        now = datetime.now(timezone.utc).isoformat()
+        candidates = [
+            {"title": "Military escalation reported", "summary": "Conflict update", "published_at": now, "source": "BBC World RSS (fallback)"},
+            {"title": "Bitcoin rises", "summary": "Market update", "published_at": now, "source": "BBC World RSS (fallback)"},
+            {"title": "Old war report", "summary": "Conflict", "published_at": "2020-01-01T00:00:00+00:00", "source": "BBC World RSS (fallback)"},
+        ]
+        with patch.object(macro, "_read_rss", return_value=candidates):
+            items = macro._geopolitical_rss_fallback()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["title"], "Military escalation reported")
+        self.assertIn("FONTE ALTERNATIVA", items[0]["summary"])
+
+    def test_fallback_does_not_count_as_primary_coverage_or_remove_caution(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        old_cache = dict(macro._cache)
+        macro._cache.update(at=0.0, data=None)
+        with patch.object(macro, "_read_rss", side_effect=[[], [], [{"title": "Military escalation", "summary": "Conflict", "published_at": datetime.now(timezone.utc).isoformat(), "source": "BBC World RSS (fallback)", "severity": "ALTO", "category": "GEOPOLÍTICA", "url": "https://bbc.example/news"}]]), \
+             patch.object(macro, "_bls_latest", return_value=[{"title": "BLS", "source": "BLS API", "severity": "INFORMATIVO"}]), \
+             patch.object(macro, "_bea_nipa_items", return_value=[{"title": "BEA", "source": "BEA", "severity": "INFORMATIVO"}]), \
+             patch.object(macro, "_gdelt_geopolitics", side_effect=TimeoutError("read timeout=5")), \
+             patch.object(macro.time, "sleep"):
+            try:
+                result = macro.collect(force=True)
+            finally:
+                macro._cache.update(old_cache)
+        self.assertEqual(result["source_status"]["GDELT"]["status"], "ERROR")
+        self.assertEqual(result["source_status"]["GDELT fallback"]["role"], "CONTEXT_ONLY_NOT_PRIMARY_COVERAGE")
+        self.assertFalse(result["source_status"]["GDELT fallback"]["counts_as_available"])
+        self.assertEqual(result["risk_multiplier"], 0.50)
+        self.assertEqual(result["sources_ok"], 4)
