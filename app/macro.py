@@ -14,7 +14,7 @@ import ssl
 from datetime import datetime, timezone
 from threading import Lock
 from urllib.parse import urlparse, urlencode, urlunparse, parse_qsl
-from requests.adapters import HTTPAdapter
+from requests.adapters import HTTPAdapter, TimeoutSauce
 from .version import APP_VERSION
 
 import xml.etree.ElementTree as ET
@@ -150,11 +150,9 @@ def _read_rss(url, source, timeout=(3, 7)):
         if not link:
             node = entry.find("{http://www.w3.org/2005/Atom}link")
             link = node.attrib.get("href", "") if node is not None else ""
-        published = child_text("pubDate") or child_text("published") or child_text("updated")
-        try:
-            published_at = parsedate_to_datetime(published).astimezone(timezone.utc).isoformat() if published else None
-        except Exception:
-            published_at = None
+        published = (child_text("pubDate") or child_text("published") or child_text("updated")
+                     or child_text("date") or child_text("{http://purl.org/dc/elements/1.1/}date"))
+        published_at = _normalize_date(published)
         summary = child_text("description") or child_text("summary")
         item = _item(title, link, source, published_at, summary)
         if item:
@@ -383,18 +381,30 @@ class _GDELTTimeoutAuditAdapter(HTTPAdapter):
 
     def send(self, request, **kwargs):
         configured = kwargs.get("timeout")
+        # Convert explicitly at the adapter boundary. This makes the exact
+        # urllib3 Timeout object inspectable and avoids any later ambiguity
+        # about tuple interpretation inside Requests.
         if isinstance(configured, tuple) and len(configured) == 2:
-            actual = {"connect": float(configured[0]), "read": float(configured[1])}
+            transport_timeout = TimeoutSauce(connect=float(configured[0]), read=float(configured[1]))
         elif isinstance(configured, (int, float)):
-            actual = {"connect": float(configured), "read": float(configured)}
+            transport_timeout = TimeoutSauce(connect=float(configured), read=float(configured))
+        elif isinstance(configured, TimeoutSauce):
+            transport_timeout = configured
         else:
-            actual = {"connect": None, "read": None}
+            transport_timeout = TimeoutSauce(connect=None, read=None)
+        kwargs["timeout"] = transport_timeout
+        actual = {
+            "connect": transport_timeout.connect_timeout,
+            "read": transport_timeout.read_timeout,
+            "total": transport_timeout.total,
+            "type": type(transport_timeout).__name__,
+        }
         _gdelt_diagnostics["transport_timeout_seconds"] = actual
         log.info(
-            "GDELT Requests native timeout host=%s connect=%r read=%r",
-            urlparse(request.url).netloc, actual["connect"], actual["read"]
+            "GDELT urllib3 timeout host=%s type=%s connect=%r read=%r total=%r",
+            urlparse(request.url).netloc, actual["type"], actual["connect"],
+            actual["read"], actual["total"]
         )
-        # Do not wrap or mutate the timeout: Requests handles tuple -> urllib3 Timeout.
         return super().send(request, **kwargs)
 
 
@@ -453,8 +463,9 @@ def _gdelt_connectivity_probe():
     try:
         started = time.monotonic()
         addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        resolved = sorted({entry[4][0] for entry in addresses if entry and entry[4]})
         result["stages"]["dns"] = {"status": "OK", "duration_seconds": round(time.monotonic()-started, 3),
-                                    "address_count": len(addresses)}
+                                    "address_count": len(addresses), "addresses": resolved[:4]}
     except Exception as exc:
         result["stages"]["dns"] = {"status": "ERROR", "exception_type": type(exc).__name__,
                                     "message": _safe_gdelt_exception(exc)[:240]}
@@ -482,11 +493,14 @@ def _gdelt_connectivity_probe():
         tls_sock.settimeout(GDELT_PROBE_TIMEOUT_SECONDS)
         started = time.monotonic()
         tls_sock.do_handshake()
+        cert = tls_sock.getpeercert() or {}
         result["stages"]["tls"] = {"status": "OK", "duration_seconds": round(time.monotonic()-started, 3),
                                     "tls_version": tls_sock.version(),
-                                    "cipher": (tls_sock.cipher() or [None])[0]}
+                                    "cipher": (tls_sock.cipher() or [None])[0],
+                                    "certificate_present": bool(cert)}
     except Exception as exc:
-        result["stages"]["tls"] = {"status": "ERROR", "exception_type": type(exc).__name__,
+        result["stages"]["tls"] = {"status": "ERROR", "duration_seconds": round(time.monotonic()-started, 3),
+                                    "exception_type": type(exc).__name__,
                                     "message": _safe_gdelt_exception(exc)[:240]}
         result["overall"] = "ERROR"
         return result
@@ -505,7 +519,8 @@ def _gdelt_connectivity_probe():
                                      "duration_seconds": round(time.monotonic()-started, 3),
                                      "status_code": status_code}
     except Exception as exc:
-        result["stages"]["http"] = {"status": "ERROR", "exception_type": type(exc).__name__,
+        result["stages"]["http"] = {"status": "ERROR", "duration_seconds": round(time.monotonic()-started, 3),
+                                     "exception_type": type(exc).__name__,
                                      "message": _safe_gdelt_exception(exc)[:240]}
     finally:
         for connection in (tls_sock, sock):
@@ -536,6 +551,8 @@ def _gdelt_geopolitics():
         last_exception=None,
         exception_chain=[],
         request_host=urlparse(GDELT_API).netloc,
+        requests_version=getattr(requests, "__version__", "unknown"),
+        urllib3_version=__import__("urllib3").__version__,
         proxy_configured=False,
         proxy_hosts=[],
     )
@@ -613,6 +630,11 @@ GEO_EVENT_ACTION_TERMS = (
     "retaliated", "retaliation", "explosion", "detonation", "hostages seized",
     "border closed", "border clashes", "troops crossed", "withdrawal", "peace deal",
     "ceasefire deal", "mobilized", "mobilised", "military operation", "naval operation",
+    "announced", "warned", "threatened", "threatens", "signed", "agreed", "agreement reached",
+    "deal reached", "ordered", "urged", "pledged", "called for", "condemned", "rejected",
+    "approved", "imposed", "lifted", "suspended", "withdrew", "expelled", "evacuated",
+    "released", "responded", "held talks", "peace talks", "ceasefire talks", "met with",
+    "border crossing", "crossed the border", "military buildup", "troop buildup",
 )
 GEO_HIGH_RISK_PHRASES = (
     "military escalation", "missile strike", "missile attack", "airstrike", "air strike",
@@ -648,7 +670,8 @@ def _geopolitical_rss_fallback():
     now = datetime.now(timezone.utc).timestamp()
     selected, seen_urls, seen_titles = [], set(), set()
     counts = {"feed_items": len(candidates), "geopolitical_matches": 0,
-              "action_matches": 0, "recent_matches": 0, "selected": 0}
+              "action_matches": 0, "dated_action_matches": 0,
+              "recent_matches": 0, "selected": 0}
     for original in candidates:
         item = dict(original)
         text = f"{item.get('title', '')} {item.get('summary', '')}".lower()
@@ -662,8 +685,12 @@ def _geopolitical_rss_fallback():
         counts["action_matches"] += 1
         if not published:
             continue
+        counts["dated_action_matches"] += 1
         try:
-            published_ts = datetime.fromisoformat(published.replace("Z", "+00:00")).timestamp()
+            normalized = _normalize_date(published)
+            if not normalized:
+                continue
+            published_ts = datetime.fromisoformat(normalized.replace("Z", "+00:00")).timestamp()
             age = now - published_ts
             if age > GDELT_FALLBACK_MAX_AGE_HOURS * 3600 or age < -3600:
                 continue
@@ -726,6 +753,7 @@ def collect(force=False):
                     source_status[name]["attempts"] = int(_gdelt_diagnostics.get("attempts", 0))
                     source_status[name]["request_host"] = _gdelt_diagnostics.get("request_host", "api.gdeltproject.org")
                     source_status[name]["transport_timeout_seconds"] = _gdelt_diagnostics.get("transport_timeout_seconds")
+                    source_status[name]["transport_runtime"] = {"requests": _gdelt_diagnostics.get("requests_version"), "urllib3": _gdelt_diagnostics.get("urllib3_version")}
                     source_status[name]["attempt_duration_seconds"] = _gdelt_diagnostics.get("attempt_duration_seconds")
                     source_status[name]["total_duration_seconds"] = _gdelt_diagnostics.get("total_duration_seconds")
                     source_status[name]["proxy_configured"] = _gdelt_diagnostics.get("proxy_configured")
@@ -759,6 +787,7 @@ def collect(force=False):
                     source_status[name]["transport_exception"] = _gdelt_diagnostics.get("last_exception")
                     source_status[name]["exception_chain"] = _gdelt_diagnostics.get("exception_chain", [])
                     source_status[name]["transport_timeout_seconds"] = _gdelt_diagnostics.get("transport_timeout_seconds")
+                    source_status[name]["transport_runtime"] = {"requests": _gdelt_diagnostics.get("requests_version"), "urllib3": _gdelt_diagnostics.get("urllib3_version")}
                     source_status[name]["attempt_duration_seconds"] = _gdelt_diagnostics.get("attempt_duration_seconds")
                     source_status[name]["total_duration_seconds"] = _gdelt_diagnostics.get("total_duration_seconds")
                     source_status[name]["proxy_configured"] = _gdelt_diagnostics.get("proxy_configured")

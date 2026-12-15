@@ -389,13 +389,14 @@ async def macro(u, c):
               + (f" | timeout connect/read {info['timeout_seconds'].get('connect')}/{info['timeout_seconds'].get('read')}s" if info.get('timeout_seconds') else "")
               + (f" | tentativas {info.get('attempts')}" if info.get('attempts') is not None else "")
               + (f" | timeout transporte connect/read {info['transport_timeout_seconds'].get('connect')}/{info['transport_timeout_seconds'].get('read')}s" if info.get('transport_timeout_seconds') else "")
+              + (f" | requests/urllib3 {info['transport_runtime'].get('requests')}/{info['transport_runtime'].get('urllib3')}" if info.get('transport_runtime') else "")
               + (f" | duração tentativa/total {info.get('attempt_duration_seconds')}/{info.get('total_duration_seconds')}s" if info.get('attempt_duration_seconds') is not None else "")
               + (f" | proxy {('sim' if info.get('proxy_configured') else 'não')}" + (f" ({', '.join(info.get('proxy_hosts', []))})" if info.get('proxy_hosts') else "") if info.get('proxy_configured') is not None else "")
               + (f" | cadeia { ' > '.join(x.get('type', '?') for x in info.get('exception_chain', []))}" if info.get('exception_chain') else "")
-              + (" | probe DNS/TCP/TLS/HTTP: " + ", ".join(f"{stage}={detail.get('status')}" + (f"/{detail.get('status_code')}" if detail.get('status_code') is not None else "") for stage, detail in info.get('connectivity_probe', {}).get('stages', {}).items()) if info.get('connectivity_probe') else "")
+              + (" | probe DNS/TCP/TLS/HTTP: " + ", ".join(f"{stage}={detail.get('status')}" + (f"/{detail.get('status_code')}" if detail.get('status_code') is not None else "") + (f" ({detail.get('exception_type')}: {detail.get('message')})" if detail.get('status') == 'ERROR' else "") for stage, detail in info.get('connectivity_probe', {}).get('stages', {}).items()) if info.get('connectivity_probe') else "")
               + (f" | exceção transporte {info.get('transport_exception_type')}: {info.get('transport_exception')}" if info.get('transport_exception') else "")
               + (f" | cache da última consulta há {info.get('cache_age_seconds')}s" if info.get('cache_age_seconds') is not None else "")
-              + (" | filtro BBC feed/geo/ação/recente/selecionadas " + "/".join(str(info.get('filter_counts', {}).get(k, 0)) for k in ("feed_items", "geopolitical_matches", "action_matches", "recent_matches", "selected")) if info.get('filter_counts') else "")
+              + (" | filtro BBC feed/geo/ação/datadas/recentes/selecionadas " + "/".join(str(info.get('filter_counts', {}).get(k, 0)) for k in ("feed_items", "geopolitical_matches", "action_matches", "dated_action_matches", "recent_matches", "selected")) if info.get('filter_counts') else "")
               for name, info in data.get('source_status', {}).items()],
             "\nFontes: Federal Reserve, BLS, BEA e GDELT (primária); BBC World RSS pode aparecer como fallback de contexto, sem substituir a cobertura primária.",
             "ℹ️ Notícias e indicadores são contexto; não comprovam causalidade nem geram sinais de compra.",
@@ -692,6 +693,9 @@ async def saude(u, c):
             if info.get("transport_timeout_seconds"):
                 actual = info["transport_timeout_seconds"]
                 detail += f" | timeout transporte connect/read {actual.get('connect')}/{actual.get('read')}s"
+            if info.get("transport_runtime"):
+                runtime = info["transport_runtime"]
+                detail += f" | requests/urllib3 {runtime.get('requests')}/{runtime.get('urllib3')}"
             if info.get("attempt_duration_seconds") is not None:
                 detail += f" | duração tentativa/total {info.get('attempt_duration_seconds')}/{info.get('total_duration_seconds')}s"
             if info.get("proxy_configured") is not None:
@@ -706,7 +710,7 @@ async def saude(u, c):
                 detail += f" | probe independente {probe.get('overall', 'INDEFINIDO')}: {stages}"
             if info.get("filter_counts"):
                 counts = info["filter_counts"]
-                detail += " | filtro BBC feed/geo/ação/recente/selecionadas " + "/".join(str(counts.get(k, 0)) for k in ("feed_items", "geopolitical_matches", "action_matches", "recent_matches", "selected"))
+                detail += " | filtro BBC feed/geo/ação/datadas/recentes/selecionadas " + "/".join(str(counts.get(k, 0)) for k in ("feed_items", "geopolitical_matches", "action_matches", "dated_action_matches", "recent_matches", "selected"))
             if info.get("role"):
                 detail += f" | função {info.get('role')}"
             if info.get("transport_exception_type"):

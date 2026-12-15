@@ -70,7 +70,9 @@ class MacroClassificationTests(unittest.TestCase):
             result = macro._gdelt_request({"query": "test"}, (5, 20), 1)
         self.assertIs(result, fake_response)
         effective = send.call_args.kwargs["timeout"]
-        self.assertEqual(effective, (5, 20))
+        self.assertEqual(effective.connect_timeout, 5)
+        self.assertEqual(effective.read_timeout, 20)
+        self.assertEqual(effective.total, None)
 
     def test_gdelt_exception_redacts_query_string(self):
         import app.macro as macro
@@ -351,7 +353,7 @@ class MacroReliability264Tests(unittest.TestCase):
 
 
 class MacroReliability266Tests(unittest.TestCase):
-    def test_gdelt_transport_leaves_timeout_conversion_to_requests(self):
+    def test_gdelt_transport_converts_timeout_to_explicit_urllib3_object(self):
         from unittest.mock import patch
         import requests
         import app.macro as macro
@@ -362,8 +364,10 @@ class MacroReliability266Tests(unittest.TestCase):
         with patch.object(HTTPAdapter, "send", return_value=response) as send:
             macro._gdelt_request({"query": "x"}, (5, 20), 1)
         actual = send.call_args.kwargs["timeout"]
-        self.assertEqual(actual, (5, 20))
-        self.assertEqual(macro._gdelt_diagnostics["transport_timeout_seconds"], {"connect": 5.0, "read": 20.0})
+        self.assertEqual(actual.connect_timeout, 5)
+        self.assertEqual(actual.read_timeout, 20)
+        self.assertEqual(macro._gdelt_diagnostics["transport_timeout_seconds"]["connect"], 5.0)
+        self.assertEqual(macro._gdelt_diagnostics["transport_timeout_seconds"]["read"], 20.0)
 
     def test_proxy_diagnostics_never_expose_proxy_credentials(self):
         from unittest.mock import patch
@@ -434,6 +438,46 @@ class MacroReliability267Tests(unittest.TestCase):
         self.assertEqual(macro._gdelt_diagnostics["fallback_filter_counts"]["feed_items"], 4)
         self.assertEqual(macro._gdelt_diagnostics["fallback_filter_counts"]["selected"], 1)
 
+    def test_fallback_accepts_concrete_diplomatic_actions_and_keeps_freshness_gate(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        now = datetime.now(timezone.utc).isoformat()
+        candidates = [
+            {"title": "Russia warns of response after new sanctions", "summary": "Officials warned that measures would trigger retaliation.", "published_at": now, "url": "https://bbc.example/a"},
+            {"title": "Ukraine war discussed by analysts", "summary": "A historical overview of the conflict.", "published_at": now, "url": "https://bbc.example/b"},
+            {"title": "Iran signs regional ceasefire agreement", "summary": "Officials signed an agreement today.", "published_at": "2020-01-01T00:00:00+00:00", "url": "https://bbc.example/c"},
+        ]
+        with patch.object(macro, "_read_rss", return_value=candidates):
+            items = macro._geopolitical_rss_fallback()
+        self.assertEqual([x["url"] for x in items], ["https://bbc.example/a"])
+        counts = macro._gdelt_diagnostics["fallback_filter_counts"]
+        self.assertEqual(counts["geopolitical_matches"], 3)
+        self.assertEqual(counts["action_matches"], 2)
+        self.assertEqual(counts["recent_matches"], 1)
+
+    def test_rss_parser_reads_dublin_core_date(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        body = b"<?xml version=\"1.0\"?><rss xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><channel><item><title>Russia warns after sanctions</title><link>https://bbc.example/item</link><dc:date>2026-12-15T15:00:00Z</dc:date><description>Officials warned of retaliation.</description></item></channel></rss>"
+        response = type("Response", (), {"content": body, "raise_for_status": lambda self: None})()
+        with patch.object(macro.requests, "get", return_value=response):
+            items = macro._read_rss("https://example.test/rss", "BBC World RSS (fallback)")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["published_at"], "2026-12-15T15:00:00+00:00")
+
+    def test_gdelt_timeout_adapter_records_effective_read_timeout(self):
+        from unittest.mock import patch
+        import requests
+        import app.macro as macro
+        fake_response = requests.Response()
+        fake_response.status_code = 200
+        fake_response._content = b"{}"
+        with patch.object(macro.HTTPAdapter, "send", return_value=fake_response) as send:
+            macro._gdelt_request({"query": "test"}, (5, 20), 1)
+        effective = send.call_args.kwargs["timeout"]
+        self.assertEqual(effective.read_timeout, 20)
+        self.assertEqual(macro._gdelt_diagnostics["transport_timeout_seconds"]["read"], 20)
+
     def test_generic_geopolitical_reference_does_not_raise_fallback_severity(self):
         import app.macro as macro
         self.assertEqual(macro._fallback_geo_severity("Ukraine war discussion at summit"), "BAIXO")
@@ -445,6 +489,7 @@ class MacroReliability267Tests(unittest.TestCase):
         import app.macro as macro
         fake_tls = type("TLS", (), {"version": lambda self: "TLSv1.3", "cipher": lambda self: ("TLS_AES_128_GCM_SHA256", "TLSv1.3", 128),
                                     "settimeout": lambda self, x: None, "do_handshake": lambda self: None,
+                                    "getpeercert": lambda self: {"subject": ((('commonName', 'api.gdeltproject.org'),),)},
                                     "sendall": lambda self, data: None,
                                     "recv": lambda self, n: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
                                     "close": lambda self: None})()
