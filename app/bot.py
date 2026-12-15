@@ -4,7 +4,8 @@ from datetime import time, datetime, timedelta
 import logging
 from zoneinfo import ZoneInfo
 from .config import TOKEN,ALLOWED,DAILY_HOUR,RISK,MAX_POS,RR
-from .store import init,balances,paused,set_paused,history,open_positions,performance,equity,FEE,get
+from .store import (init,balances,paused,set_paused,history,open_positions,performance,
+                    equity,FEE,get,score_history,score_statistics)
 from .market import prices, market_snapshot
 from .engine import cycle
 from .analysis import inspect
@@ -214,14 +215,19 @@ async def oportunidades(u, c):
     for asset, r in results.items():
         if "error" in r:
             lines.append(f"\n🔴 {asset}: {r['error']}"); continue
-        state = "🟢 ELEGÍVEL" if r["eligible"] and r["score"] >= 75 else "🟡 EM OBSERVAÇÃO"
+        state = ("🟢 ELEGÍVEL" if r["eligible"] and r["score"] >= 75
+                 else ("🟠 PRÉ-ENTRADA" if r.get("pre_entry") else "🟡 EM OBSERVAÇÃO"))
         h4 = "ALTA" if r["trend_4h"] else ("BAIXA" if r["four"]["ema9"] < r["four"]["ema21"] and r["four"]["close"] < r["four"]["sma20"] else "NEUTRA")
         lines += [f"\n{state} {asset} | Score {r['score']}/100 | faltam {r['score_gap']} pontos | Regime: {r['regime']}",
                   f"Estratégia dominante: {r['strategy']} | RSI 15m: {r['fast']['rsi']:.1f} | Volume: {r['fast']['vol_ratio']:.2f}x",
                   f"Timeframes: 1h {'ALTA' if r['trend_1h'] else 'BAIXA/NEUTRA'} | 4h {h4}",
                   "Motivos: " + "; ".join(r["reasons"]),
                   "Scores: " + " | ".join(f"{k} {v:.0f}" for k,v in r["scores"].items()),
-                  "Detalhamento: " + " | ".join(f"{name} {value:.0f}" for name,value in r["score_parts"][r["strategy"]].items())]
+                  "Detalhamento: " + " | ".join(f"{name} {value:.0f}" for name,value in r["score_parts"][r["strategy"]].items()),
+                  f"Momentum: {'acelerando' if r['momentum']['accelerating'] else 'sem aceleração'} | aceleração normalizada: {r['momentum']['acceleration']:+.3f} ATR",
+                  f"Divergência altista RSI: {'SIM' if r['bullish_divergence'] else 'não detectada'}"]
+        if r.get("pre_entry"):
+            lines.append("Pré-entrada: " + "; ".join(r["pre_entry_reasons"]))
     lines.append("\nℹ️ Score é classificação heurística, não probabilidade de lucro. Volume é ponderado por estratégia. Nenhuma ordem real é enviada.")
     await send_report_chunks(u.message.reply_text, "\n".join(lines))
 
@@ -233,6 +239,10 @@ async def estrategia(u, c):
         "• Tendência: acompanha alinhamento EMA9/EMA21, preço/SMA20 e MACD.\n"
         "• Rompimento: verifica máxima dos 20 candles anteriores, volume e confirmação de 1h.\n"
         "• Reversão: procura sobrevenda em regime lateral com sinal de recuperação; RSI baixo isolado não compra.\n"
+        "• Momentum: acompanha a aceleração do histograma MACD normalizada pelo ATR.\n"
+        "• Divergência: procura fundos descendentes no preço acompanhados por fundos ascendentes no RSI; é um alerta, não um sinal isolado.\n"
+        "• Pré-entrada: identifica scores de 60 a 74 e lista as confirmações pendentes; não autoriza ordem.\n"
+        "• Correlação: reduz o risco dimensionado quando uma nova posição tem alta correlação com posições abertas.\n"
         "• Confirmação: candles fechados de 15m, 1h e 4h; 4h é agregado de candles horários fechados.\n"
         "• Entrada: score mínimo 75/100, com filtros específicos por estratégia e confirmação de contexto 1h/4h.\n"
         "• Gestão: parcial de 35% em +1R; stop protegido no preço de entrada; trailing ATR após +1,5R.\n"
@@ -255,12 +265,16 @@ async def diagnostico(u, c):
             ("Confirmação 1h positiva", r["trend_1h"]),
             ("Confirmação 4h positiva", r["trend_4h"]),
             ("RSI abaixo de 75", f["rsi"] < 75),
+            ("Momentum acelerando", r["momentum"]["accelerating"]),
+            ("Divergência altista RSI", r["bullish_divergence"]),
         ]
         lines.append(f"\n{asset} | {r['score']}/100 | {r['regime']} | {r['strategy']}")
         lines.extend(("🟢 " if ok else "🟡 ") + label for label, ok in checks)
         lines.append(f"Volume relativo: {f['vol_ratio']:.2f}x (pontuação ponderada conforme a estratégia)")
         lines.append("Pontuação por fator: " + " | ".join(f"{k} {v}" for k,v in r["score_parts"][r["strategy"]].items()))
         lines.append("Pendências: " + ("; ".join(r["blockers"]) if r["blockers"] else ("score abaixo de 75" if r["score"] < 75 else "nenhuma")))
+        lines.append(f"Momentum: histograma {r['momentum']['histogram']:+.6f} | aceleração {r['momentum']['acceleration']:+.3f} ATR")
+        lines.append("Pré-entrada: " + ("SIM — " + "; ".join(r["pre_entry_reasons"]) if r["pre_entry"] else "não"))
         lines.append("Decisão: " + ("elegível para avaliação de entrada" if r["eligible"] and r["score"] >= 75 else "aguardar; critérios ainda insuficientes"))
     await u.message.reply_text("\n".join(lines))
 
@@ -268,18 +282,46 @@ async def diagnostico(u, c):
 async def desempenho(u, c):
     if not await guard(u): return
     try:
-        p = prices(); realized, unrealized = performance(p)
+        p = prices()
+        realized, unrealized = performance(p)
         rows = history(500)
         sells = [r for r in rows if str(r["side"]).upper() == "SELL"]
-        await u.message.reply_text(
-            "📊 DESEMPENHO PAPER\n" + portfolio(p) +
-            f"\nP&L realizado: US$ {realized:,.2f}\nP&L não realizado estimado: US$ {unrealized:,.2f}"+
-            f"\nExecuções de saída registradas: {len(sells)}\nPosições abertas: {len(open_positions())}"+
-            "\nAmostra ainda insuficiente para métricas estatísticas confiáveis." if len(sells) < 10 else
-            "📊 DESEMPENHO PAPER\n" + portfolio(p) + f"\nP&L realizado: US$ {realized:,.2f}\nP&L não realizado: US$ {unrealized:,.2f}\nSaídas registradas: {len(sells)}"
-        )
+        stats = score_statistics()
+        lines = ["📊 DESEMPENHO PAPER", portfolio(p),
+                 f"P&L realizado: US$ {realized:,.2f}",
+                 f"P&L não realizado estimado: US$ {unrealized:,.2f}",
+                 f"Execuções de saída: {len(sells)} | posições abertas: {len(open_positions())}",
+                 "📈 EVOLUÇÃO DAS OPORTUNIDADES — amostras registradas"]
+        for asset in ("SOL", "HYPE", "BTC"):
+            item = stats.get(asset)
+            if item:
+                lines.append(f"{asset}: {item['samples']} amostras | pico {item['peak']}/100 | >=60: {item['near_entry']} | >=75: {item['threshold_hits']} | elegíveis: {item['eligible_samples']}")
+            else:
+                lines.append(f"{asset}: aguardando primeiras amostras do ciclo automático.")
+        if len(sells) < 10:
+            lines.append("Amostra de operações ainda insuficiente para métricas estatísticas confiáveis.")
+        await u.message.reply_text("\\n".join(lines))
     except Exception as exc:
         await u.message.reply_text(f"Não foi possível calcular desempenho: {type(exc).__name__}: {exc}")
+
+
+async def evolucao(u, c):
+    if not await guard(u): return
+    lines = ["📉 EVOLUÇÃO DOS SCORES — DOMBOT", "Histórico de avaliações por candle fechado de 15 minutos."]
+    for asset in ("SOL", "HYPE", "BTC"):
+        rows = list(reversed(score_history(asset, 8)))
+        if not rows:
+            lines.append(f"\\n{asset}: aguardando registros automáticos.")
+            continue
+        scores = [int(row["score"]) for row in rows]
+        delta = scores[-1] - scores[0] if len(scores) > 1 else 0
+        direction = "↗️" if delta > 0 else ("↘️" if delta < 0 else "➡️")
+        lines.append(f"\\n{asset} {direction} variação {delta:+d} pontos | pico {max(scores)}")
+        lines.append(" → ".join(str(value) for value in scores))
+        last = rows[-1]
+        lines.append(f"Atual: {last['score']}/100 | {last['strategy']} | {last['regime']} | {'pré-entrada' if last['pre_entry'] else ('elegível' if last['eligible'] else 'observação')}")
+    lines.append("\\nℹ️ Os registros são gravados pelo ciclo automático. Scores são heurísticos, não probabilidades de lucro.")
+    await u.message.reply_text("\\n".join(lines))
 
 
 async def correlacao(u, c):
@@ -448,7 +490,7 @@ def build():
               "operacoes":operacoes,"resultado":resultado,"relatorio":relatorio,"saude":saude,
               "risco":risco,"pausar":pausar,"retomar":retomar,
               "oportunidades":oportunidades,"estrategia":estrategia,"diagnostico":diagnostico,
-              "desempenho":desempenho,"correlacao":correlacao,"backtest":backtest}
+              "desempenho":desempenho,"evolucao":evolucao,"correlacao":correlacao,"backtest":backtest}
     for name,fn in handlers.items(): app.add_handler(CommandHandler(name,fn))
     timezone = ZoneInfo(__import__("os").getenv("TIMEZONE", "America/Sao_Paulo"))
     if app.job_queue is None:

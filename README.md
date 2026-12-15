@@ -72,7 +72,7 @@ A estratégia agora avalia candles fechados de 15 minutos e confirmação de 1 h
 
 A gestão de vencedoras realiza 35% em +1R, protege o stop no preço de entrada e pode aplicar trailing stop por ATR após +1,5R. O stop nunca é alargado.
 
-Comandos adicionais: `/oportunidades`, `/estrategia`, `/diagnostico`, `/desempenho`, `/correlacao` e `/backtest`. O comando `/backtest` informa que a validação walk-forward ainda não está implementada; métricas não são inventadas.
+Comandos adicionais: `/oportunidades`, `/estrategia`, `/diagnostico`, `/desempenho`, `/evolucao`, `/correlacao` e `/backtest`. O comando `/backtest` informa que a validação walk-forward ainda não está implementada; métricas não são inventadas.
 
 Consulte `RELEASE_NOTES_2.1.0.md` para regras, premissas e limitações.
 
@@ -84,3 +84,15 @@ A pontuação agora trata o volume de forma progressiva e específica para cada 
 `/oportunidades` apresenta distância até o score mínimo, estado dos timeframes e contribuição de cada fator. `/diagnostico` apresenta os bloqueadores específicos da estratégia dominante. O score mínimo permanece em 75/100.
 
 A versão continua PAPER. Pesos são heurísticos e ainda não foram calibrados por backtest walk-forward; consulte `RELEASE_NOTES_2.2.0.md`.
+
+
+## Versão 2.3.0 — Monitoramento adaptativo e risco por correlação (PAPER)
+
+- Pré-entrada: scores entre 60 e 74 recebem estado específico e lista das confirmações pendentes; isso não libera entrada.
+- Momentum: a aceleração do histograma MACD é avaliada e normalizada pelo ATR.
+- Divergência: detector heurístico de divergência altista entre fundos de preço e RSI; não é sinal autônomo de compra.
+- Correlação: quando já existem posições abertas, a nova posição reduz o risco dimensionado para 75% ou 50% do risco planejado se a correlação de retornos 15m estiver, respectivamente, acima de 0,70 ou 0,85. Não é um teto de exposição e não aumenta o risco acima de 7%.
+- Histórico: o motor grava um snapshot por ativo e candle fechado de 15m na tabela `score_snapshots`, inclusive quando o bot está pausado ou já atingiu o limite de posições.
+- `/evolucao` mostra a sequência recente dos scores; `/desempenho` mostra amostras, picos e quantas avaliações chegaram a 60 e 75.
+- Os registros de score começam após o deploy; não são reconstruídos retroativamente. Ainda não existe backtest walk-forward validado.
+- Testes locais: `python -m unittest discover -s tests -v` (18 testes).

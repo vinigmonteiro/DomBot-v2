@@ -180,5 +180,77 @@ class AdaptiveStrategyTests(unittest.TestCase):
         self.assertEqual(int(pos["partial_taken"]), 1)
 
 
+class AdaptiveMonitoringTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_patch = patch.object(store, "DB", self.tmp.name + "/monitoring.sqlite3")
+        self.db_patch.start()
+        store.init()
+
+    def tearDown(self):
+        self.db_patch.stop()
+        self.tmp.cleanup()
+
+    def test_score_snapshot_is_deduplicated_per_asset_and_candle(self):
+        result = {
+            "asset": "HYPE", "score": 69, "strategy": "TENDÊNCIA", "regime": "ALTA",
+            "score_gap": 6, "eligible": False, "pre_entry": True,
+            "fast": {"vol_ratio": 0.83},
+            "momentum": {"acceleration": 0.02},
+            "bullish_divergence": False, "trend_1h": True, "trend_4h": True,
+            "candle_time": "2026-12-15T15:00:00+00:00",
+        }
+        store.record_score_snapshot(result)
+        store.record_score_snapshot(result)
+        rows = store.score_history("HYPE", 10)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(int(rows[0]["score"]), 69)
+        self.assertEqual(int(rows[0]["pre_entry"]), 1)
+
+    def test_score_statistics_count_near_and_threshold_opportunities(self):
+        base = {
+            "asset": "SOL", "strategy": "REVERSÃO", "regime": "BAIXA",
+            "score_gap": 15, "eligible": False, "pre_entry": True,
+            "fast": {"vol_ratio": 0.9}, "momentum": {"acceleration": 0.01},
+            "bullish_divergence": False, "trend_1h": False, "trend_4h": False,
+        }
+        store.record_score_snapshot(dict(base, score=60, candle_time="2026-12-15T15:00:00+00:00"))
+        store.record_score_snapshot(dict(base, score=75, score_gap=0, eligible=True,
+                                          pre_entry=False, candle_time="2026-12-15T15:15:00+00:00"))
+        stats = store.score_statistics()["SOL"]
+        self.assertEqual(stats["samples"], 2)
+        self.assertEqual(stats["near_entry"], 2)
+        self.assertEqual(stats["threshold_hits"], 1)
+        self.assertEqual(stats["eligible_samples"], 1)
+
+    def test_high_correlation_reduces_new_position_risk_multiplier(self):
+        from app.strategy import correlation_risk
+        count = 100
+        times = pd.date_range("2026-12-01", periods=count, freq="15min", tz="UTC")
+        closes = [100.0]
+        for i in range(1, count):
+            closes.append(closes[-1] * (1 + (0.001 if i % 2 else -0.0005)))
+        frame = pd.DataFrame({
+            "time": times, "close": closes,
+            "open": closes, "high": [v * 1.01 for v in closes],
+            "low": [v * 0.99 for v in closes], "volume": [1000.0] * count,
+        })
+        multiplier, corr = correlation_risk("BTC", {"BTC": frame, "SOL": frame.copy()}, {"SOL"})
+        self.assertEqual(multiplier, 0.5)
+        self.assertGreater(corr["SOL"], 0.99)
+
+    def test_momentum_state_is_finite_and_has_acceleration_flag(self):
+        from app.strategy import _momentum_state
+        frame = AdaptiveStrategyTests()._frame(count=100, slope=0.15)
+        result = _momentum_state(frame, 1.0)
+        self.assertTrue(pd.notna(result["acceleration"]))
+        self.assertIsInstance(result["accelerating"], bool)
+
+    def test_divergence_detector_returns_boolean(self):
+        from app.strategy import _bullish_rsi_divergence
+        frame = AdaptiveStrategyTests()._frame(count=100, slope=0.05)
+        self.assertIsInstance(_bullish_rsi_divergence(frame), bool)
+
+
 if __name__ == "__main__":
     unittest.main()

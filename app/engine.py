@@ -2,10 +2,10 @@
 import logging
 from .config import RISK, MAX_POS, RR
 from .store import (balances, equity, open_position, close_position, open_positions,
-                    paused, FEE, update_position_management)
+                    paused, FEE, update_position_management, record_score_snapshot)
 from .market import market_snapshot, ASSETS
 from .news import severe_news_alerts
-from .strategy import evaluate, resample_4h
+from .strategy import evaluate, resample_4h, correlation_risk
 from .analysis import indicators
 
 logger = logging.getLogger(__name__)
@@ -84,6 +84,16 @@ def cycle():
     except Exception as exc:
         news_alerts = {a: [] for a in ASSETS}
         logger.warning("Contexto interno de notícias indisponível: %s", exc)
+    # Score history is collected on every valid cycle, even while paused or fully invested.
+    evaluations = {}
+    for asset in ASSETS:
+        try:
+            result = evaluate(asset, frames[asset], frames_1h[asset], frames_4h[asset])
+            record_score_snapshot(result)
+            evaluations[asset] = result
+        except Exception as exc:
+            notes.append(f"{asset}: avaliação adaptativa indisponível ({type(exc).__name__}: {exc}).")
+
     if paused():
         return notes + ["Bot pausado: posições existentes monitoradas; novas entradas bloqueadas."]
 
@@ -95,10 +105,8 @@ def cycle():
     for asset in ASSETS:
         if asset in active_symbols or len(active) >= MAX_POS:
             continue
-        try:
-            result = evaluate(asset, frames[asset], frames_1h[asset], frames_4h[asset])
-        except Exception as exc:
-            notes.append(f"{asset}: avaliação adaptativa indisponível ({type(exc).__name__}: {exc}).")
+        result = evaluations.get(asset)
+        if result is None:
             continue
         score_line = f"{asset}: regime {result['regime']} | estratégia {result['strategy']} | score {result['score']}/100."
         if result["score"] >= 55:
@@ -117,7 +125,9 @@ def cycle():
         if not _positive(risk_per_unit):
             continue
         target = (px * (1 + FEE) + RR * risk_per_unit) / (1 - FEE)
-        risk_cash = eq * RISK
+        active_symbols = {p["symbol"] for p in active}
+        correlation_multiplier, correlation_values = correlation_risk(asset, frames, active_symbols)
+        risk_cash = eq * RISK * correlation_multiplier
         qty_risk = risk_cash / risk_per_unit
         qty_cash = max(0.0, b["USD"] / ((1 + FEE) * px))
         qty = min(qty_risk, qty_cash)
@@ -125,11 +135,11 @@ def cycle():
             continue
         rationale = (f"PAPER adaptativo: {result['strategy']} | regime {result['regime']} | score "
                      f"{result['score']}/100 | 15m confirmado por 1h/4h. Motivos: {'; '.join(result['reasons'])}. "
-                     f"Risco planejado até {RISK:.1%} do patrimônio incluindo taxas; stop ${stop:.6f}; "
-                     f"alvo ${target:.6f}; RR mínimo {RR:.2f}:1.")
+                     f"Risco planejado máximo {RISK:.1%} do patrimônio; ajuste por correlação {correlation_multiplier:.2f}x "
+                     f"(pares: {correlation_values}); stop ${stop:.6f}; alvo ${target:.6f}; RR mínimo {RR:.2f}:1.")
         pid = open_position(asset, qty, px, stop, target, rationale)
         if pid:
-            notes.append(f"COMPRA PAPER #{pid}: {qty:.6f} {asset} @ ${px:.4f}; score {result['score']}/100; {result['strategy']}; stop ${stop:.4f}; alvo ${target:.4f}.")
+            notes.append(f"COMPRA PAPER #{pid}: {qty:.6f} {asset} @ ${px:.4f}; score {result['score']}/100; {result['strategy']}; risco ajustado por correlação {correlation_multiplier:.2f}x; stop ${stop:.4f}; alvo ${target:.4f}.")
             b = balances(); active = list(open_positions()); active_symbols = {p["symbol"] for p in active}
         else:
             notes.append(f"{asset}: sinal aprovado, mas execução PAPER não realizada por caixa insuficiente.")

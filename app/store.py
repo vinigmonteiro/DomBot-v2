@@ -45,6 +45,15 @@ def init():
             realized_pnl REAL NOT NULL DEFAULT 0,
             partial_taken INTEGER NOT NULL DEFAULT 0
         )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS score_snapshots (
+            id INTEGER PRIMARY KEY, ts TEXT NOT NULL, symbol TEXT NOT NULL,
+            score INTEGER NOT NULL, strategy TEXT NOT NULL, regime TEXT NOT NULL,
+            score_gap INTEGER NOT NULL, eligible INTEGER NOT NULL,
+            pre_entry INTEGER NOT NULL DEFAULT 0, volume_ratio REAL,
+            momentum_acceleration REAL, bullish_divergence INTEGER NOT NULL DEFAULT 0,
+            trend_1h INTEGER NOT NULL DEFAULT 0, trend_4h INTEGER NOT NULL DEFAULT 0
+        )""")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_score_snapshots_symbol_ts ON score_snapshots(symbol, ts)")
         position_columns = {row[1] for row in c.execute("PRAGMA table_info(positions)").fetchall()}
         if "realized_pnl" not in position_columns:
             c.execute("ALTER TABLE positions ADD COLUMN realized_pnl REAL NOT NULL DEFAULT 0")
@@ -211,3 +220,47 @@ def update_position_management(position_id, stop=None, partial_taken=None):
         new_partial = int(partial_taken) if partial_taken is not None else int(row["partial_taken"])
         c.execute("UPDATE positions SET stop=?, partial_taken=? WHERE id=?", (new_stop, new_partial, position_id))
         return True
+
+
+def record_score_snapshot(result, ts=None):
+    """Persist one decision snapshot per asset and closed 15m candle."""
+    ts = ts or result.get("candle_time") or datetime.now(timezone.utc).isoformat()
+    fast = result.get("fast", {})
+    momentum = result.get("momentum", {})
+    with db() as c:
+        c.execute(
+            """INSERT INTO score_snapshots(
+                ts,symbol,score,strategy,regime,score_gap,eligible,pre_entry,
+                volume_ratio,momentum_acceleration,bullish_divergence,trend_1h,trend_4h
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT DO NOTHING""",
+            (ts, result["asset"], int(result["score"]), result["strategy"],
+             result["regime"], int(result.get("score_gap", 0)), int(bool(result.get("eligible"))),
+             int(bool(result.get("pre_entry"))), float(fast.get("vol_ratio", 0)),
+             float(momentum.get("acceleration", 0)), int(bool(result.get("bullish_divergence"))),
+             int(bool(result.get("trend_1h"))), int(bool(result.get("trend_4h")))),
+        )
+
+
+def score_history(symbol=None, limit=30):
+    with db() as c:
+        if symbol:
+            return c.execute(
+                "SELECT * FROM score_snapshots WHERE symbol=? ORDER BY ts DESC LIMIT ?",
+                (symbol.upper(), int(limit)),
+            ).fetchall()
+        return c.execute(
+            "SELECT * FROM score_snapshots ORDER BY ts DESC LIMIT ?", (int(limit),)
+        ).fetchall()
+
+
+def score_statistics():
+    with db() as c:
+        rows = c.execute(
+            """SELECT symbol, COUNT(*) AS samples, MAX(score) AS peak,
+                      SUM(CASE WHEN score>=60 THEN 1 ELSE 0 END) AS near_entry,
+                      SUM(CASE WHEN score>=75 THEN 1 ELSE 0 END) AS threshold_hits,
+                      SUM(CASE WHEN eligible=1 THEN 1 ELSE 0 END) AS eligible_samples
+               FROM score_snapshots GROUP BY symbol"""
+        ).fetchall()
+    return {row["symbol"]: dict(row) for row in rows}
