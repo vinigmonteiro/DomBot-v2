@@ -2,9 +2,10 @@
 import logging
 from .config import RISK, MAX_POS, RR
 from .store import (balances, equity, open_position, close_position, open_positions,
-                    paused, FEE, update_position_management, record_score_snapshot)
+                    paused, FEE, update_position_management, record_score_snapshot, put)
 from .market import market_snapshot, ASSETS
 from .news import severe_news_alerts
+from .macro import collect as collect_macro
 from .strategy import evaluate, resample_4h, correlation_risk
 from .analysis import indicators
 
@@ -84,6 +85,24 @@ def cycle():
     except Exception as exc:
         news_alerts = {a: [] for a in ASSETS}
         logger.warning("Contexto interno de notícias indisponível: %s", exc)
+    try:
+        macro = collect_macro()
+        from .store import record_macro_events
+        record_macro_events(macro.get("items", []))
+        macro_multiplier = float(macro.get("risk_multiplier", 1.0))
+        put("macro_last_checked_at", macro.get("checked_at", ""))
+        put("macro_risk_state", macro.get("risk_state", "INDEFINIDO"))
+        put("macro_risk_multiplier", macro_multiplier)
+        put("macro_sources_status", f"{macro.get('sources_ok', 0)}/{macro.get('sources_total', 5)}")
+        put("macro_status", macro.get("status", "INDEFINIDO"))
+        if macro.get("status") != "OK":
+            notes.append("Inteligência macroeconômica/geopolítica parcialmente indisponível; sem inferir cenário neutro.")
+        if macro_multiplier < 1.0:
+            notes.append(f"CONTEXTO MACRO {macro.get('risk_state')}: risco planejado reduzido para {RISK * macro_multiplier:.1%} do patrimônio (fator {macro_multiplier:.2f}x).")
+    except Exception as exc:
+        macro_multiplier = 0.0
+        logger.warning("Inteligência macro indisponível; novas entradas bloqueadas por segurança: %s", exc)
+        notes.append("Inteligência macro indisponível neste ciclo; novas entradas bloqueadas por segurança. Posições existentes continuam monitoradas.")
     # Score history is collected on every valid cycle, even while paused or fully invested.
     evaluations = {}
     for asset in ASSETS:
@@ -96,6 +115,8 @@ def cycle():
 
     if paused():
         return notes + ["Bot pausado: posições existentes monitoradas; novas entradas bloqueadas."]
+    if macro_multiplier <= 0:
+        return notes + ["Novas entradas bloqueadas: nenhuma fonte macroeconômica/geopolítica respondeu nesta coleta. Posições existentes continuam monitoradas."]
 
     active = list(open_positions())
     active_symbols = {p["symbol"] for p in active}
@@ -127,7 +148,7 @@ def cycle():
         target = (px * (1 + FEE) + RR * risk_per_unit) / (1 - FEE)
         active_symbols = {p["symbol"] for p in active}
         correlation_multiplier, correlation_values = correlation_risk(asset, frames, active_symbols)
-        risk_cash = eq * RISK * correlation_multiplier
+        risk_cash = eq * RISK * correlation_multiplier * macro_multiplier
         qty_risk = risk_cash / risk_per_unit
         qty_cash = max(0.0, b["USD"] / ((1 + FEE) * px))
         qty = min(qty_risk, qty_cash)
@@ -135,7 +156,7 @@ def cycle():
             continue
         rationale = (f"PAPER adaptativo: {result['strategy']} | regime {result['regime']} | score "
                      f"{result['score']}/100 | 15m confirmado por 1h/4h. Motivos: {'; '.join(result['reasons'])}. "
-                     f"Risco planejado máximo {RISK:.1%} do patrimônio; ajuste por correlação {correlation_multiplier:.2f}x "
+                     f"Risco-base {RISK:.1%} do patrimônio; ajuste macro {macro_multiplier:.2f}x; ajuste por correlação {correlation_multiplier:.2f}x "
                      f"(pares: {correlation_values}); stop ${stop:.6f}; alvo ${target:.6f}; RR mínimo {RR:.2f}:1.")
         pid = open_position(asset, qty, px, stop, target, rationale)
         if pid:

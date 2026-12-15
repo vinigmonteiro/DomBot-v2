@@ -67,6 +67,13 @@ def init():
             strategy TEXT NOT NULL, regime TEXT NOT NULL, details TEXT NOT NULL DEFAULT ''
         )""")
         c.execute("CREATE INDEX IF NOT EXISTS ix_opportunity_events_symbol_ts ON opportunity_events(symbol, ts DESC)")
+        c.execute("""CREATE TABLE IF NOT EXISTS macro_events (
+            id INTEGER PRIMARY KEY, source TEXT NOT NULL, category TEXT NOT NULL,
+            severity TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL,
+            published_at TEXT NOT NULL, first_seen_at TEXT NOT NULL, summary TEXT NOT NULL DEFAULT ''
+        )""")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_macro_events_url ON macro_events(url) WHERE url <> ''")
+        c.execute("CREATE INDEX IF NOT EXISTS ix_macro_events_seen ON macro_events(first_seen_at DESC)")
         position_columns = {row[1] for row in c.execute("PRAGMA table_info(positions)").fetchall()}
         if "realized_pnl" not in position_columns:
             c.execute("ALTER TABLE positions ADD COLUMN realized_pnl REAL NOT NULL DEFAULT 0")
@@ -321,3 +328,26 @@ def opportunity_events(symbol, limit=8):
     with db() as c:
         return c.execute("SELECT * FROM opportunity_events WHERE symbol=? ORDER BY id DESC LIMIT ?",
                          (symbol.upper(), int(limit))).fetchall()
+
+
+def record_macro_events(items):
+    """Persist newly observed macro/geopolitical items without duplicating source URLs."""
+    now = datetime.now(timezone.utc).isoformat()
+    added = 0
+    with db() as c:
+        for item in items or []:
+            url = str(item.get("url") or "")
+            if not url:
+                continue
+            cur = c.execute(
+                "INSERT OR IGNORE INTO macro_events(source,category,severity,title,url,published_at,first_seen_at,summary) VALUES(?,?,?,?,?,?,?,?)",
+                (str(item.get("source", "")), str(item.get("category", "")),
+                 str(item.get("severity", "")), str(item.get("title", ""))[:400], url,
+                 str(item.get("published_at", now)), now, str(item.get("summary", ""))[:800]))
+            added += max(0, cur.rowcount)
+    return added
+
+
+def recent_macro_events(limit=20):
+    with db() as c:
+        return c.execute("SELECT * FROM macro_events ORDER BY first_seen_at DESC LIMIT ?", (int(limit),)).fetchall()

@@ -154,3 +154,11 @@ A versão continua PAPER. Pesos são heurísticos e ainda não foram calibrados 
 - Par inexistente, ambíguo ou metadata indisponível causa falha fechada; não há fallback para outra exchange.
 - Parâmetros de estratégia, carteira-base, risco e execução PAPER não foram alterados.
 - Testes locais: 34 aprovados; compilação Python sem erros.
+
+## Inteligência macroeconômica/geopolítica (2.6.0)
+- Fontes: Federal Reserve RSS, BLS RSS + API pública v1, calendário oficial BEA e GDELT DOC 2.0.
+- `/macro`: consulta e apresenta eventos, cobertura das fontes e nível de cautela.
+- `/noticias`: histórico persistente de notícias macroeconômicas e geopolíticas.
+- `/saude`: mostra a última cobertura e estado macro.
+- O contexto macro apenas reduz o risco planejado (1,00x / 0,75x / 0,50x). Se todas as cinco fontes falharem, novas entradas são bloqueadas; stops e monitoramento de posições continuam ativos.
+- A classificação de manchetes é heurística, não confirma causalidade nem gera sinais de compra. Não é feita coleta de consenso de mercado.

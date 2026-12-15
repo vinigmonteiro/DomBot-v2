@@ -340,6 +340,49 @@ async def diagnostico(u, c):
     await u.message.reply_text("\n".join(lines))
 
 
+async def macro(u, c):
+    if not await guard(u):
+        return
+    from .macro import collect
+    from .store import record_macro_events
+    try:
+        data = collect(force=True)
+        record_macro_events(data.get("items", []))
+        lines = [
+            "🌐 INTELIGÊNCIA MACROECONÔMICA E GEOPOLÍTICA",
+            f"Estado: {data.get('risk_state', 'INDEFINIDO')} | coleta: {_format_brasilia(data.get('checked_at'))} (Brasília)",
+            f"Fontes disponíveis: {data.get('sources_ok', 0)}/{data.get('sources_total', 5)} | status: {data.get('status', 'INDEFINIDO')}",
+            f"Eventos de risco alto: {data.get('high_count', 0)} | moderado: {data.get('moderate_count', 0)}",
+            f"Multiplicador de risco: {float(data.get('risk_multiplier', 1.0)):.2f}x (somente reduz o risco-base; nunca aumenta)",
+            "\nFontes: Federal Reserve, BLS, BEA e GDELT.",
+            "ℹ️ Notícias e indicadores são contexto; não comprovam causalidade nem geram sinais de compra.",
+        ]
+        if data.get("errors"):
+            lines.append("\nFontes com falha: " + " | ".join(data["errors"][:4]))
+        for item in data.get("items", [])[:12]:
+            lines.append(f"\n[{item['severity']}] {item['category']} — {item['title']}\nFonte: {item['source']} | {item['url']}")
+        if not data.get("items"):
+            lines.append("\nNenhum evento relevante retornado nesta coleta.")
+        await send_report_chunks(u.message.reply_text, "\n".join(lines))
+    except Exception as exc:
+        logger.exception("Falha no relatório macroeconômico.")
+        await u.message.reply_text(f"Inteligência macro indisponível: {type(exc).__name__}: {exc}")
+
+
+async def noticias(u, c):
+    if not await guard(u):
+        return
+    from .store import recent_macro_events
+    rows = recent_macro_events(15)
+    if not rows:
+        await u.message.reply_text("📰 HISTÓRICO MACRO — ainda não há eventos registrados. Execute /macro para consultar as fontes.")
+        return
+    lines = ["📰 HISTÓRICO DE NOTÍCIAS MACRO E GEOPOLÍTICAS", "Eventos únicos registrados pelo DomBot:"]
+    for row in rows:
+        lines.append(f"\n[{row['severity']}] {row['category']} — {row['title']}\nFonte: {row['source']} | detectado: {_format_brasilia(row['first_seen_at'])}\n{row['url']}")
+    await send_report_chunks(u.message.reply_text, "\n".join(lines))
+
+
 async def desempenho(u, c):
     if not await guard(u): return
     try:
@@ -567,6 +610,12 @@ async def saude(u, c):
         if checks:
             lines.append(f"🔁 {asset} validação cruzada: " + " | ".join(checks))
     lines.append("ℹ️ Indicadores e volume calculados sobre Hyperliquid; Binance é fonte independente de validação. Divergência acima de 1,00% ou falha de qualquer fonte bloqueia novas entradas.")
+    macro_stamp = get("macro_last_checked_at")
+    lines.append(
+        f"🌐 Macro/geopolítica: {get('macro_risk_state', 'ainda não consultado')} | "
+        f"fontes {get('macro_sources_status', '0/5')} | status {get('macro_status', 'não executado')} | "
+        f"última coleta: {_format_brasilia(macro_stamp) if macro_stamp else 'ainda não consultada'}"
+    )
     latest_snapshot = score_history(None, 1)
     snapshot_stamp = _format_brasilia(latest_snapshot[0]["ts"]) if latest_snapshot else "nenhum"
     last_cycle_raw = get("last_cycle_at")
@@ -654,6 +703,8 @@ async def comandos(u, c):
         ("/resultado", "Mostra P&L realizado e não realizado estimado das posições do bot."),
         ("/desempenho", "Apresenta métricas de desempenho e estatísticas das avaliações."),
         ("/evolucao", "Mostra a evolução dos scores e as transições do ciclo de vida das oportunidades."),
+        ("/macro", "Consulta FED, inflação, emprego e notícias geopolíticas; mostra o contexto e o ajuste de cautela."),
+        ("/noticias", "Mostra o histórico persistente de notícias macroeconômicas e geopolíticas detectadas."),
         ("/correlacao", "Calcula a correlação recente entre os retornos de SOL, HYPE e BTC."),
         ("/risco", "Mostra parâmetros de risco e posições abertas."),
         ("/pausar", "Pausa novas entradas; o monitoramento de posições continua ativo."),
@@ -673,7 +724,8 @@ def build():
               "operacoes":operacoes,"resultado":resultado,"relatorio":relatorio,"saude":saude,
               "risco":risco,"pausar":pausar,"retomar":retomar,
               "oportunidades":oportunidades,"estrategia":estrategia,"diagnostico":diagnostico,
-              "desempenho":desempenho,"evolucao":evolucao,"correlacao":correlacao,"backtest":backtest}
+              "desempenho":desempenho,"evolucao":evolucao,"macro":macro,"noticias":noticias,
+              "correlacao":correlacao,"backtest":backtest}
     for name,fn in handlers.items(): app.add_handler(CommandHandler(name,fn))
     timezone_name = __import__("os").getenv("TIMEZONE", "America/Sao_Paulo")
     try:
