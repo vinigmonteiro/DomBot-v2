@@ -15,19 +15,21 @@ no fixed per-asset or total exposure caps, up to five open positions, minimum 2:
 risk/reward. Entries remain spot-only and are limited by available USD cash; no leverage,
 borrowing, shorting, or automatic sale of the initial wallet. Fees are simulated at 0.10%.
 
-Data sources: Coinbase Exchange public candles for SOL/BTC; Hyperliquid public candle endpoint for
-HYPE; RSS feeds for news. News feeds are not authoritative event verification. Validate this paper system over an extended period before considering
-real execution.
+Data sources: Hyperliquid public SPOT candles quoted in USDC for SOL, HYPE and BTC; RSS feeds for news. Spot pair identifiers are resolved dynamically from the exchange spotMeta endpoint. News feeds are not authoritative event verification. Validate this paper system over an extended period before considering real execution.
 
 Render: deploy as a Docker Background Worker and mount a persistent disk at `/data`.
 Set `DB_PATH=/data/dombot.sqlite3`.
 
 
-## Market-data provider update
-SOL and BTC candles use Coinbase Exchange public market data (USD pairs) to avoid
-Binance HTTP 451 restrictions affecting some Render hosting regions. HYPE uses
-Hyperliquid's public candle endpoint. No exchange credentials or trading permissions
-are required for these read-only data requests.
+## Fonte única de dados de mercado — revisão 2.3.4
+O motor utiliza exclusivamente a API pública de dados da Hyperliquid, em mercados SPOT cotados em USDC para os três ativos:
+- SOL: par spot USOL/USDC (identificador resolvido dinamicamente pela metadata);
+- HYPE: par spot HYPE/USDC (identificador resolvido dinamicamente);
+- BTC: par spot UBTC/USDC (identificador resolvido dinamicamente).
+
+Os identificadores internos `@index` não são fixados no código: o bot consulta `spotMeta` e resolve o par pela combinação de ativo-base e USDC. A metadata fica em cache por até seis horas. Candles são solicitados ao endpoint `candleSnapshot`; somente candles fechados, recentes e com OHLCV válido são aceitos. A fonte é somente leitura: não há chamadas de ordens, autenticação ou permissões de negociação.
+
+A fonte spot mantém coerência com a carteira simulada spot, evitando misturar candles de mercado perpétuo com a simulação de compras à vista. Os preços e volumes refletem especificamente a liquidez dos pares Hyperliquid, não uma consolidação de todas as exchanges. Se um par não existir, houver ambiguidade de pares USDC ou a metadata falhar, o ativo fica indisponível e novas entradas são bloqueadas; o bot não troca silenciosamente para outra exchange.
 
 
 ## Carteira-base e posições do robô
@@ -127,3 +129,14 @@ A versão continua PAPER. Pesos são heurísticos e ainda não foram calibrados 
 - `/oportunidades`, `/diagnostico` e `/relatorio` diferenciam score atingido de entrada realmente elegível e explicam bloqueios.
 - Os filtros e pesos da estratégia permanecem inalterados.
 - Testes locais: 30 testes aprovados.
+
+
+## Versão 2.3.4 — Fonte única Hyperliquid Spot (PAPER)
+- Coinbase removida do caminho de dados de mercado.
+- SOL, HYPE e BTC consultados exclusivamente em pares spot cotados em USDC na Hyperliquid.
+- Identificadores de pares resolvidos dinamicamente por `spotMeta`; nenhum `@index` é hard-coded.
+- `/saude` identifica o provedor e os pares efetivamente resolvidos.
+- Validação de candles fechados, frescor e integridade OHLCV preservada.
+- Par inexistente, ambíguo ou metadata indisponível causa falha fechada; não há fallback para outra exchange.
+- Parâmetros de estratégia, carteira-base, risco e execução PAPER não foram alterados.
+- Testes locais: 34 aprovados; compilação Python sem erros.

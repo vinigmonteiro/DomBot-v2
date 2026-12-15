@@ -1,14 +1,93 @@
-"""Read-only market data adapters with closed-candle and freshness validation."""
+"""Single-source, read-only Hyperliquid SPOT market data adapter.
+
+The bot uses spot pairs quoted in USDC for SOL, HYPE and BTC. Pair identifiers
+are resolved dynamically from spotMeta; numeric @indices are never hard-coded.
+Only closed, fresh and structurally valid OHLCV candles are returned.
+"""
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Lock
+import time
+
 import pandas as pd
 import requests
 
-HEADERS = {"User-Agent": "DomBot-Intelligence/2.0"}
-COINBASE_URL = "https://api.exchange.coinbase.com"
+HEADERS = {"User-Agent": "DomBot-Intelligence/2.3.4-paper", "Content-Type": "application/json"}
 HYPERLIQUID_URL = "https://api.hyperliquid.xyz/info"
-GRANULARITY = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "6h": 21600, "1d": 86400}
+MARKET_PROVIDER = "Hyperliquid Spot (pares USDC)"
+GRANULARITY = {"1m": 60, "3m": 180, "5m": 300, "15m": 900,
+               "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400,
+               "8h": 28800, "12h": 43200, "1d": 86400}
 ASSETS = ("SOL", "HYPE", "BTC")
+ASSET_TOKEN_ALIASES = {
+    "SOL": {"SOL", "USOL"},
+    "HYPE": {"HYPE"},
+    "BTC": {"BTC", "UBTC"},
+}
+SPOT_META_TTL_SECONDS = 6 * 60 * 60
+_spot_market_cache = {}
+_spot_meta_loaded_at = 0.0
+_spot_meta_lock = Lock()
+
+
+def _post_info(payload):
+    response = requests.post(HYPERLIQUID_URL, json=payload, headers=HEADERS, timeout=(5, 15))
+    response.raise_for_status()
+    return response.json()
+
+
+def _load_spot_markets(force=False):
+    """Resolve current asset -> spot pair name from live spotMeta metadata."""
+    global _spot_market_cache, _spot_meta_loaded_at
+    now = time.monotonic()
+    if not force and _spot_market_cache and now - _spot_meta_loaded_at < SPOT_META_TTL_SECONDS:
+        return dict(_spot_market_cache)
+    with _spot_meta_lock:
+        now = time.monotonic()
+        if not force and _spot_market_cache and now - _spot_meta_loaded_at < SPOT_META_TTL_SECONDS:
+            return dict(_spot_market_cache)
+        meta = _post_info({"type": "spotMeta"})
+        tokens = meta.get("tokens", [])
+        pairs = meta.get("universe", [])
+        if not isinstance(tokens, list) or not isinstance(pairs, list):
+            raise RuntimeError("Resposta spotMeta inválida: tokens/universe ausentes.")
+        token_names = {}
+        for token in tokens:
+            try:
+                token_names[int(token["index"])] = str(token["name"]).upper()
+            except (KeyError, TypeError, ValueError):
+                continue
+
+        resolved = {}
+        for asset, aliases in ASSET_TOKEN_ALIASES.items():
+            candidates = []
+            for pair in pairs:
+                try:
+                    pair_tokens = [int(x) for x in pair["tokens"]]
+                    pair_name = str(pair["name"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if len(pair_tokens) != 2:
+                    continue
+                base, quote = (token_names.get(pair_tokens[0]), token_names.get(pair_tokens[1]))
+                if base in aliases and quote == "USDC":
+                    # API coin identifiers are normally @<spot-universe-index>.
+                    # Keep the exact name returned by metadata rather than guessing.
+                    candidates.append(pair_name)
+            if len(candidates) == 1:
+                resolved[asset] = candidates[0]
+            elif len(candidates) > 1:
+                raise RuntimeError(f"Mais de um par spot USDC encontrado para {asset}: {candidates}")
+            else:
+                raise RuntimeError(f"Par spot {asset}/USDC não encontrado na metadata atual da Hyperliquid.")
+        _spot_market_cache = resolved
+        _spot_meta_loaded_at = time.monotonic()
+        return dict(_spot_market_cache)
+
+
+def spot_market_map(force_refresh=False):
+    """Public read-only mapping useful for diagnostics and tests."""
+    return _load_spot_markets(force=force_refresh)
 
 
 def _to_frame(rows):
@@ -34,6 +113,8 @@ def _to_frame(rows):
 
 
 def _closed_and_fresh(frame, interval="15m", now=None, max_age_intervals=2):
+    if interval not in GRANULARITY:
+        raise ValueError(f"Intervalo não suportado: {interval}")
     seconds = GRANULARITY[interval]
     now = now or datetime.now(timezone.utc)
     now_ts = int(now.timestamp())
@@ -49,47 +130,33 @@ def _closed_and_fresh(frame, interval="15m", now=None, max_age_intervals=2):
     return frame.reset_index(drop=True)
 
 
-def _coinbase_candles(asset, interval="15m", limit=250):
+def candles(asset, interval="15m", limit=250):
+    asset = str(asset).upper()
+    if asset not in ASSETS:
+        raise ValueError(f"Ativo não suportado: {asset}")
     if interval not in GRANULARITY:
-        raise ValueError(f"Intervalo não suportado pela Coinbase: {interval}")
-    seconds = GRANULARITY[interval]
-    end = int(datetime.now(timezone.utc).timestamp())
-    start = end - seconds * min(int(limit) + 3, 300)
-    response = requests.get(
-        f"{COINBASE_URL}/products/{asset}-USD/candles",
-        params={"granularity": seconds, "start": start, "end": end},
-        headers=HEADERS, timeout=(5, 12),
-    )
-    response.raise_for_status()
-    raw = response.json()
-    rows = [[r[0], r[3], r[2], r[1], r[4], r[5]] for r in raw]
-    return _closed_and_fresh(_to_frame(rows), interval).tail(limit).reset_index(drop=True)
-
-
-def _hyperliquid_candles(interval="15m", limit=250):
-    if interval not in GRANULARITY:
-        raise ValueError(f"Intervalo não suportado pela Hyperliquid: {interval}")
+        raise ValueError(f"Intervalo não suportado: {interval}")
+    limit = max(1, min(int(limit), 5000))
+    pair_map = _load_spot_markets()
+    coin = pair_map[asset]
     end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     seconds = GRANULARITY[interval]
     payload = {"type": "candleSnapshot", "req": {
-        "coin": "HYPE", "interval": interval,
-        "startTime": end_ms - (int(limit) + 3) * seconds * 1000,
+        "coin": coin, "interval": interval,
+        "startTime": end_ms - (limit + 3) * seconds * 1000,
         "endTime": end_ms,
     }}
-    response = requests.post(HYPERLIQUID_URL, json=payload, headers=HEADERS, timeout=(5, 12))
-    response.raise_for_status()
-    raw = response.json()
-    rows = [[int(r["t"] / 1000), r["o"], r["h"], r["l"], r["c"], r["v"]] for r in raw]
+    raw = _post_info(payload)
+    if not isinstance(raw, list):
+        raise RuntimeError(f"Resposta de candles inválida para {asset} ({coin}).")
+    rows = []
+    for item in raw:
+        try:
+            rows.append([int(item["t"] / 1000), item["o"], item["h"],
+                         item["l"], item["c"], item["v"]])
+        except (KeyError, TypeError, ValueError):
+            continue
     return _closed_and_fresh(_to_frame(rows), interval).tail(limit).reset_index(drop=True)
-
-
-def candles(asset, interval="15m", limit=250):
-    asset = asset.upper()
-    if asset in ("SOL", "BTC"):
-        return _coinbase_candles(asset, interval, limit)
-    if asset == "HYPE":
-        return _hyperliquid_candles(interval, limit)
-    raise ValueError(f"Ativo não suportado: {asset}")
 
 
 def market_snapshot(interval="15m", limit=250):
@@ -106,7 +173,6 @@ def market_snapshot(interval="15m", limit=250):
                 frames[asset] = future.result()
             except Exception as exc:
                 errors[asset] = f"{type(exc).__name__}: {exc}"
-    # Keep deterministic ordering for reports, logs and tests.
     return ({asset: frames[asset] for asset in ASSETS if asset in frames},
             {asset: errors[asset] for asset in ASSETS if asset in errors})
 

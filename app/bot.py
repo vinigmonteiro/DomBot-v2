@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 from .config import TOKEN,ALLOWED,DAILY_HOUR,RISK,MAX_POS,RR
 from .store import (init,balances,paused,set_paused,history,open_positions,performance,
                     equity,FEE,get,score_history,score_statistics)
-from .market import prices, market_snapshot
+from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map
 from .engine import cycle
 from .analysis import inspect
 from .strategy import evaluate, resample_4h
@@ -505,7 +505,12 @@ async def saude(u, c):
         return
     frames, errors = market_snapshot(interval="15m", limit=3)
     hourly, hourly_errors = market_snapshot(interval="1h", limit=250)
-    lines = ["🩺 SAÚDE OPERACIONAL — DOMBOT", "🧪 Ambiente: PAPER | Somente leitura de mercado"]
+    lines = ["🩺 SAÚDE OPERACIONAL — DOMBOT", "🧪 Ambiente: PAPER | Somente leitura de mercado", f"📡 Fonte única de mercado: {MARKET_PROVIDER}"]
+    try:
+        pair_map = spot_market_map()
+        lines.append("🔎 Pares consultados: " + " | ".join(f"{a}: {pair_map[a]}" for a in ("SOL", "HYPE", "BTC")))
+    except Exception as exc:
+        lines.append(f"⚠️ Metadata dos pares indisponível: {type(exc).__name__}: {exc}")
     for asset in ("SOL", "HYPE", "BTC"):
         if asset not in frames:
             lines.append(f"🔴 {asset}: 15m FALHA | {errors.get(asset, 'sem informação')}")
