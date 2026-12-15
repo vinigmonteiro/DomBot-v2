@@ -31,7 +31,7 @@ class MacroClassificationTests(unittest.TestCase):
              patch.object(macro.time, "sleep"):
             items = macro._gdelt_geopolitics()
         self.assertEqual(get_call.call_count, 2)
-        self.assertEqual(get_call.call_args_list[0].args[1], (5, 15))
+        self.assertEqual(get_call.call_args_list[0].args[1], (5, 20))
         self.assertEqual(macro._gdelt_diagnostics["attempts"], 2)
         self.assertEqual(len(items), 1)
         self.assertIn("2026", items[0]["published_at"] or "")
@@ -46,7 +46,7 @@ class MacroClassificationTests(unittest.TestCase):
              patch.object(macro.time, "sleep"):
             self.assertEqual(macro._gdelt_geopolitics(), [])
         request.assert_called_once()
-        self.assertEqual(request.call_args.args[1], (5, 15))
+        self.assertEqual(request.call_args.args[1], (5, 20))
         self.assertEqual(macro._gdelt_diagnostics["attempts"], 1)
 
     def test_gdelt_request_session_passes_timeout_tuple_to_requests(self):
@@ -54,9 +54,9 @@ class MacroClassificationTests(unittest.TestCase):
         import app.macro as macro
         fake_response = object()
         with patch.object(macro.requests.Session, "get", return_value=fake_response) as session_get:
-            result = macro._gdelt_request({"q": "x"}, (5, 15), 1)
+            result = macro._gdelt_request({"q": "x"}, (5, 20), 1)
         self.assertIs(result, fake_response)
-        self.assertEqual(session_get.call_args.kwargs["timeout"], (5, 15))
+        self.assertEqual(session_get.call_args.kwargs["timeout"], (5, 20))
 
     def test_gdelt_transport_adapter_receives_configured_timeout(self):
         from unittest.mock import patch
@@ -67,11 +67,11 @@ class MacroClassificationTests(unittest.TestCase):
         fake_response.status_code = 200
         fake_response._content = b"{}"
         with patch.object(HTTPAdapter, "send", return_value=fake_response) as send:
-            result = macro._gdelt_request({"query": "test"}, (5, 15), 1)
+            result = macro._gdelt_request({"query": "test"}, (5, 20), 1)
         self.assertIs(result, fake_response)
         effective = send.call_args.kwargs["timeout"]
         self.assertEqual(effective.connect_timeout, 5)
-        self.assertEqual(effective.read_timeout, 15)
+        self.assertEqual(effective.read_timeout, 20)
 
     def test_gdelt_exception_redacts_query_string(self):
         import app.macro as macro
@@ -83,12 +83,13 @@ class MacroClassificationTests(unittest.TestCase):
         from unittest.mock import patch
         import app.macro as macro
         with patch.object(macro, "_gdelt_request", side_effect=TimeoutError("read timeout=5")), \
+             patch.object(macro, "_gdelt_connectivity_probe", return_value={"overall": "ERROR"}), \
              patch.object(macro.time, "sleep"), \
              patch.object(macro, "_gdelt_cache", {"at": 0.0, "items": []}):
             with self.assertRaisesRegex(TimeoutError, "read timeout=5"):
                 macro._gdelt_geopolitics()
         self.assertEqual(macro._gdelt_diagnostics["attempts"], 2)
-        self.assertEqual(macro._gdelt_diagnostics["timeout_seconds"], {"connect": 5, "read": 15})
+        self.assertEqual(macro._gdelt_diagnostics["timeout_seconds"], {"connect": 5, "read": 20})
         self.assertEqual(macro._gdelt_diagnostics["last_exception_type"], "TimeoutError")
 
     def test_stale_gdelt_cache_keeps_macro_coverage_partial(self):
@@ -164,9 +165,9 @@ class MacroClassificationTests(unittest.TestCase):
         self.assertIn("2.80%", items[2]["title"])
         self.assertTrue(all(item["event_type"] == "OBSERVATION" for item in items))
 
-    def test_gdelt_read_timeout_is_explicitly_15_seconds(self):
+    def test_gdelt_read_timeout_is_explicitly_at_least_20_seconds(self):
         import app.macro as macro
-        self.assertEqual(macro.GDELT_READ_TIMEOUT_SECONDS, 15)
+        self.assertEqual(macro.GDELT_READ_TIMEOUT_SECONDS, 20)
 
     def test_bea_api_request_targets_official_dataset_and_table(self):
         from unittest.mock import patch
@@ -315,7 +316,7 @@ class MacroReliability264Tests(unittest.TestCase):
                  patch.object(macro, "_gdelt_geopolitics", side_effect=TimeoutError("read timeout=15")):
                 result = macro.collect(force=True)
             self.assertEqual(result["source_status"]["GDELT"]["status"], "ERROR")
-            self.assertEqual(result["source_status"]["GDELT"]["timeout_seconds"]["read"], 15)
+            self.assertEqual(result["source_status"]["GDELT"]["timeout_seconds"]["read"], 20)
         finally:
             macro._cache.update(old_cache)
 
@@ -360,11 +361,11 @@ class MacroReliability266Tests(unittest.TestCase):
         response.status_code = 200
         response._content = b"{}"
         with patch.object(HTTPAdapter, "send", return_value=response) as send:
-            macro._gdelt_request({"query": "x"}, (5, 15), 1)
+            macro._gdelt_request({"query": "x"}, (5, 20), 1)
         actual = send.call_args.kwargs["timeout"]
         self.assertEqual(actual.connect_timeout, 5)
-        self.assertEqual(actual.read_timeout, 15)
-        self.assertEqual(macro._gdelt_diagnostics["transport_timeout_seconds"], {"connect": 5, "read": 15})
+        self.assertEqual(actual.read_timeout, 20)
+        self.assertEqual(macro._gdelt_diagnostics["transport_timeout_seconds"], {"connect": 5, "read": 20})
 
     def test_proxy_diagnostics_never_expose_proxy_credentials(self):
         from unittest.mock import patch
@@ -410,3 +411,46 @@ class MacroReliability266Tests(unittest.TestCase):
         self.assertFalse(result["source_status"]["GDELT fallback"]["counts_as_available"])
         self.assertEqual(result["risk_multiplier"], 0.50)
         self.assertEqual(result["sources_ok"], 4)
+
+
+class MacroReliability267Tests(unittest.TestCase):
+    def test_fallback_requires_recent_geopolitical_event_and_deduplicates_tracking_urls(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        now = datetime.now(timezone.utc).isoformat()
+        candidates = [
+            {"title": "Ukraine war: leaders discuss diplomacy", "summary": "A meeting took place", "published_at": now,
+             "url": "https://bbc.example/story/1", "source": "BBC World RSS (fallback)"},
+            {"title": "Missile strike reported near border", "summary": "Military escalation", "published_at": now,
+             "url": "https://bbc.example/story/2?utm_source=rss", "source": "BBC World RSS (fallback)"},
+            {"title": "Missile strike reported near border", "summary": "Military escalation", "published_at": now,
+             "url": "https://bbc.example/story/2?utm_medium=feed", "source": "BBC World RSS (fallback)"},
+            {"title": "Old invasion reported", "summary": "Troops advanced", "published_at": "2020-01-01T00:00:00+00:00",
+             "url": "https://bbc.example/old", "source": "BBC World RSS (fallback)"},
+        ]
+        with patch.object(macro, "_read_rss", return_value=candidates):
+            items = macro._geopolitical_rss_fallback()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["title"], "Missile strike reported near border")
+        self.assertEqual(items[0]["severity"], "ALTO")
+
+    def test_generic_geopolitical_reference_does_not_raise_fallback_severity(self):
+        import app.macro as macro
+        self.assertEqual(macro._fallback_geo_severity("Ukraine war discussion at summit"), "BAIXO")
+        self.assertEqual(macro._fallback_geo_severity("Troops deployed after border clashes"), "MODERADO")
+        self.assertEqual(macro._fallback_geo_severity("Missile strike reported"), "ALTO")
+
+    def test_gdelt_connectivity_probe_reports_stage_results(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        fake_tls = type("TLS", (), {"version": lambda self: "TLSv1.3", "settimeout": lambda self, x: None,
+                                    "sendall": lambda self, data: None,
+                                    "recv": lambda self, n: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+                                    "close": lambda self: None})()
+        fake_socket = type("Socket", (), {"close": lambda self: None})()
+        with patch.object(macro.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]), \
+             patch.object(macro.socket, "create_connection", return_value=fake_socket), \
+             patch.object(macro.ssl, "create_default_context", return_value=type("Ctx", (), {"wrap_socket": lambda self, sock, server_hostname: fake_tls})()):
+            result = macro._gdelt_connectivity_probe()
+        self.assertEqual(result["overall"], "OK")
+        self.assertEqual(result["stages"]["http"]["status_code"], 200)

@@ -392,6 +392,7 @@ async def macro(u, c):
               + (f" | duração tentativa/total {info.get('attempt_duration_seconds')}/{info.get('total_duration_seconds')}s" if info.get('attempt_duration_seconds') is not None else "")
               + (f" | proxy {('sim' if info.get('proxy_configured') else 'não')}" + (f" ({', '.join(info.get('proxy_hosts', []))})" if info.get('proxy_hosts') else "") if info.get('proxy_configured') is not None else "")
               + (f" | cadeia { ' > '.join(x.get('type', '?') for x in info.get('exception_chain', []))}" if info.get('exception_chain') else "")
+              + (" | probe DNS/TCP/TLS/HTTP: " + ", ".join(f"{stage}={detail.get('status')}" + (f"/{detail.get('status_code')}" if detail.get('status_code') is not None else "") for stage, detail in info.get('connectivity_probe', {}).get('stages', {}).items()) if info.get('connectivity_probe') else "")
               + (f" | exceção transporte {info.get('transport_exception_type')}: {info.get('transport_exception')}" if info.get('transport_exception') else "")
               + (f" | cache da última consulta há {info.get('cache_age_seconds')}s" if info.get('cache_age_seconds') is not None else "")
               for name, info in data.get('source_status', {}).items()],
@@ -698,6 +699,10 @@ async def saude(u, c):
                     detail += f" ({', '.join(info.get('proxy_hosts', []))})"
             if info.get("exception_chain"):
                 detail += " | cadeia " + " > ".join(x.get("type", "?") for x in info.get("exception_chain", []))
+            if info.get("connectivity_probe"):
+                probe = info["connectivity_probe"]
+                stages = ", ".join(f"{stage}={stage_info.get('status')}" + (f"/{stage_info.get('status_code')}" if stage_info.get("status_code") is not None else "") for stage, stage_info in probe.get("stages", {}).items())
+                detail += f" | probe independente {probe.get('overall', 'INDEFINIDO')}: {stages}"
             if info.get("role"):
                 detail += f" | função {info.get('role')}"
             if info.get("transport_exception_type"):

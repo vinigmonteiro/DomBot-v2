@@ -9,9 +9,11 @@ import logging
 import os
 import re
 import time
+import socket
+import ssl
 from datetime import datetime, timezone
 from threading import Lock
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlencode, urlunparse, parse_qsl
 from requests.adapters import HTTPAdapter, TimeoutSauce
 from .version import APP_VERSION
 
@@ -39,7 +41,9 @@ BLS_SERIES = {
 CACHE_SECONDS = 900
 GDELT_CACHE_MAX_AGE_SECONDS = 1800
 GDELT_CONNECT_TIMEOUT_SECONDS = max(3, int(os.getenv("GDELT_CONNECT_TIMEOUT_SECONDS", "5")))
-GDELT_READ_TIMEOUT_SECONDS = max(15, int(os.getenv("GDELT_READ_TIMEOUT_SECONDS", "15")))
+GDELT_READ_TIMEOUT_SECONDS = max(15, int(os.getenv("GDELT_READ_TIMEOUT_SECONDS", "20")))
+GDELT_PROBE_TIMEOUT_SECONDS = max(2, min(8, int(os.getenv("GDELT_PROBE_TIMEOUT_SECONDS", "5"))))
+GDELT_FALLBACK_MAX_AGE_HOURS = max(1, min(48, int(os.getenv("GDELT_FALLBACK_MAX_AGE_HOURS", "24"))))
 BEA_TIMEOUT = (5, 20)
 BEA_MAX_ATTEMPTS = 3
 BEA_CACHE_MAX_AGE_SECONDS = 48 * 3600
@@ -47,7 +51,7 @@ _bea_cache = {"at": 0.0, "items": []}
 FED_MAX_AGE_DAYS = 30
 _cache = {"at": 0.0, "data": None}
 _gdelt_cache = {"at": 0.0, "items": []}
-_gdelt_diagnostics = {"attempts": 0, "timeout_seconds": {"connect": GDELT_CONNECT_TIMEOUT_SECONDS, "read": GDELT_READ_TIMEOUT_SECONDS}, "transport_timeout_seconds": None, "attempt_duration_seconds": None, "total_duration_seconds": None, "last_exception_type": None, "last_exception": None, "exception_chain": [], "request_host": "api.gdeltproject.org", "proxy_configured": False, "proxy_hosts": []}
+_gdelt_diagnostics = {"attempts": 0, "timeout_seconds": {"connect": GDELT_CONNECT_TIMEOUT_SECONDS, "read": GDELT_READ_TIMEOUT_SECONDS}, "transport_timeout_seconds": None, "attempt_duration_seconds": None, "total_duration_seconds": None, "last_exception_type": None, "last_exception": None, "exception_chain": [], "request_host": "api.gdeltproject.org", "proxy_configured": False, "proxy_hosts": [], "connectivity_probe": None}
 _lock = Lock()
 
 FED_TERMS = ("fomc", "federal funds", "monetary policy", "interest rate", "policy rate", "inflation", "balance sheet")
@@ -440,6 +444,55 @@ def _gdelt_request(params, timeout, attempt):
         )
 
 
+def _gdelt_connectivity_probe():
+    """Independent DNS/TCP/TLS/HTTP probe, separate from the trading data request."""
+    host = urlparse(GDELT_API).hostname or "api.gdeltproject.org"
+    result = {"host": host, "checked_at": datetime.now(timezone.utc).isoformat(),
+              "timeout_seconds": GDELT_PROBE_TIMEOUT_SECONDS, "stages": {}}
+    sock = None
+    tls_sock = None
+    try:
+        started = time.monotonic()
+        addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        result["stages"]["dns"] = {"status": "OK", "duration_seconds": round(time.monotonic()-started, 3),
+                                    "address_count": len(addresses)}
+        started = time.monotonic()
+        sock = socket.create_connection((host, 443), timeout=GDELT_PROBE_TIMEOUT_SECONDS)
+        result["stages"]["tcp"] = {"status": "OK", "duration_seconds": round(time.monotonic()-started, 3)}
+        started = time.monotonic()
+        context = ssl.create_default_context()
+        tls_sock = context.wrap_socket(sock, server_hostname=host)
+        sock = None
+        result["stages"]["tls"] = {"status": "OK", "duration_seconds": round(time.monotonic()-started, 3),
+                                    "tls_version": tls_sock.version()}
+        started = time.monotonic()
+        path = urlparse(GDELT_API).path + "?" + urlencode({"query": "test", "mode": "ArtList", "format": "json", "timespan": "1h", "maxrecords": 1})
+        request = f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: DomBot-Intelligence/{APP_VERSION}-probe\r\nConnection: close\r\n\r\n"
+        tls_sock.settimeout(GDELT_PROBE_TIMEOUT_SECONDS)
+        tls_sock.sendall(request.encode("ascii"))
+        response_head = tls_sock.recv(512).decode("iso-8859-1", errors="replace")
+        status_line = response_head.splitlines()[0] if response_head else ""
+        match = re.match(r"HTTP/\d(?:\.\d)?\s+(\d{3})", status_line)
+        status_code = int(match.group(1)) if match else None
+        result["stages"]["http"] = {"status": "OK" if status_code and status_code < 500 else "ERROR",
+                                     "duration_seconds": round(time.monotonic()-started, 3),
+                                     "status_code": status_code}
+    except Exception as exc:
+        stage = next((name for name in ("dns", "tcp", "tls", "http") if name not in result["stages"]), "unknown")
+        result["stages"][stage] = {"status": "ERROR", "exception_type": type(exc).__name__,
+                                   "message": _safe_gdelt_exception(exc)[:240]}
+    finally:
+        for connection in (tls_sock, sock):
+            try:
+                if connection:
+                    connection.close()
+            except Exception:
+                pass
+    result["overall"] = "OK" if all(result["stages"].get(stage, {}).get("status") == "OK"
+                                    for stage in ("dns", "tcp", "tls", "http")) else "ERROR"
+    return result
+
+
 def _gdelt_geopolitics():
     """Fetch GDELT articles; retry once and retain bounded cache only as stale context."""
     query = '(war OR invasion OR missile OR airstrike OR sanctions OR blockade OR "military escalation" OR "strait of hormuz" OR taiwan)'
@@ -503,7 +556,13 @@ def _gdelt_geopolitics():
                 stale.append(item)
             log.warning("GDELT indisponível; usando %d itens de cache com idade %ss apenas como contexto.", len(stale), int(age))
             return stale
+        try:
+            _gdelt_diagnostics["connectivity_probe"] = _gdelt_connectivity_probe()
+        except Exception as probe_exc:
+            _gdelt_diagnostics["connectivity_probe"] = {"overall": "ERROR", "exception_type": type(probe_exc).__name__,
+                                                          "message": _safe_gdelt_exception(probe_exc)[:240]}
         raise last_error
+    _gdelt_diagnostics["connectivity_probe"] = None
     _gdelt_diagnostics["total_duration_seconds"] = round(time.monotonic() - started_total, 3)
     out = []
     for article in data.get("articles", []):
@@ -519,28 +578,79 @@ def _gdelt_geopolitics():
     return out
 
 
+GEO_EVENT_ACTION_TERMS = (
+    "launched", "launches", "struck", "strike", "strikes", "attacked", "attack", "attacks",
+    "invaded", "invasion", "advanced", "advances", "clashes", "clash", "fighting", "killed",
+    "wounded", "bombed", "bombing", "airstrike", "missile strike", "troops", "deployed",
+    "deployment", "seized", "blockade", "blocked", "sanctioned", "sanctions", "ceasefire",
+    "escalation", "escalated", "offensive", "coup", "detained", "shot down", "intercepted",
+)
+GEO_HIGH_RISK_PHRASES = (
+    "military escalation", "missile strike", "missile attack", "airstrike", "air strike",
+    "cross-border attack", "invasion", "nuclear threat", "major offensive", "declares war",
+    "war declared", "strait of hormuz closed", "troops cross border",
+)
+
+
+def _canonical_news_url(value):
+    try:
+        parsed = urlparse(str(value or "").strip())
+        if not parsed.scheme or not parsed.netloc:
+            return ""
+        query = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+                 if not k.lower().startswith("utm_") and k.lower() not in {"fbclid", "gclid", "ocid", "cmpid"}]
+        return urlunparse((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path.rstrip("/"), "", urlencode(query), ""))
+    except Exception:
+        return ""
+
+
+def _fallback_geo_severity(text):
+    value = str(text or "").lower()
+    if any(term in value for term in GEO_HIGH_RISK_PHRASES):
+        return "ALTO"
+    if any(term in value for term in GEO_EVENT_ACTION_TERMS):
+        return "MODERADO"
+    return "BAIXO"
+
+
 def _geopolitical_rss_fallback():
-    """Secondary editorial RSS context; never substitutes for GDELT health/coverage."""
+    """Secondary editorial context: fresh, action-relevant and deduplicated; never primary coverage."""
     candidates = _read_rss(BBC_WORLD_FEED, "BBC World RSS (fallback)", timeout=(5, 12))
     now = datetime.now(timezone.utc).timestamp()
-    selected = []
-    for item in candidates:
+    selected, seen_urls, seen_titles = [], set(), set()
+    for original in candidates:
+        item = dict(original)
         text = f"{item.get('title', '')} {item.get('summary', '')}".lower()
         published = item.get("published_at")
         if not any(term in text for term in GEO_TERMS):
             continue
-        if published:
-            try:
-                age = now - datetime.fromisoformat(published.replace("Z", "+00:00")).timestamp()
-                if age > 48 * 3600 or age < -3600:
-                    continue
-            except Exception:
-                continue
-        else:
+        # A geopolitical keyword alone is insufficient: require a concrete event/action.
+        if not any(term in text for term in GEO_EVENT_ACTION_TERMS):
             continue
-        item["summary"] = (item.get("summary", "") + " | FONTE ALTERNATIVA: BBC World RSS; GDELT primário indisponível. Contexto, não sinal de trading.").strip(" |")
-        selected.append(item)
-    return selected[:15]
+        if not published:
+            continue
+        try:
+            published_ts = datetime.fromisoformat(published.replace("Z", "+00:00")).timestamp()
+            age = now - published_ts
+            if age > GDELT_FALLBACK_MAX_AGE_HOURS * 3600 or age < -3600:
+                continue
+        except Exception:
+            continue
+        canonical_url = _canonical_news_url(item.get("url"))
+        title_key = re.sub(r"[^a-z0-9]+", " ", str(item.get("title", "")).lower()).strip()
+        if (canonical_url and canonical_url in seen_urls) or (title_key and title_key in seen_titles):
+            continue
+        if canonical_url:
+            seen_urls.add(canonical_url)
+        if title_key:
+            seen_titles.add(title_key)
+        item["severity"] = _fallback_geo_severity(text)
+        item["category"] = "GEOPOLÍTICA"
+        item["summary"] = (item.get("summary", "") + " | FONTE ALTERNATIVA: BBC World RSS; GDELT primário indisponível. Contexto editorial, não sinal de trading.").strip(" |")
+        item["fallback_age_hours"] = round(max(0, age) / 3600, 2)
+        selected.append((published_ts, item))
+    selected.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _, item in selected[:15]]
 
 
 def _risk_policy(sources_ok, high_count, moderate_count):
@@ -582,6 +692,7 @@ def collect(force=False):
                     source_status[name]["total_duration_seconds"] = _gdelt_diagnostics.get("total_duration_seconds")
                     source_status[name]["proxy_configured"] = _gdelt_diagnostics.get("proxy_configured")
                     source_status[name]["proxy_hosts"] = _gdelt_diagnostics.get("proxy_hosts", [])
+                    source_status[name]["connectivity_probe"] = _gdelt_diagnostics.get("connectivity_probe")
                 if stale:
                     cache_ages = [int(x.get("cache_age_seconds", 0)) for x in values if x.get("stale")]
                     source_status[name]["cache_age_seconds"] = max(cache_ages) if cache_ages else None
@@ -614,6 +725,7 @@ def collect(force=False):
                     source_status[name]["total_duration_seconds"] = _gdelt_diagnostics.get("total_duration_seconds")
                     source_status[name]["proxy_configured"] = _gdelt_diagnostics.get("proxy_configured")
                     source_status[name]["proxy_hosts"] = _gdelt_diagnostics.get("proxy_hosts", [])
+                    source_status[name]["connectivity_probe"] = _gdelt_diagnostics.get("connectivity_probe")
                 log.warning("Fonte macro %s indisponível: %s", name, message)
                 return []
 
@@ -638,12 +750,19 @@ def collect(force=False):
             if fallback_items:
                 errors.append(f"GDELT: fonte primária indisponível; BBC World RSS forneceu {len(fallback_items)} notícias de contexto, sem substituir a cobertura primária")
 
-        dedup, seen = [], set()
+        dedup, seen_exact, seen_urls, seen_titles = [], set(), set(), set()
         for item in items:
-            key = (item.get("source", ""), item.get("url", ""), item.get("title", ""))
-            if key not in seen:
-                seen.add(key)
-                dedup.append(item)
+            url_key = _canonical_news_url(item.get("url"))
+            title_key = re.sub(r"[^a-z0-9]+", " ", str(item.get("title", "")).lower()).strip()
+            exact_key = (item.get("source", ""), url_key, title_key)
+            if exact_key in seen_exact or (url_key and url_key in seen_urls) or (title_key and title_key in seen_titles):
+                continue
+            seen_exact.add(exact_key)
+            if url_key:
+                seen_urls.add(url_key)
+            if title_key:
+                seen_titles.add(title_key)
+            dedup.append(item)
         high = [x for x in dedup if x["severity"] == "ALTO"]
         moderate = [x for x in dedup if x["severity"] == "MODERADO"]
         # Contextual multiplier only reduces planned risk; it never raises risk or creates entries.
