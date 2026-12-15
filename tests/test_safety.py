@@ -139,13 +139,37 @@ class AdaptiveStrategyTests(unittest.TestCase):
         })
 
     def test_adaptive_evaluation_returns_bounded_scores_and_long_only_decision(self):
-        from app.strategy import evaluate
+        from app.strategy import evaluate, resample_4h
         frame = self._frame()
-        result = evaluate("SOL", frame, frame)
+        hourly = self._frame(count=260)
+        hourly.insert(0, "time", pd.date_range("2026-01-01", periods=260, freq="1h", tz="UTC"))
+        four_hour = resample_4h(hourly)
+        self.assertGreaterEqual(len(four_hour), 60)
+        result = evaluate("SOL", frame, hourly, four_hour)
         self.assertGreaterEqual(result["score"], 0)
         self.assertLessEqual(result["score"], 100)
         self.assertIn(result["strategy"], {"TENDÊNCIA", "ROMPIMENTO", "REVERSÃO"})
         self.assertIsInstance(result["eligible"], bool)
+        self.assertIn("score_parts", result)
+        self.assertIn("score_gap", result)
+        self.assertIn("trend_4h", result)
+
+    def test_resample_4h_discards_incomplete_hour_groups(self):
+        from app.strategy import resample_4h
+        hourly = self._frame(count=240)
+        hourly.insert(0, "time", pd.date_range("2026-01-01", periods=240, freq="1h", tz="UTC"))
+        complete = resample_4h(hourly)
+        incomplete = hourly.iloc[:-1].copy()
+        with self.assertRaisesRegex(ValueError, "Histórico 4h insuficiente"):
+            resample_4h(incomplete)
+        self.assertGreaterEqual(len(complete), 60)
+
+    def test_volume_scoring_is_strategy_specific_and_progressive(self):
+        from app.strategy import _volume_points
+        trend_levels = [(1.1, 10), (0.9, 7), (0.75, 4)]
+        self.assertEqual(_volume_points(0.80, trend_levels), 4)
+        self.assertEqual(_volume_points(0.95, trend_levels), 7)
+        self.assertEqual(_volume_points(1.20, trend_levels), 10)
 
     def test_stop_updates_never_widen(self):
         position_id = store.open_position("SOL", 1.0, 10.0, 9.0, 12.0, "test")

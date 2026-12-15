@@ -8,7 +8,7 @@ from .store import init,balances,paused,set_paused,history,open_positions,perfor
 from .market import prices, market_snapshot
 from .engine import cycle
 from .analysis import inspect
-from .strategy import evaluate
+from .strategy import evaluate, resample_4h
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +137,7 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
     else:
         lines += ["📂 4. POSIÇÕES ABERTAS PELO BOT", "ℹ️ Nenhuma posição aberta pelo robô neste momento."]
 
-    lines += ["━━━━━━━━━━━━━━━━━━━━", "📈 5. ANÁLISE TÉCNICA ADAPTATIVA — 15m + 1h"]
+    lines += ["━━━━━━━━━━━━━━━━━━━━", "📈 5. ANÁLISE TÉCNICA ADAPTATIVA — 15m + 1h + 4h"]
     adaptive = _adaptive_snapshot()
     for asset in ("SOL", "HYPE", "BTC"):
         result = adaptive.get(asset, {"error": "sem resultado"})
@@ -154,6 +154,7 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
             f"15m — SMA20: US$ {sig['sma20']:,.4f} | SMA50: US$ {sig['sma50']:,.4f} | MACD: {macd_state}",
             f"15m — ATR: US$ {sig['atr']:,.4f} ({result['atr_pct']:.2f}%) | Volume: {sig['vol_ratio']:.2f}x média",
             f"1h — EMA9 {'acima' if slow['ema9'] > slow['ema21'] else 'abaixo'} da EMA21 | preço {'acima' if slow['close'] > slow['sma20'] else 'abaixo'} da SMA20",
+            f"4h — confirmação: {'POSITIVA' if result['trend_4h'] else ('NEGATIVA' if result['four']['ema9'] < result['four']['ema21'] and result['four']['close'] < result['four']['sma20'] else 'NEUTRA')}",
             "🔎 Diagnóstico: " + "; ".join(result["reasons"]),
             "📊 Scores: " + " | ".join(f"{name} {value:.0f}" for name, value in result["scores"].items()),
         ]
@@ -199,7 +200,8 @@ def _adaptive_snapshot():
             results[asset] = {"error": errors15.get(asset) or errors1h.get(asset) or "dados indisponíveis"}
             continue
         try:
-            results[asset] = evaluate(asset, frames15[asset], frames1h[asset])
+            frame4h = resample_4h(frames1h[asset])
+            results[asset] = evaluate(asset, frames15[asset], frames1h[asset], frame4h)
         except Exception as exc:
             results[asset] = {"error": f"{type(exc).__name__}: {exc}"}
     return results
@@ -208,16 +210,19 @@ def _adaptive_snapshot():
 async def oportunidades(u, c):
     if not await guard(u): return
     results = _adaptive_snapshot()
-    lines = ["🎯 OPORTUNIDADES — DOMBOT ADAPTATIVO", "🧪 PAPER | Score mínimo para entrada: 75/100"]
+    lines = ["🎯 OPORTUNIDADES — DOMBOT ADAPTATIVO", "🧪 PAPER | Score mínimo para entrada: 75/100 | Confirmação: 15m + 1h + 4h"]
     for asset, r in results.items():
         if "error" in r:
             lines.append(f"\n🔴 {asset}: {r['error']}"); continue
         state = "🟢 ELEGÍVEL" if r["eligible"] and r["score"] >= 75 else "🟡 EM OBSERVAÇÃO"
-        lines += [f"\n{state} {asset} | Score {r['score']}/100 | Regime: {r['regime']}",
+        h4 = "ALTA" if r["trend_4h"] else ("BAIXA" if r["four"]["ema9"] < r["four"]["ema21"] and r["four"]["close"] < r["four"]["sma20"] else "NEUTRA")
+        lines += [f"\n{state} {asset} | Score {r['score']}/100 | faltam {r['score_gap']} pontos | Regime: {r['regime']}",
                   f"Estratégia dominante: {r['strategy']} | RSI 15m: {r['fast']['rsi']:.1f} | Volume: {r['fast']['vol_ratio']:.2f}x",
+                  f"Timeframes: 1h {'ALTA' if r['trend_1h'] else 'BAIXA/NEUTRA'} | 4h {h4}",
                   "Motivos: " + "; ".join(r["reasons"]),
-                  "Scores: " + " | ".join(f"{k} {v:.0f}" for k,v in r["scores"].items())]
-    lines.append("\nℹ️ Score é uma classificação heurística, não probabilidade de lucro. Nenhuma ordem real é enviada.")
+                  "Scores: " + " | ".join(f"{k} {v:.0f}" for k,v in r["scores"].items()),
+                  "Detalhamento: " + " | ".join(f"{name} {value:.0f}" for name,value in r["score_parts"][r["strategy"]].items())]
+    lines.append("\nℹ️ Score é classificação heurística, não probabilidade de lucro. Volume é ponderado por estratégia. Nenhuma ordem real é enviada.")
     await send_report_chunks(u.message.reply_text, "\n".join(lines))
 
 
@@ -228,8 +233,8 @@ async def estrategia(u, c):
         "• Tendência: acompanha alinhamento EMA9/EMA21, preço/SMA20 e MACD.\n"
         "• Rompimento: verifica máxima dos 20 candles anteriores, volume e confirmação de 1h.\n"
         "• Reversão: procura sobrevenda em regime lateral com sinal de recuperação; RSI baixo isolado não compra.\n"
-        "• Confirmação: candles fechados de 15m e 1h.\n"
-        "• Entrada: score mínimo 75/100, sem tendência 1h contrária.\n"
+        "• Confirmação: candles fechados de 15m, 1h e 4h; 4h é agregado de candles horários fechados.\n"
+        "• Entrada: score mínimo 75/100, com filtros específicos por estratégia e confirmação de contexto 1h/4h.\n"
         "• Gestão: parcial de 35% em +1R; stop protegido no preço de entrada; trailing ATR após +1,5R.\n"
         "• Stop nunca é alargado. Carteira-base permanece protegida.\n"
         "• PAPER exclusivo; sem short, alavancagem ou ordens reais."
@@ -247,12 +252,15 @@ async def diagnostico(u, c):
             ("EMA9 > EMA21 (15m)", f["ema9"] > f["ema21"]),
             ("Preço > SMA20 (15m)", f["close"] > f["sma20"]),
             ("MACD > sinal (15m)", f["macd"] > f["signal"]),
-            ("Confirmação 1h positiva", h["ema9"] > h["ema21"] and h["close"] > h["sma20"]),
-            ("Volume >= 1,10x", f["vol_ratio"] >= 1.1),
+            ("Confirmação 1h positiva", r["trend_1h"]),
+            ("Confirmação 4h positiva", r["trend_4h"]),
             ("RSI abaixo de 75", f["rsi"] < 75),
         ]
         lines.append(f"\n{asset} | {r['score']}/100 | {r['regime']} | {r['strategy']}")
         lines.extend(("🟢 " if ok else "🟡 ") + label for label, ok in checks)
+        lines.append(f"Volume relativo: {f['vol_ratio']:.2f}x (pontuação ponderada conforme a estratégia)")
+        lines.append("Pontuação por fator: " + " | ".join(f"{k} {v}" for k,v in r["score_parts"][r["strategy"]].items()))
+        lines.append("Pendências: " + ("; ".join(r["blockers"]) if r["blockers"] else ("score abaixo de 75" if r["score"] < 75 else "nenhuma")))
         lines.append("Decisão: " + ("elegível para avaliação de entrada" if r["eligible"] and r["score"] >= 75 else "aguardar; critérios ainda insuficientes"))
     await u.message.reply_text("\n".join(lines))
 

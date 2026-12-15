@@ -63,7 +63,7 @@ Use `/relatorio` para solicitar imediatamente um relatório profissional com car
 - O limite de posições é limitado no código a cinco; o RR mínimo não pode ser configurado abaixo de 2:1.
 - Testes locais: `python -m unittest discover -s tests -v`. Eles verificam validação de candles, rejeição de dados defasados, proteção da carteira-base, fechamento parcial e prioridade conservadora do stop.
 
-Esta revisão continua sendo uma etapa de confiabilidade. A estratégia de entrada ainda é a versão técnica fixa; a detecção adaptativa de regimes e a gestão dinâmica de vencedoras serão implementadas na próxima etapa, após validar esta versão em PAPER.
+Nota histórica: a revisão 2.0 priorizou confiabilidade operacional. A estratégia adaptativa foi introduzida na 2.1.0 e refinada na 2.2.0.
 
 
 ## Versão 2.1.0 — Estratégia adaptativa (PAPER)
@@ -75,3 +75,12 @@ A gestão de vencedoras realiza 35% em +1R, protege o stop no preço de entrada 
 Comandos adicionais: `/oportunidades`, `/estrategia`, `/diagnostico`, `/desempenho`, `/correlacao` e `/backtest`. O comando `/backtest` informa que a validação walk-forward ainda não está implementada; métricas não são inventadas.
 
 Consulte `RELEASE_NOTES_2.1.0.md` para regras, premissas e limitações.
+
+
+## Versão 2.2.0 — Refinamento da estratégia adaptativa (PAPER)
+
+A pontuação agora trata o volume de forma progressiva e específica para cada estratégia: tendência, rompimento e reversão. A reversão exige sinais de recuperação além de RSI baixo; rompimentos exigem expansão de volume. A avaliação combina candles fechados de 15m e 1h com confirmação 4h construída a partir de quatro candles horários completos e consecutivos.
+
+`/oportunidades` apresenta distância até o score mínimo, estado dos timeframes e contribuição de cada fator. `/diagnostico` apresenta os bloqueadores específicos da estratégia dominante. O score mínimo permanece em 75/100.
+
+A versão continua PAPER. Pesos são heurísticos e ainda não foram calibrados por backtest walk-forward; consulte `RELEASE_NOTES_2.2.0.md`.

@@ -5,7 +5,7 @@ from .store import (balances, equity, open_position, close_position, open_positi
                     paused, FEE, update_position_management)
 from .market import market_snapshot, ASSETS
 from .news import severe_news_alerts
-from .strategy import evaluate
+from .strategy import evaluate, resample_4h
 from .analysis import indicators
 
 logger = logging.getLogger(__name__)
@@ -22,8 +22,15 @@ def _positive(value):
 def cycle():
     frames, errors = market_snapshot(interval="15m", limit=250)
     frames_1h, errors_1h = market_snapshot(interval="1h", limit=250)
+    frames_4h, errors_4h = {}, {}
+    for asset, frame in frames_1h.items():
+        try:
+            frames_4h[asset] = resample_4h(frame)
+        except Exception as exc:
+            errors_4h[asset] = f"{type(exc).__name__}: {exc}"
     notes = [f"{a}: dados 15m indisponíveis ({e})." for a, e in errors.items()]
     notes += [f"{a}: dados 1h indisponíveis ({e})." for a, e in errors_1h.items()]
+    notes += [f"{a}: confirmação 4h indisponível ({e})." for a, e in errors_4h.items()]
     marks = {a: float(f.iloc[-1].close) for a, f in frames.items()}
 
     # Closed-candle stop/target handling, conservatively assuming stop first.
@@ -69,8 +76,8 @@ def cycle():
 
     if set(marks) != set(ASSETS):
         return notes + ["Novas entradas bloqueadas: cotação recente indisponível para parte da carteira."]
-    if set(frames_1h) != set(ASSETS):
-        return notes + ["Novas entradas bloqueadas: confirmação de timeframe 1h incompleta."]
+    if set(frames_1h) != set(ASSETS) or set(frames_4h) != set(ASSETS):
+        return notes + ["Novas entradas bloqueadas: confirmação de timeframes 1h/4h incompleta."]
     b, eq = balances(), equity(marks)
     try:
         news_alerts = severe_news_alerts()
@@ -89,7 +96,7 @@ def cycle():
         if asset in active_symbols or len(active) >= MAX_POS:
             continue
         try:
-            result = evaluate(asset, frames[asset], frames_1h[asset])
+            result = evaluate(asset, frames[asset], frames_1h[asset], frames_4h[asset])
         except Exception as exc:
             notes.append(f"{asset}: avaliação adaptativa indisponível ({type(exc).__name__}: {exc}).")
             continue
@@ -117,7 +124,7 @@ def cycle():
         if not _positive(qty) or qty * px < 10:
             continue
         rationale = (f"PAPER adaptativo: {result['strategy']} | regime {result['regime']} | score "
-                     f"{result['score']}/100 | 15m confirmado por 1h. Motivos: {'; '.join(result['reasons'])}. "
+                     f"{result['score']}/100 | 15m confirmado por 1h/4h. Motivos: {'; '.join(result['reasons'])}. "
                      f"Risco planejado até {RISK:.1%} do patrimônio incluindo taxas; stop ${stop:.6f}; "
                      f"alvo ${target:.6f}; RR mínimo {RR:.2f}:1.")
         pid = open_position(asset, qty, px, stop, target, rationale)
