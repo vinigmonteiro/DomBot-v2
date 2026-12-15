@@ -56,6 +56,12 @@ class DualSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Divergência entre Hyperliquid e Binance"):
             market._validate_cross_source(a, b, "SOL", "15m")
 
+    def test_divergence_error_identifies_worst_and_latest_candles(self):
+        a = self._frame(105)
+        b = self._frame(100)
+        with self.assertRaisesRegex(RuntimeError, "máxima .* último candle"):
+            market._validate_cross_source(a, b, "SOL", "15m")
+
     def test_any_source_failure_blocks_asset(self):
         with patch.object(market, "_hyperliquid_candles", side_effect=RuntimeError("HL indisponível")), \
              patch.object(market, "_binance_candles", return_value=(self._frame(), "SOLUSDT")):

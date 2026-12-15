@@ -604,7 +604,7 @@ async def saude(u, c):
         for interval in ("15m", "1h"):
             item = health.get(f"{asset}_{interval}", {})
             if item.get("status") == "OK":
-                checks.append(f"{interval}: divergência máx. {item.get('max_divergence_pct', 0):.3f}%")
+                checks.append(f"{interval}: máx. {item.get('max_divergence_pct', 0):.3f}% | último {item.get('latest_divergence_pct', 0):.3f}%")
             elif item:
                 checks.append(f"{interval}: FALHA ({item.get('error', 'sem detalhe')})")
         if checks:
@@ -614,8 +614,11 @@ async def saude(u, c):
     lines.append(
         f"🌐 Macro/geopolítica: {get('macro_risk_state', 'ainda não consultado')} | "
         f"fontes {get('macro_sources_status', '0/5')} | status {get('macro_status', 'não executado')} | "
-        f"última coleta: {_format_brasilia(macro_stamp) if macro_stamp else 'ainda não consultada'}"
+        f"última coleta: {_format_brasilia(macro_stamp) if macro_stamp else 'ainda não consultada'} (estado persistido; /saude não dispara nova coleta)"
     )
+    macro_error = get("macro_last_error")
+    if macro_error:
+        lines.append(f"⚠️ Último detalhe de falha macro: {macro_error}")
     latest_snapshot = score_history(None, 1)
     snapshot_stamp = _format_brasilia(latest_snapshot[0]["ts"]) if latest_snapshot else "nenhum"
     last_cycle_raw = get("last_cycle_at")

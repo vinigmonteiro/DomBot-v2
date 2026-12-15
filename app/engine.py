@@ -1,8 +1,10 @@
 """Adaptive PAPER-only execution engine. No exchange order endpoints are used."""
 import logging
+import time
+from datetime import datetime, timezone
 from .config import RISK, MAX_POS, RR
 from .store import (balances, equity, open_position, close_position, open_positions,
-                    paused, FEE, update_position_management, record_score_snapshot, put)
+                    paused, FEE, update_position_management, record_score_snapshot, put, get)
 from .market import market_snapshot, ASSETS
 from .news import severe_news_alerts
 from .macro import collect as collect_macro
@@ -21,6 +23,7 @@ def _positive(value):
 
 
 def cycle():
+    """Run independently per asset: one bad feed must not abort healthy assets."""
     frames, errors = market_snapshot(interval="15m", limit=250)
     frames_1h, errors_1h = market_snapshot(interval="1h", limit=250)
     frames_4h, errors_4h = {}, {}
@@ -29,16 +32,18 @@ def cycle():
             frames_4h[asset] = resample_4h(frame)
         except Exception as exc:
             errors_4h[asset] = f"{type(exc).__name__}: {exc}"
+
     notes = [f"{a}: dados 15m indisponíveis ({e})." for a, e in errors.items()]
     notes += [f"{a}: dados 1h indisponíveis ({e})." for a, e in errors_1h.items()]
     notes += [f"{a}: confirmação 4h indisponível ({e})." for a, e in errors_4h.items()]
     marks = {a: float(f.iloc[-1].close) for a, f in frames.items()}
 
-    # Closed-candle stop/target handling, conservatively assuming stop first.
+    # Manage existing positions whenever their own validated 15m feed is healthy.
     for pos in list(open_positions()):
         symbol = pos["symbol"]
         frame = frames.get(symbol)
         if frame is None:
+            notes.append(f"Posição #{pos['id']} {symbol}: gestão de stop/alvo aguardando feed 15m validado.")
             continue
         candle = frame.iloc[-1]
         stop, target = float(pos["stop"]), float(pos["target"])
@@ -52,11 +57,8 @@ def cycle():
             if close_position(int(pos["id"]), float(pos["qty"]), execution, "Saída PAPER: " + reason):
                 notes.append(f"FECHAMENTO PAPER #{pos['id']} {symbol} @ ${execution:.4f}: {reason}.")
             continue
-
-        # Flexible winner management: realize 35% at +1R, then protect at least breakeven.
         entry, qty = float(pos["entry_price"]), float(pos["qty"])
         initial_risk = max(0.0, entry - float(pos["stop"]))
-        # Reconstruct original risk from the initial target and configured RR.
         original_risk = max(initial_risk, (float(pos["target"]) - entry) / RR)
         if original_risk > 0 and high >= entry + original_risk and not int(pos["partial_taken"]):
             partial_qty = qty * 0.35
@@ -65,9 +67,8 @@ def cycle():
                 update_position_management(int(pos["id"]), stop=entry, partial_taken=1)
                 notes.append(f"REALIZAÇÃO PARCIAL PAPER #{pos['id']} {symbol}: 35% em +1R; stop protegido no preço de entrada.")
         elif original_risk > 0 and high >= entry + 1.5 * original_risk:
-            # ATR trailing only tightens; never widens the existing stop.
             try:
-                atr = float(indicators(frames[symbol])["atr"])
+                atr = float(indicators(frame)["atr"])
                 candidate = float(candle.close) - 1.8 * atr
                 if candidate > float(pos["stop"]):
                     update_position_management(int(pos["id"]), stop=candidate)
@@ -75,37 +76,46 @@ def cycle():
             except Exception as exc:
                 logger.warning("Trailing stop indisponível para posição %s: %s", pos["id"], exc)
 
-    if set(marks) != set(ASSETS):
-        return notes + ["Novas entradas bloqueadas: cotação recente indisponível para parte da carteira."]
-    if set(frames_1h) != set(ASSETS) or set(frames_4h) != set(ASSETS):
-        return notes + ["Novas entradas bloqueadas: confirmação de timeframes 1h/4h incompleta."]
-    b, eq = balances(), equity(marks)
+    # Macro context is collected once per cycle and remains a conservative veto.
     try:
-        news_alerts = severe_news_alerts()
-    except Exception as exc:
-        news_alerts = {a: [] for a in ASSETS}
-        logger.warning("Contexto interno de notícias indisponível: %s", exc)
-    try:
-        macro = collect_macro()
+        macro_data = collect_macro()
         from .store import record_macro_events
-        record_macro_events(macro.get("items", []))
-        macro_multiplier = float(macro.get("risk_multiplier", 1.0))
-        put("macro_last_checked_at", macro.get("checked_at", ""))
-        put("macro_risk_state", macro.get("risk_state", "INDEFINIDO"))
-        put("macro_risk_multiplier", macro_multiplier)
-        put("macro_sources_status", f"{macro.get('sources_ok', 0)}/{macro.get('sources_total', 5)}")
-        put("macro_status", macro.get("status", "INDEFINIDO"))
-        if macro.get("status") != "OK":
+        try:
+            record_macro_events(macro_data.get("items", []))
+        except Exception as exc:
+            logger.warning("Não foi possível persistir eventos macro: %s", exc)
+        macro_multiplier = float(macro_data.get("risk_multiplier", 0.0))
+        state_values = {
+            "macro_last_checked_at": macro_data.get("checked_at", ""),
+            "macro_risk_state": macro_data.get("risk_state", "INDEFINIDO"),
+            "macro_risk_multiplier": macro_multiplier,
+            "macro_sources_status": f"{macro_data.get('sources_ok', 0)}/{macro_data.get('sources_total', 5)}",
+            "macro_status": macro_data.get("status", "INDEFINIDO"),
+            "macro_last_error": " | ".join(macro_data.get("errors", []))[:1000],
+        }
+        for key, value in state_values.items():
+            try:
+                put(key, value)
+            except Exception as exc:
+                logger.warning("Não foi possível persistir estado %s: %s", key, exc)
+        if macro_data.get("status") != "OK":
             notes.append("Inteligência macroeconômica/geopolítica parcialmente indisponível; sem inferir cenário neutro.")
         if macro_multiplier < 1.0:
-            notes.append(f"CONTEXTO MACRO {macro.get('risk_state')}: risco planejado reduzido para {RISK * macro_multiplier:.1%} do patrimônio (fator {macro_multiplier:.2f}x).")
+            notes.append(f"CONTEXTO MACRO {macro_data.get('risk_state')}: risco planejado reduzido para {RISK * macro_multiplier:.1%} do patrimônio (fator {macro_multiplier:.2f}x).")
     except Exception as exc:
         macro_multiplier = 0.0
-        logger.warning("Inteligência macro indisponível; novas entradas bloqueadas por segurança: %s", exc)
-        notes.append("Inteligência macro indisponível neste ciclo; novas entradas bloqueadas por segurança. Posições existentes continuam monitoradas.")
-    # Score history is collected on every valid cycle, even while paused or fully invested.
+        logger.warning("Inteligência macro indisponível; novas entradas bloqueadas: %s", exc)
+        try:
+            put("macro_last_error", f"{type(exc).__name__}: {exc}")
+        except Exception:
+            logger.warning("Não foi possível persistir o erro macro no SQLite.")
+        notes.append("Inteligência macro indisponível neste ciclo; novas entradas bloqueadas. Posições existentes continuam monitoradas.")
+
+    # Evaluate each asset independently. A failed SOL timeframe cannot suppress HYPE/BTC snapshots.
     evaluations = {}
     for asset in ASSETS:
+        if asset not in frames or asset not in frames_1h or asset not in frames_4h:
+            continue
         try:
             result = evaluate(asset, frames[asset], frames_1h[asset], frames_4h[asset])
             record_score_snapshot(result)
@@ -113,11 +123,46 @@ def cycle():
         except Exception as exc:
             notes.append(f"{asset}: avaliação adaptativa indisponível ({type(exc).__name__}: {exc}).")
 
+    if len(evaluations) < len(ASSETS):
+        notes.append(f"Ciclo parcial: {len(evaluations)}/{len(ASSETS)} ativos com análise 15m+1h+4h validada.")
     if paused():
         return notes + ["Bot pausado: posições existentes monitoradas; novas entradas bloqueadas."]
     if macro_multiplier <= 0:
-        return notes + ["Novas entradas bloqueadas: nenhuma fonte macroeconômica/geopolítica respondeu nesta coleta. Posições existentes continuam monitoradas."]
+        return notes + ["Novas entradas bloqueadas: nenhuma cobertura macroeconômica/geopolítica válida nesta coleta."]
 
+    # Keep last validated marks for short feed interruptions. Stale marks are never
+    # used for sizing; this lets healthy assets continue while preserving portfolio equity.
+    valuation_marks = dict(marks)
+    now_ts = time.time()
+    for asset, price in marks.items():
+        stamp = datetime.now(timezone.utc).isoformat()
+        for key, value in ((f"last_valid_price_{asset}", price), (f"last_valid_price_{asset}_at", stamp)):
+            try:
+                put(key, value)
+            except Exception as exc:
+                logger.warning("Não foi possível persistir referência de preço %s: %s", asset, exc)
+    for asset in ASSETS:
+        if asset in valuation_marks:
+            continue
+        try:
+            previous_price = float(get(f"last_valid_price_{asset}"))
+            previous_stamp = datetime.fromisoformat(str(get(f"last_valid_price_{asset}_at")).replace("Z", "+00:00"))
+            age = now_ts - previous_stamp.timestamp()
+            if previous_price > 0 and 0 <= age <= 3600:
+                valuation_marks[asset] = previous_price
+                notes.append(f"{asset}: avaliação patrimonial usando última cotação validada há {int(age)}s; sem entrada nova neste ativo.")
+        except Exception:
+            continue
+    if set(valuation_marks) != set(ASSETS):
+        return notes + ["Novas entradas bloqueadas: não há cotação atual ou referência validada recente para calcular o patrimônio com segurança."]
+
+    b = balances()
+    eq = b["USD"] + sum(b[asset] * valuation_marks[asset] for asset in ASSETS)
+    try:
+        news_alerts = severe_news_alerts()
+    except Exception as exc:
+        news_alerts = {a: [] for a in ASSETS}
+        logger.warning("Contexto interno de notícias indisponível: %s", exc)
     active = list(open_positions())
     active_symbols = {p["symbol"] for p in active}
     if len(active) >= MAX_POS:
@@ -129,13 +174,9 @@ def cycle():
         result = evaluations.get(asset)
         if result is None:
             continue
-        score_line = f"{asset}: regime {result['regime']} | estratégia {result['strategy']} | score {result['score']}/100."
         if result["score"] >= 55:
-            notes.append(score_line + " " + "; ".join(result["reasons"]) + ".")
-        if news_alerts.get(asset):
-            logger.warning("Entrada %s bloqueada por alerta interno: %s", asset, " | ".join(news_alerts[asset][:3]))
-            continue
-        if not result["eligible"] or result["score"] < MIN_SCORE:
+            notes.append(f"{asset}: regime {result['regime']} | estratégia {result['strategy']} | score {result['score']}/100. " + "; ".join(result["reasons"]) + ".")
+        if news_alerts.get(asset) or not result["eligible"] or result["score"] < MIN_SCORE:
             continue
         sig = result["fast"]
         px, atr = sig["close"], sig["atr"]
@@ -147,6 +188,9 @@ def cycle():
             continue
         target = (px * (1 + FEE) + RR * risk_per_unit) / (1 - FEE)
         active_symbols = {p["symbol"] for p in active}
+        if active_symbols - set(frames):
+            notes.append(f"{asset}: entrada bloqueada; correlação não pode ser calculada porque falta candle validado de posição aberta ({', '.join(sorted(active_symbols - set(frames)))}).")
+            continue
         correlation_multiplier, correlation_values = correlation_risk(asset, frames, active_symbols)
         risk_cash = eq * RISK * correlation_multiplier * macro_multiplier
         qty_risk = risk_cash / risk_per_unit
@@ -154,10 +198,9 @@ def cycle():
         qty = min(qty_risk, qty_cash)
         if not _positive(qty) or qty * px < 10:
             continue
-        rationale = (f"PAPER adaptativo: {result['strategy']} | regime {result['regime']} | score "
-                     f"{result['score']}/100 | 15m confirmado por 1h/4h. Motivos: {'; '.join(result['reasons'])}. "
-                     f"Risco-base {RISK:.1%} do patrimônio; ajuste macro {macro_multiplier:.2f}x; ajuste por correlação {correlation_multiplier:.2f}x "
-                     f"(pares: {correlation_values}); stop ${stop:.6f}; alvo ${target:.6f}; RR mínimo {RR:.2f}:1.")
+        rationale = (f"PAPER adaptativo: {result['strategy']} | regime {result['regime']} | score {result['score']}/100 | 15m confirmado por 1h/4h. "
+                     f"Motivos: {'; '.join(result['reasons'])}. Risco-base {RISK:.1%}; ajuste macro {macro_multiplier:.2f}x; "
+                     f"ajuste por correlação {correlation_multiplier:.2f}x (pares: {correlation_values}); stop ${stop:.6f}; alvo ${target:.6f}; RR mínimo {RR:.2f}:1.")
         pid = open_position(asset, qty, px, stop, target, rationale)
         if pid:
             notes.append(f"COMPRA PAPER #{pid}: {qty:.6f} {asset} @ ${px:.4f}; score {result['score']}/100; {result['strategy']}; risco ajustado por correlação {correlation_multiplier:.2f}x; stop ${stop:.4f}; alvo ${target:.4f}.")

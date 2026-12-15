@@ -31,7 +31,9 @@ BLS_SERIES = {
 }
 
 CACHE_SECONDS = 900
+GDELT_CACHE_MAX_AGE_SECONDS = 1800
 _cache = {"at": 0.0, "data": None}
+_gdelt_cache = {"at": 0.0, "items": []}
 _lock = Lock()
 
 FED_TERMS = ("fomc", "federal funds", "monetary policy", "interest rate", "policy rate", "inflation", "balance sheet")
@@ -71,6 +73,24 @@ def _category(text, source):
     return "MACROECONOMIA"
 
 
+def _normalize_date(value):
+    if not value:
+        return None
+    raw = str(value).strip()
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
+    except Exception:
+        pass
+    try:
+        return datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc).isoformat()
+    except Exception:
+        pass
+    try:
+        return parsedate_to_datetime(raw).astimezone(timezone.utc).isoformat()
+    except Exception:
+        return None
+
+
 def _item(title, url, source, published_at=None, summary=""):
     title = re.sub(r"\s+", " ", str(title or "")).strip()[:400]
     if not title:
@@ -86,13 +106,14 @@ def _item(title, url, source, published_at=None, summary=""):
     return {
         "title": title, "url": str(url or ""), "source": source,
         "category": category, "severity": _severity(text),
-        "published_at": published_at or datetime.now(timezone.utc).isoformat(),
+        "published_at": _normalize_date(published_at),
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
         "summary": re.sub(r"\s+", " ", str(summary or "")).strip()[:800],
     }
 
 
 def _read_rss(url, source, timeout=(3, 7)):
-    response = requests.get(url, headers={"User-Agent": "DomBot-Intelligence/2.6.0"}, timeout=timeout)
+    response = requests.get(url, headers={"User-Agent": "DomBot-Intelligence/2.6.1-paper"}, timeout=timeout)
     response.raise_for_status()
     root = ET.fromstring(response.content)
     out = []
@@ -127,7 +148,7 @@ def _bls_latest():
     """Fetch latest public BLS observations (API v1, no registration key)."""
     year = datetime.now(timezone.utc).year
     payload = {"seriesid": list(BLS_SERIES), "startyear": str(year - 1), "endyear": str(year)}
-    response = requests.post(BLS_API, json=payload, headers={"User-Agent": "DomBot-Intelligence/2.6.0"}, timeout=(3, 8))
+    response = requests.post(BLS_API, json=payload, headers={"User-Agent": "DomBot-Intelligence/2.6.1-paper"}, timeout=(3, 8))
     response.raise_for_status()
     data = response.json()
     if data.get("status") != "REQUEST_SUCCEEDED":
@@ -139,11 +160,13 @@ def _bls_latest():
         if not points:
             continue
         point = max(points, key=lambda p: (int(p.get("year", 0)), int(str(p.get("period", "M00"))[1:] or 0)))
-        title = f"{BLS_SERIES.get(sid, sid)}: {point.get('value')} ({point.get('year')}-{point.get('period')})"
-        out.append({"title": title, "url": "https://www.bls.gov/data/", "source": "BLS API",
+        observation = f"{point.get('year')}-{point.get('period')}"
+        title = f"{BLS_SERIES.get(sid, sid)}: {point.get('value')} ({observation})"
+        out.append({"title": title, "url": "https://www.bls.gov/data/" + sid, "source": "BLS API",
                     "category": "DADO ECONÔMICO", "severity": "INFORMATIVO",
-                    "published_at": datetime.now(timezone.utc).isoformat(),
-                    "summary": "Última observação publicada; não representa surpresa frente ao consenso de mercado."})
+                    "published_at": None,
+                    "event_date": observation, "fetched_at": datetime.now(timezone.utc).isoformat(),
+                    "summary": "Valor da última observação mensal disponível; a data entre parênteses é o período observado, não a data de publicação. Não representa surpresa frente ao consenso."})
     return out
 
 
@@ -173,7 +196,7 @@ class _ScheduleParser(HTMLParser):
 
 
 def _bea_schedule_items():
-    response = requests.get(BEA_SCHEDULE, headers={"User-Agent": "DomBot-Intelligence/2.6.0"}, timeout=(3, 8))
+    response = requests.get(BEA_SCHEDULE, headers={"User-Agent": "DomBot-Intelligence/2.6.1-paper"}, timeout=(5, 12))
     response.raise_for_status()
     parser = _ScheduleParser()
     parser.feed(response.text)
@@ -188,18 +211,42 @@ def _bea_schedule_items():
         seen.add(url)
         out.append({"title": "Calendário BEA: " + title, "url": url, "source": "BEA",
                     "category": "PCE / PIB — CALENDÁRIO", "severity": "INFORMATIVO",
-                    "published_at": datetime.now(timezone.utc).isoformat(),
-                    "summary": "Evento do calendário oficial. O calendário não informa, por si só, surpresa frente ao consenso."})
+                    "published_at": None,
+                    "event_type": "CALENDAR", "fetched_at": datetime.now(timezone.utc).isoformat(),
+                    "summary": "Somente evento do calendário oficial; não é valor observado de PCE/PIB e não informa surpresa frente ao consenso."})
     return out[:15]
 
 
 def _gdelt_geopolitics():
+    """Fetch recent GDELT articles; retry once and expose cached results as stale only."""
     query = '(war OR invasion OR missile OR airstrike OR sanctions OR blockade OR "military escalation" OR "strait of hormuz" OR taiwan)'
-    response = requests.get(GDELT_API, params={"query": query, "mode": "ArtList", "format": "json",
-                                               "timespan": "24h", "maxrecords": 25, "sort": "DateDesc"},
-                            headers={"User-Agent": "DomBot-Intelligence/2.6.0"}, timeout=(4, 12))
-    response.raise_for_status()
-    data = response.json()
+    params = {"query": query, "mode": "ArtList", "format": "json",
+              "timespan": "24h", "maxrecords": 25, "sort": "DateDesc"}
+    last_error = None
+    for attempt in range(2):
+        try:
+            response = requests.get(GDELT_API, params=params,
+                                    headers={"User-Agent": "DomBot-Intelligence/2.6.1-paper"}, timeout=(5, 15))
+            response.raise_for_status()
+            data = response.json()
+            break
+        except Exception as exc:
+            last_error = exc
+            if attempt == 0:
+                time.sleep(1.0)
+    else:
+        age = time.time() - _gdelt_cache["at"] if _gdelt_cache["at"] else None
+        if _gdelt_cache["items"] and age is not None and age <= GDELT_CACHE_MAX_AGE_SECONDS:
+            stale = []
+            for cached in _gdelt_cache["items"]:
+                item = dict(cached)
+                item["stale"] = True
+                item["cache_age_seconds"] = int(age)
+                item["summary"] = (item.get("summary", "") + f" | CACHE GDELT desatualizado: {int(age)}s; não conta como fonte disponível nesta coleta.").strip(" |")
+                stale.append(item)
+            log.warning("GDELT indisponível; usando %d itens de cache com idade %ss apenas como contexto.", len(stale), int(age))
+            return stale
+        raise last_error
     out = []
     for article in data.get("articles", []):
         title = article.get("title", "")
@@ -210,6 +257,7 @@ def _gdelt_geopolitics():
         if item:
             item["summary"] = (item["summary"] + " | notícia agregada pelo GDELT; requer confirmação editorial.").strip(" |")
             out.append(item)
+    _gdelt_cache.update(at=time.time(), items=[dict(x) for x in out])
     return out
 
 
@@ -248,14 +296,17 @@ def collect(force=False):
             errors.append(f"BEA: {type(exc).__name__}: {exc}")
             log.warning("Calendário BEA indisponível: %s", exc)
         try:
-            items.extend(_gdelt_geopolitics())
+            gdelt_items = _gdelt_geopolitics()
+            items.extend(gdelt_items)
+            if any(item.get("stale") for item in gdelt_items):
+                errors.append("GDELT: cache recente utilizado; fonte não respondeu nesta coleta")
         except Exception as exc:
             errors.append(f"GDELT: {type(exc).__name__}: {exc}")
             log.warning("GDELT indisponível: %s", exc)
 
         dedup, seen = [], set()
         for item in items:
-            key = item.get("url") or item["title"]
+            key = (item.get("source", ""), item.get("url", ""), item.get("title", ""))
             if key not in seen:
                 seen.add(key)
                 dedup.append(item)
@@ -271,6 +322,7 @@ def collect(force=False):
             "risk_state": risk_state, "risk_multiplier": risk_multiplier,
             "high_count": len(high), "moderate_count": len(moderate),
             "status": "PARCIAL" if errors else "OK",
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
         }
         _cache.update(at=now, data=result)
         return result

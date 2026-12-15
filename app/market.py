@@ -13,7 +13,7 @@ import time
 import pandas as pd
 import requests
 
-HEADERS = {"User-Agent": "DomBot-Intelligence/2.5.0-paper", "Content-Type": "application/json"}
+HEADERS = {"User-Agent": "DomBot-Intelligence/2.6.1-paper", "Content-Type": "application/json"}
 HYPERLIQUID_URL = "https://api.hyperliquid.xyz/info"
 BINANCE_DATA_URL = "https://data-api.binance.vision"
 MARKET_PROVIDER = "Hyperliquid Spot + Binance Spot (validação cruzada)"
@@ -214,16 +214,24 @@ def _validate_cross_source(primary, secondary, asset, interval):
     if len(common) < MIN_COMMON_CANDLES:
         raise RuntimeError(f"Validação cruzada {asset} {interval}: apenas {len(common)} candles sincronizados; mínimo {MIN_COMMON_CANDLES}.")
     common["divergence_pct"] = (common["hl_close"] / common["bn_close"] - 1.0).abs() * 100.0
-    max_divergence = float(common["divergence_pct"].max())
+    worst = common.loc[common["divergence_pct"].idxmax()]
+    max_divergence = float(worst["divergence_pct"])
+    latest = common.iloc[-1]
+    latest_divergence = float(latest["divergence_pct"])
     if max_divergence > MAX_CROSS_SOURCE_DIVERGENCE_PCT:
         raise RuntimeError(
             f"Divergência entre Hyperliquid e Binance em {asset} {interval}: "
-            f"{max_divergence:.3f}% (limite {MAX_CROSS_SOURCE_DIVERGENCE_PCT:.2f}%)."
+            f"máxima {max_divergence:.3f}% em {worst['time'].isoformat()} "
+            f"(HL {float(worst['hl_close']):.8f}; Binance {float(worst['bn_close']):.8f}); "
+            f"último candle {latest['time'].isoformat()} = {latest_divergence:.3f}% "
+            f"(HL {float(latest['hl_close']):.8f}; Binance {float(latest['bn_close']):.8f}); "
+            f"limite {MAX_CROSS_SOURCE_DIVERGENCE_PCT:.2f}%."
         )
     latest_left, latest_right = primary.iloc[-1].time, secondary.iloc[-1].time
     if latest_left != latest_right:
         raise RuntimeError(f"Último candle não sincronizado entre as fontes para {asset} {interval}.")
     return {"common_candles": len(common), "max_divergence_pct": max_divergence,
+            "latest_divergence_pct": latest_divergence,
             "hyperliquid_latest": latest_left.isoformat(), "binance_latest": latest_right.isoformat()}
 
 

@@ -162,3 +162,17 @@ A versão continua PAPER. Pesos são heurísticos e ainda não foram calibrados 
 - `/saude`: mostra a última cobertura e estado macro.
 - O contexto macro apenas reduz o risco planejado (1,00x / 0,75x / 0,50x). Se todas as cinco fontes falharem, novas entradas são bloqueadas; stops e monitoramento de posições continuam ativos.
 - A classificação de manchetes é heurística, não confirma causalidade nem gera sinais de compra. Não é feita coleta de consenso de mercado.
+
+
+## Versão 2.6.1 — Confiabilidade por ativo e macro (PAPER)
+
+- O ciclo de análise isola falhas por ativo e timeframe. Uma falha em SOL não interrompe snapshots nem avaliação técnica de HYPE/BTC.
+- Entradas em ativos saudáveis continuam possíveis se o patrimônio puder ser calculado com cotações atuais ou referências validadas com até 1 hora. O ativo com feed defeituoso permanece bloqueado individualmente.
+- Se uma posição aberta não tiver feed 15m validado, novas entradas são bloqueadas quando a correlação não puder ser calculada com segurança.
+- Divergência Hyperliquid/Binance continua limitada a 1,00%; o diagnóstico informa candle de maior divergência, preços das duas fontes e divergência do último candle.
+- GDELT usa timeout ampliado, uma repetição com espera curta e cache de até 30 minutos. Itens de cache são explicitamente marcados como desatualizados e a fonte continua contabilizada como indisponível, mantendo a redução de risco por cobertura parcial.
+- Observações BLS identificam o período observado separadamente da hora de coleta. O calendário BEA é identificado explicitamente como calendário, não como valor publicado de PCE/PIB.
+- `/saude` exibe a última coleta macro persistida e informa que o comando não dispara uma nova coleta.
+- Parâmetros de risco, score, RR, limites de posições, carteira-base e modo PAPER foram preservados.
+
+Limitação conhecida: a integração BEA desta versão continua consultando o calendário oficial; não apresenta valores observados de PCE/PIB. Não se deve interpretar itens do calendário como divulgação econômica efetiva.
