@@ -48,3 +48,8 @@ por operação (RISK_PER_TRADE), ao caixa USD disponível, ao limite de posiçõ
 e ao RR mínimo. Não há alavancagem, empréstimo, short ou venda automática da carteira-base.
 O risco simultâneo agregado pode aumentar quando várias posições estiverem abertas;
 o limite de 7% é por operação, não uma garantia de perda máxima agregada da carteira.
+
+
+### Relatório completo pelo Telegram
+
+Use `/relatorio` para solicitar imediatamente um relatório com carteira e alocação, P&L do bot, risco e posições abertas, indicadores técnicos e filtros de entrada de SOL/HYPE/BTC, manchetes RSS disponíveis, últimas movimentações e limitações dos dados. O relatório é dividido em mensagens se ultrapassar o limite do Telegram. O envio horário e o fechamento diário usam o mesmo formato expandido.
