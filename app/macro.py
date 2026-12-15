@@ -40,12 +40,15 @@ BLS_SERIES = {
 
 CACHE_SECONDS = 900
 GDELT_CACHE_MAX_AGE_SECONDS = 1800
-GDELT_CONNECT_TIMEOUT_SECONDS = max(3, int(os.getenv("GDELT_CONNECT_TIMEOUT_SECONDS", "5")))
+# TLS negotiation occurs inside urllib3's connect phase. A 5s connect timeout
+# was expiring during TLS before the 20s response-read timeout could apply.
+# Enforce a 15s floor even if an older Render variable still says 5.
+GDELT_CONNECT_TIMEOUT_SECONDS = max(15, int(os.getenv("GDELT_CONNECT_TIMEOUT_SECONDS", "15")))
 GDELT_READ_TIMEOUT_SECONDS = max(15, int(os.getenv("GDELT_READ_TIMEOUT_SECONDS", "20")))
-GDELT_PROBE_TIMEOUT_SECONDS = max(2, min(8, int(os.getenv("GDELT_PROBE_TIMEOUT_SECONDS", "5"))))
+GDELT_PROBE_TIMEOUT_SECONDS = max(10, min(20, int(os.getenv("GDELT_PROBE_TIMEOUT_SECONDS", "15"))))
 GDELT_FALLBACK_MAX_AGE_HOURS = max(1, min(48, int(os.getenv("GDELT_FALLBACK_MAX_AGE_HOURS", "24"))))
 BEA_TIMEOUT = (5, 20)
-BEA_MAX_ATTEMPTS = 3
+BEA_MAX_ATTEMPTS = 4
 BEA_CACHE_MAX_AGE_SECONDS = 48 * 3600
 _bea_cache = {"at": 0.0, "items": []}
 FED_MAX_AGE_DAYS = 30
@@ -257,9 +260,9 @@ def _bea_api_request(dataset_name, table_name, frequency, years):
             if getattr(response, "status_code", None) == 503 and attempt < BEA_MAX_ATTEMPTS - 1:
                 retry_after = response.headers.get("Retry-After") if getattr(response, "headers", None) else None
                 try:
-                    delay = min(8.0, max(1.0, float(retry_after))) if retry_after else 2.0 ** attempt
+                    delay = min(12.0, max(1.0, float(retry_after))) if retry_after else min(8.0, 2.0 ** (attempt + 1))
                 except (TypeError, ValueError):
-                    delay = 2.0 ** attempt
+                    delay = min(8.0, 2.0 ** (attempt + 1))
                 time.sleep(delay)
                 continue
             response.raise_for_status()
@@ -279,25 +282,23 @@ def _bea_api_request(dataset_name, table_name, frequency, years):
             status = getattr(getattr(exc, "response", None), "status_code", None)
             # Nunca propagar a URL completa: ela contém o UserID da BEA.
             if status == 503 and attempt < BEA_MAX_ATTEMPTS - 1:
-                time.sleep(2.0 ** attempt)
+                time.sleep(min(8.0, 2.0 ** (attempt + 1)))
                 continue
             raise RuntimeError(f"BEA HTTP {status or 'erro'} em {table_name}; UserID ocultado.") from None
         except Exception as exc:
             last_error = exc
             if attempt < BEA_MAX_ATTEMPTS - 1 and isinstance(exc, (requests.Timeout, requests.ConnectionError)):
-                time.sleep(2.0 ** attempt)
+                time.sleep(min(8.0, 2.0 ** (attempt + 1)))
                 continue
             raise
     raise RuntimeError(f"BEA indisponível após {BEA_MAX_ATTEMPTS} tentativas para {table_name}.") from last_error
 
 
 def _bea_nipa_items_live():
-    """Fetch actual NIPA observations; no calendar-only item counts as BEA coverage."""
+    """Fetch BEA tables independently so one HTTP 503 cannot discard valid data."""
     current_year = datetime.now(timezone.utc).year
     years = (current_year - 1, current_year)
-    pce_rows = _bea_api_request("NIUnderlyingDetail", "U20304", "M", years)
-    gdp_rows = _bea_api_request("NIPA", "T10101", "Q", years)
-    out = []
+    out, failures = [], []
 
     def emit_latest(rows, line_number, title, url, change_label=None):
         matches = [r for r in rows if str(r.get("LineNumber", "")).strip() == str(line_number)]
@@ -319,8 +320,7 @@ def _bea_nipa_items_live():
                 year_num, month_num = int(match.group(1)), int(match.group(2))
                 history = {}
                 for candidate in matches:
-                    candidate_period = str(candidate.get("TimePeriod", ""))
-                    parsed = re.match(r"^(\d{4})M(\d{1,2})$", candidate_period)
+                    parsed = re.match(r"^(\d{4})M(\d{1,2})$", str(candidate.get("TimePeriod", "")))
                     if parsed:
                         try:
                             history[(int(parsed.group(1)), int(parsed.group(2)))] = float(str(candidate.get("DataValue", "")).replace(",", ""))
@@ -339,9 +339,27 @@ def _bea_nipa_items_live():
                     "severity": "INFORMATIVO", "published_at": None, "event_date": period,
                     "event_type": "OBSERVATION", "fetched_at": datetime.now(timezone.utc).isoformat(),
                     "summary": summary})
-    emit_latest(pce_rows, 1, "Índice de preços PCE", "https://apps.bea.gov/iTable/?reqid=19&step=3&isuri=1&nipa_table_list=2013")
-    emit_latest(pce_rows, 25, "Núcleo do PCE (exclui alimentos e energia)", "https://apps.bea.gov/iTable/?reqid=19&step=3&isuri=1&nipa_table_list=2013")
-    emit_latest(gdp_rows, 1, "Variação anualizada do PIB real", "https://apps.bea.gov/iTable/?reqid=19&step=3&isuri=1&nipa_table_list=1", change_label="percent")
+
+    # Isolate the PCE and GDP requests. A failing GDP table must not erase
+    # the two PCE observations returned successfully by a separate request.
+    try:
+        pce_rows = _bea_api_request("NIUnderlyingDetail", "U20304", "M", years)
+        emit_latest(pce_rows, 1, "Índice de preços PCE", "https://apps.bea.gov/iTable/?reqid=19&step=3&isuri=1&nipa_table_list=2013")
+        emit_latest(pce_rows, 25, "Núcleo do PCE (exclui alimentos e energia)", "https://apps.bea.gov/iTable/?reqid=19&step=3&isuri=1&nipa_table_list=2013")
+    except Exception as exc:
+        failures.append(f"NIUnderlyingDetail/U20304: {type(exc).__name__}: {str(exc)[:220]}")
+
+    try:
+        gdp_rows = _bea_api_request("NIPA", "T10101", "Q", years)
+        emit_latest(gdp_rows, 1, "Variação anualizada do PIB real", "https://apps.bea.gov/iTable/?reqid=19&step=3&isuri=1&nipa_table_list=1", change_label="percent")
+    except Exception as exc:
+        failures.append(f"NIPA/T10101: {type(exc).__name__}: {str(exc)[:220]}")
+
+    if failures and not out:
+        raise RuntimeError("BEA indisponível em todas as tabelas: " + " | ".join(failures))
+    if failures:
+        for item in out:
+            item["_source_warning"] = "Consulta parcial: " + " | ".join(failures)
     return out
 
 
@@ -488,6 +506,11 @@ def _gdelt_connectivity_probe():
         # mislabeled as HTTP/read failures.
         sock.settimeout(GDELT_PROBE_TIMEOUT_SECONDS)
         context = ssl.create_default_context()
+        # GDELT probe uses HTTP/1.1 explicitly; SNI remains enabled through
+        # server_hostname and certificate verification remains mandatory.
+        set_alpn = getattr(context, "set_alpn_protocols", None)
+        if callable(set_alpn):
+            set_alpn(["http/1.1"])
         tls_sock = context.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
         sock = None
         tls_sock.settimeout(GDELT_PROBE_TIMEOUT_SECONDS)
@@ -497,6 +520,8 @@ def _gdelt_connectivity_probe():
         result["stages"]["tls"] = {"status": "OK", "duration_seconds": round(time.monotonic()-started, 3),
                                     "tls_version": tls_sock.version(),
                                     "cipher": (tls_sock.cipher() or [None])[0],
+                                    "alpn_protocol": (tls_sock.selected_alpn_protocol() if callable(getattr(tls_sock, "selected_alpn_protocol", None)) else None),
+                                    "sni_host": host,
                                     "certificate_present": bool(cert)}
     except Exception as exc:
         result["stages"]["tls"] = {"status": "ERROR", "duration_seconds": round(time.monotonic()-started, 3),
@@ -745,9 +770,17 @@ def collect(force=False):
                 values = callback()
                 completed = datetime.now(timezone.utc).isoformat()
                 stale = any(x.get("stale") for x in values if isinstance(x, dict))
-                source_status[name] = {"status": "STALE" if stale else "OK", "checked_at": completed,
+                partial_warnings = list(dict.fromkeys(
+                    str(x.pop("_source_warning")) for x in values
+                    if isinstance(x, dict) and x.get("_source_warning")
+                ))
+                source_state = "STALE" if stale else ("PARTIAL" if partial_warnings else "OK")
+                source_status[name] = {"status": source_state, "checked_at": completed,
                                        "started_at": started, "items": len(values),
                                        "counts_as_available": bool(counts and not stale)}
+                if partial_warnings:
+                    source_status[name]["partial_errors"] = partial_warnings
+                    errors.extend(f"{name}: {warning}" for warning in partial_warnings)
                 if timeout_info:
                     source_status[name]["timeout_seconds"] = dict(_gdelt_diagnostics.get("timeout_seconds", timeout_info))
                     source_status[name]["attempts"] = int(_gdelt_diagnostics.get("attempts", 0))

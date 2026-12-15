@@ -31,7 +31,7 @@ class MacroClassificationTests(unittest.TestCase):
              patch.object(macro.time, "sleep"):
             items = macro._gdelt_geopolitics()
         self.assertEqual(get_call.call_count, 2)
-        self.assertEqual(get_call.call_args_list[0].args[1], (5, 20))
+        self.assertEqual(get_call.call_args_list[0].args[1], (15, 20))
         self.assertEqual(macro._gdelt_diagnostics["attempts"], 2)
         self.assertEqual(len(items), 1)
         self.assertIn("2026", items[0]["published_at"] or "")
@@ -46,7 +46,7 @@ class MacroClassificationTests(unittest.TestCase):
              patch.object(macro.time, "sleep"):
             self.assertEqual(macro._gdelt_geopolitics(), [])
         request.assert_called_once()
-        self.assertEqual(request.call_args.args[1], (5, 20))
+        self.assertEqual(request.call_args.args[1], (15, 20))
         self.assertEqual(macro._gdelt_diagnostics["attempts"], 1)
 
     def test_gdelt_request_session_passes_timeout_tuple_to_requests(self):
@@ -90,7 +90,7 @@ class MacroClassificationTests(unittest.TestCase):
             with self.assertRaisesRegex(TimeoutError, "read timeout=5"):
                 macro._gdelt_geopolitics()
         self.assertEqual(macro._gdelt_diagnostics["attempts"], 2)
-        self.assertEqual(macro._gdelt_diagnostics["timeout_seconds"], {"connect": 5, "read": 20})
+        self.assertEqual(macro._gdelt_diagnostics["timeout_seconds"], {"connect": 15, "read": 20})
         self.assertEqual(macro._gdelt_diagnostics["last_exception_type"], "TimeoutError")
 
     def test_stale_gdelt_cache_keeps_macro_coverage_partial(self):
@@ -221,8 +221,8 @@ class MacroReliability263Tests(unittest.TestCase):
              patch.object(macro.time, "sleep") as sleeper:
             with self.assertRaisesRegex(RuntimeError, "BEA HTTP 503") as caught:
                 macro._bea_api_request("NIUnderlyingDetail", "U20304", "M", (2025, 2026))
-        self.assertEqual(get_call.call_count, 3)
-        self.assertEqual(sleeper.call_count, 2)
+        self.assertEqual(get_call.call_count, 4)
+        self.assertEqual(sleeper.call_count, 3)
         self.assertNotIn("secret-key", str(caught.exception))
 
     def test_gdelt_timeout_can_only_be_configured_at_or_above_15_seconds(self):
@@ -496,7 +496,8 @@ class MacroReliability267Tests(unittest.TestCase):
         fake_socket = type("Socket", (), {"settimeout": lambda self, x: None, "close": lambda self: None})()
         with patch.object(macro.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]), \
              patch.object(macro.socket, "create_connection", return_value=fake_socket), \
-             patch.object(macro.ssl, "create_default_context", return_value=type("Ctx", (), {"wrap_socket": lambda self, sock, server_hostname, do_handshake_on_connect=False: fake_tls})()):
+             patch.object(macro.ssl, "create_default_context", return_value=type("Ctx", (), {"wrap_socket": lambda self, sock, server_hostname, do_handshake_on_connect=False: fake_tls,
+                                                "set_alpn_protocols": lambda self, protocols: None})()):
             result = macro._gdelt_connectivity_probe()
         self.assertEqual(result["overall"], "OK")
         self.assertEqual(result["stages"]["tls"]["status"], "OK")
@@ -511,7 +512,48 @@ class MacroReliability267Tests(unittest.TestCase):
         fake_socket = type("Socket", (), {"settimeout": lambda self, x: None, "close": lambda self: None})()
         with patch.object(macro.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]), \
              patch.object(macro.socket, "create_connection", return_value=fake_socket), \
-             patch.object(macro.ssl, "create_default_context", return_value=type("Ctx", (), {"wrap_socket": lambda self, sock, server_hostname, do_handshake_on_connect=False: fake_tls})()):
+             patch.object(macro.ssl, "create_default_context", return_value=type("Ctx", (), {"wrap_socket": lambda self, sock, server_hostname, do_handshake_on_connect=False: fake_tls,
+                                                "set_alpn_protocols": lambda self, protocols: None})()):
             result = macro._gdelt_connectivity_probe()
         self.assertEqual(result["stages"]["tls"]["status"], "ERROR")
         self.assertNotIn("http", result["stages"])
+
+
+class MacroReliability270Tests(unittest.TestCase):
+    def test_gdelt_connect_and_probe_timeouts_have_tls_handshake_floor(self):
+        import app.macro as macro
+        self.assertGreaterEqual(macro.GDELT_CONNECT_TIMEOUT_SECONDS, 15)
+        self.assertGreaterEqual(macro.GDELT_PROBE_TIMEOUT_SECONDS, 10)
+
+    def test_bea_partial_table_failure_preserves_successful_pce_observations(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        pce_rows = [
+            {"LineNumber": "1", "TimePeriod": "2026M10", "DataValue": "132.7"},
+            {"LineNumber": "25", "TimePeriod": "2026M10", "DataValue": "131.3"},
+        ]
+        with patch.object(macro, "BEA_API_KEY", "test-key"), \
+             patch.object(macro, "_bea_api_request", side_effect=[pce_rows, RuntimeError("BEA HTTP 503 em T10101")]):
+            items = macro._bea_nipa_items_live()
+        self.assertEqual(len(items), 2)
+        self.assertTrue(all("_source_warning" in item for item in items))
+        self.assertTrue(all("T10101" in item["_source_warning"] for item in items))
+
+    def test_bea_partial_warning_is_exposed_as_partial_source_status(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        old_cache = dict(macro._cache)
+        macro._cache.update(at=0.0, data=None)
+        bea_items = [{"title": "PCE", "source": "BEA", "severity": "INFORMATIVO",
+                      "_source_warning": "Consulta parcial: NIPA/T10101 HTTP 503"}]
+        try:
+            with patch.object(macro, "_read_rss", return_value=[]), \
+                 patch.object(macro, "_bls_latest", return_value=[]), \
+                 patch.object(macro, "_bea_nipa_items", return_value=bea_items), \
+                 patch.object(macro, "_gdelt_geopolitics", return_value=[]):
+                result = macro.collect(force=True)
+            self.assertEqual(result["source_status"]["BEA"]["status"], "PARTIAL")
+            self.assertTrue(result["source_status"]["BEA"]["counts_as_available"])
+            self.assertIn("T10101", " ".join(result["source_status"]["BEA"]["partial_errors"]))
+        finally:
+            macro._cache.update(old_cache)
