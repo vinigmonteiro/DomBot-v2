@@ -8,6 +8,7 @@ from .store import init,balances,paused,set_paused,history,open_positions,perfor
 from .market import prices, market_snapshot
 from .engine import cycle
 from .analysis import inspect
+from .strategy import evaluate
 
 logger = logging.getLogger(__name__)
 
@@ -136,42 +137,26 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
     else:
         lines += ["📂 4. POSIÇÕES ABERTAS PELO BOT", "ℹ️ Nenhuma posição aberta pelo robô neste momento."]
 
-    lines += ["━━━━━━━━━━━━━━━━━━━━", "📈 5. ANÁLISE TÉCNICA — CANDLES DE 15 MINUTOS"]
+    lines += ["━━━━━━━━━━━━━━━━━━━━", "📈 5. ANÁLISE TÉCNICA ADAPTATIVA — 15m + 1h"]
+    adaptive = _adaptive_snapshot()
     for asset in ("SOL", "HYPE", "BTC"):
-        try:
-            sig = inspect(asset)
-            bullish = sig["ema9"] > sig["ema21"]
-            trend = "🟢 ALTA" if bullish else "🔴 BAIXA/NEUTRA"
-            macd_up = sig["macd"] > sig["signal"]
-            macd_state = "🟢 positivo" if macd_up else "🔴 negativo"
-            filters = {
-                "EMA9 acima da EMA21": bullish,
-                "preço acima da SMA20": sig["close"] > sig["sma20"],
-                "MACD acima da linha de sinal": macd_up,
-                "RSI entre 48 e 68": 48 <= sig["rsi"] <= 68,
-                "volume mínimo de 1,10x": sig["vol_ratio"] >= 1.1,
-                "ATR positivo": sig["atr"] > 0,
-            }
-            failed = [name for name, passed in filters.items() if not passed]
-            if not failed:
-                filter_text = "🟢 filtros técnicos aprovados"
-            else:
-                filter_text = "🟡 pendências: " + ", ".join(failed)
-            if asset in {pos["symbol"] for pos in positions}:
-                filter_text += "; já existe posição do bot neste ativo"
-            elif paused():
-                filter_text += "; novas entradas pausadas"
-            elif len(positions) >= MAX_POS:
-                filter_text += "; limite de posições simultâneas atingido"
-            lines += [
-                f"\n🔸 {asset} | Cotação: US$ {sig['close']:,.4f} | Tendência: {trend}",
-                f"RSI(14): {sig['rsi']:.1f} | EMA9: US$ {sig['ema9']:,.4f} | EMA21: US$ {sig['ema21']:,.4f}",
-                f"SMA20: US$ {sig['sma20']:,.4f} | SMA50: US$ {sig['sma50']:,.4f}",
-                f"MACD: {macd_state} | ATR(14): US$ {sig['atr']:,.4f} | Volume: {sig['vol_ratio']:.2f}x média",
-                f"🔎 Filtros de entrada: {filter_text}.",
-            ]
-        except Exception as exc:
-            lines.append(f"\n🔸 {asset}: 🔴 análise técnica indisponível ({type(exc).__name__}: {exc}).")
+        result = adaptive.get(asset, {"error": "sem resultado"})
+        if "error" in result:
+            lines.append(f"\n🔸 {asset}: 🔴 análise adaptativa indisponível ({result['error']}).")
+            continue
+        sig, slow = result["fast"], result["slow"]
+        trend = result["regime"]
+        macd_state = "🟢 positivo" if sig["macd"] > sig["signal"] else "🔴 negativo"
+        lines += [
+            f"\n🔸 {asset} | Cotação: US$ {sig['close']:,.4f} | Regime: {trend}",
+            f"🎯 Score: {result['score']}/100 | Estratégia dominante: {result['strategy']} | Entrada: {'🟢 elegível' if result['eligible'] and result['score'] >= 75 else '🟡 em observação'}",
+            f"15m — RSI: {sig['rsi']:.1f} | EMA9: US$ {sig['ema9']:,.4f} | EMA21: US$ {sig['ema21']:,.4f}",
+            f"15m — SMA20: US$ {sig['sma20']:,.4f} | SMA50: US$ {sig['sma50']:,.4f} | MACD: {macd_state}",
+            f"15m — ATR: US$ {sig['atr']:,.4f} ({result['atr_pct']:.2f}%) | Volume: {sig['vol_ratio']:.2f}x média",
+            f"1h — EMA9 {'acima' if slow['ema9'] > slow['ema21'] else 'abaixo'} da EMA21 | preço {'acima' if slow['close'] > slow['sma20'] else 'abaixo'} da SMA20",
+            "🔎 Diagnóstico: " + "; ".join(result["reasons"]),
+            "📊 Scores: " + " | ".join(f"{name} {value:.0f}" for name, value in result["scores"].items()),
+        ]
 
     lines += ["━━━━━━━━━━━━━━━━━━━━", "🧾 6. HISTÓRICO — ÚLTIMAS MOVIMENTAÇÕES"]
     if rows:
@@ -202,6 +187,115 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
         "✅ Fim do relatório | DomBot Intelligence",
     ]
     return "\n".join(lines)
+
+
+
+def _adaptive_snapshot():
+    frames15, errors15 = market_snapshot(interval="15m", limit=250)
+    frames1h, errors1h = market_snapshot(interval="1h", limit=250)
+    results = {}
+    for asset in ("SOL", "HYPE", "BTC"):
+        if asset not in frames15 or asset not in frames1h:
+            results[asset] = {"error": errors15.get(asset) or errors1h.get(asset) or "dados indisponíveis"}
+            continue
+        try:
+            results[asset] = evaluate(asset, frames15[asset], frames1h[asset])
+        except Exception as exc:
+            results[asset] = {"error": f"{type(exc).__name__}: {exc}"}
+    return results
+
+
+async def oportunidades(u, c):
+    if not await guard(u): return
+    results = _adaptive_snapshot()
+    lines = ["🎯 OPORTUNIDADES — DOMBOT ADAPTATIVO", "🧪 PAPER | Score mínimo para entrada: 75/100"]
+    for asset, r in results.items():
+        if "error" in r:
+            lines.append(f"\n🔴 {asset}: {r['error']}"); continue
+        state = "🟢 ELEGÍVEL" if r["eligible"] and r["score"] >= 75 else "🟡 EM OBSERVAÇÃO"
+        lines += [f"\n{state} {asset} | Score {r['score']}/100 | Regime: {r['regime']}",
+                  f"Estratégia dominante: {r['strategy']} | RSI 15m: {r['fast']['rsi']:.1f} | Volume: {r['fast']['vol_ratio']:.2f}x",
+                  "Motivos: " + "; ".join(r["reasons"]),
+                  "Scores: " + " | ".join(f"{k} {v:.0f}" for k,v in r["scores"].items())]
+    lines.append("\nℹ️ Score é uma classificação heurística, não probabilidade de lucro. Nenhuma ordem real é enviada.")
+    await send_report_chunks(u.message.reply_text, "\n".join(lines))
+
+
+async def estrategia(u, c):
+    if not await guard(u): return
+    await u.message.reply_text(
+        "🧠 ESTRATÉGIA ADAPTATIVA — DOMBOT\n"
+        "• Tendência: acompanha alinhamento EMA9/EMA21, preço/SMA20 e MACD.\n"
+        "• Rompimento: verifica máxima dos 20 candles anteriores, volume e confirmação de 1h.\n"
+        "• Reversão: procura sobrevenda em regime lateral com sinal de recuperação; RSI baixo isolado não compra.\n"
+        "• Confirmação: candles fechados de 15m e 1h.\n"
+        "• Entrada: score mínimo 75/100, sem tendência 1h contrária.\n"
+        "• Gestão: parcial de 35% em +1R; stop protegido no preço de entrada; trailing ATR após +1,5R.\n"
+        "• Stop nunca é alargado. Carteira-base permanece protegida.\n"
+        "• PAPER exclusivo; sem short, alavancagem ou ordens reais."
+    )
+
+
+async def diagnostico(u, c):
+    if not await guard(u): return
+    results = _adaptive_snapshot()
+    lines = ["🔎 DIAGNÓSTICO DE ENTRADAS"]
+    for asset, r in results.items():
+        if "error" in r: lines.append(f"🔴 {asset}: {r['error']}"); continue
+        f, h = r["fast"], r["slow"]
+        checks = [
+            ("EMA9 > EMA21 (15m)", f["ema9"] > f["ema21"]),
+            ("Preço > SMA20 (15m)", f["close"] > f["sma20"]),
+            ("MACD > sinal (15m)", f["macd"] > f["signal"]),
+            ("Confirmação 1h positiva", h["ema9"] > h["ema21"] and h["close"] > h["sma20"]),
+            ("Volume >= 1,10x", f["vol_ratio"] >= 1.1),
+            ("RSI abaixo de 75", f["rsi"] < 75),
+        ]
+        lines.append(f"\n{asset} | {r['score']}/100 | {r['regime']} | {r['strategy']}")
+        lines.extend(("🟢 " if ok else "🟡 ") + label for label, ok in checks)
+        lines.append("Decisão: " + ("elegível para avaliação de entrada" if r["eligible"] and r["score"] >= 75 else "aguardar; critérios ainda insuficientes"))
+    await u.message.reply_text("\n".join(lines))
+
+
+async def desempenho(u, c):
+    if not await guard(u): return
+    try:
+        p = prices(); realized, unrealized = performance(p)
+        rows = history(500)
+        sells = [r for r in rows if str(r["side"]).upper() == "SELL"]
+        await u.message.reply_text(
+            "📊 DESEMPENHO PAPER\n" + portfolio(p) +
+            f"\nP&L realizado: US$ {realized:,.2f}\nP&L não realizado estimado: US$ {unrealized:,.2f}"+
+            f"\nExecuções de saída registradas: {len(sells)}\nPosições abertas: {len(open_positions())}"+
+            "\nAmostra ainda insuficiente para métricas estatísticas confiáveis." if len(sells) < 10 else
+            "📊 DESEMPENHO PAPER\n" + portfolio(p) + f"\nP&L realizado: US$ {realized:,.2f}\nP&L não realizado: US$ {unrealized:,.2f}\nSaídas registradas: {len(sells)}"
+        )
+    except Exception as exc:
+        await u.message.reply_text(f"Não foi possível calcular desempenho: {type(exc).__name__}: {exc}")
+
+
+async def correlacao(u, c):
+    if not await guard(u): return
+    frames, errors = market_snapshot(interval="15m", limit=100)
+    if errors or len(frames) != 3:
+        await u.message.reply_text("Correlação indisponível: " + "; ".join(f"{a}: {e}" for a,e in errors.items())); return
+    import pandas as pd
+    returns = pd.DataFrame({a: frames[a].close.pct_change() for a in ("SOL", "HYPE", "BTC")}).dropna()
+    corr = returns.tail(96).corr()
+    lines = ["🔗 CORRELAÇÃO — RETORNOS 15m", "Janela: até 96 intervalos recentes"]
+    for a,b in (("SOL","HYPE"),("SOL","BTC"),("HYPE","BTC")):
+        lines.append(f"{a}/{b}: {corr.loc[a,b]:+.3f}")
+    lines.append("ℹ️ Correlação é variável e não representa proteção garantida. Use como alerta de risco conjunto.")
+    await u.message.reply_text("\n".join(lines))
+
+
+async def backtest(u, c):
+    if not await guard(u): return
+    await u.message.reply_text(
+        "🧪 BACKTEST — STATUS\nAinda não há um backtest walk-forward validado nesta versão. "
+        "Não vou apresentar win rate, profit factor ou drawdown sem simular entradas, saídas, taxas e candles históricos sem look-ahead. "
+        "O motor adaptativo está registrando os motivos das decisões; a próxima etapa é implementar e validar o simulador histórico antes de usar métricas para ajustar a estratégia."
+    )
 
 
 async def send_report_chunks(send, text):
@@ -344,7 +438,9 @@ def build():
     init(); app=Application.builder().token(TOKEN).build()
     handlers={"start":start,"status":status,"carteira":carteira,"mercado":mercado,
               "operacoes":operacoes,"resultado":resultado,"relatorio":relatorio,"saude":saude,
-              "risco":risco,"pausar":pausar,"retomar":retomar}
+              "risco":risco,"pausar":pausar,"retomar":retomar,
+              "oportunidades":oportunidades,"estrategia":estrategia,"diagnostico":diagnostico,
+              "desempenho":desempenho,"correlacao":correlacao,"backtest":backtest}
     for name,fn in handlers.items(): app.add_handler(CommandHandler(name,fn))
     timezone = ZoneInfo(__import__("os").getenv("TIMEZONE", "America/Sao_Paulo"))
     if app.job_queue is None:

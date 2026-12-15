@@ -42,11 +42,14 @@ def init():
             entry_fee_remaining REAL NOT NULL DEFAULT 0,
             rationale TEXT NOT NULL, opened_at TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'OPEN',
-            realized_pnl REAL NOT NULL DEFAULT 0
+            realized_pnl REAL NOT NULL DEFAULT 0,
+            partial_taken INTEGER NOT NULL DEFAULT 0
         )""")
         position_columns = {row[1] for row in c.execute("PRAGMA table_info(positions)").fetchall()}
         if "realized_pnl" not in position_columns:
             c.execute("ALTER TABLE positions ADD COLUMN realized_pnl REAL NOT NULL DEFAULT 0")
+        if "partial_taken" not in position_columns:
+            c.execute("ALTER TABLE positions ADD COLUMN partial_taken INTEGER NOT NULL DEFAULT 0")
     # A carteira-base é semeada uma única vez e nunca é convertida em posições
     # controladas pelo robô. Ela permanece no saldo patrimonial de referência.
     if get("seeded", "0") != "1":
@@ -196,3 +199,15 @@ def performance(prices):
         unrealized += (price - float(pos["entry_price"])) * qty
         unrealized -= float(pos["entry_fee_remaining"]) + qty * price * FEE
     return realized, unrealized
+
+
+def update_position_management(position_id, stop=None, partial_taken=None):
+    """Persist monotonic stop updates and one-time partial-profit state."""
+    with db() as c:
+        row = c.execute("SELECT stop, partial_taken FROM positions WHERE id=? AND status='OPEN'", (position_id,)).fetchone()
+        if not row:
+            return False
+        new_stop = max(float(row["stop"]), float(stop)) if stop is not None else float(row["stop"])
+        new_partial = int(partial_taken) if partial_taken is not None else int(row["partial_taken"])
+        c.execute("UPDATE positions SET stop=?, partial_taken=? WHERE id=?", (new_stop, new_partial, position_id))
+        return True

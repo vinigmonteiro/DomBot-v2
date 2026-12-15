@@ -85,6 +85,24 @@ class LedgerTests(unittest.TestCase):
 
 
 class StopMonitoringTests(unittest.TestCase):
+
+    def test_winner_realizes_35_percent_at_one_r(self):
+        frame = pd.DataFrame([{"time": pd.Timestamp.now(tz="UTC"), "open": 100.0,
+                               "high": 111.0, "low": 99.5, "close": 110.0, "volume": 1.0}])
+        frames = {asset: frame for asset in market.ASSETS}
+        position = {"id": 8, "symbol": "SOL", "qty": 2.0, "entry_price": 100.0,
+                    "stop": 90.0, "target": 120.0, "partial_taken": 0}
+        with patch.object(engine, "market_snapshot", return_value=(frames, {})), \
+             patch.object(engine, "open_positions", return_value=[position]), \
+             patch.object(engine, "close_position", return_value=True) as close, \
+             patch.object(engine, "update_position_management") as update, \
+             patch.object(engine, "balances", return_value={"USD": 200, "SOL": 5, "HYPE": 5, "BTC": .01}), \
+             patch.object(engine, "equity", return_value=1000), \
+             patch.object(engine, "paused", return_value=True):
+            engine.cycle()
+        close.assert_called_once_with(8, 0.7, 110.0, "Realização parcial PAPER de 35% em +1R")
+        update.assert_called_once_with(8, stop=100.0, partial_taken=1)
+
     def test_stop_wins_if_stop_and_target_touch_same_candle(self):
         frame = pd.DataFrame([{"time": pd.Timestamp.now(tz="UTC"), "open": 100.0,
                                "high": 120.0, "low": 80.0, "close": 105.0, "volume": 1.0}])
@@ -99,6 +117,43 @@ class StopMonitoringTests(unittest.TestCase):
             messages = engine.cycle()
         close.assert_called_once_with(7, 1.0, 90.0, "Saída PAPER: stop-loss tocado no candle fechado")
         self.assertTrue(any("stop-loss" in msg for msg in messages))
+
+
+class AdaptiveStrategyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_patch = patch.object(store, "DB", self.tmp.name + "/adaptive.sqlite3")
+        self.db_patch.start()
+        store.init()
+
+    def tearDown(self):
+        self.db_patch.stop()
+        self.tmp.cleanup()
+
+    def _frame(self, count=100, slope=0.15):
+        close = [100 + i * slope + ((i % 4) - 1.5) * 0.05 for i in range(count)]
+        return pd.DataFrame({
+            "open": [v - 0.03 for v in close], "high": [v + 0.5 for v in close],
+            "low": [v - 0.5 for v in close], "close": close,
+            "volume": [1500.0] * count,
+        })
+
+    def test_adaptive_evaluation_returns_bounded_scores_and_long_only_decision(self):
+        from app.strategy import evaluate
+        frame = self._frame()
+        result = evaluate("SOL", frame, frame)
+        self.assertGreaterEqual(result["score"], 0)
+        self.assertLessEqual(result["score"], 100)
+        self.assertIn(result["strategy"], {"TENDÊNCIA", "ROMPIMENTO", "REVERSÃO"})
+        self.assertIsInstance(result["eligible"], bool)
+
+    def test_stop_updates_never_widen(self):
+        position_id = store.open_position("SOL", 1.0, 10.0, 9.0, 12.0, "test")
+        self.assertTrue(store.update_position_management(position_id, stop=9.5, partial_taken=1))
+        self.assertTrue(store.update_position_management(position_id, stop=9.2))
+        pos = list(store.open_positions())[0]
+        self.assertAlmostEqual(float(pos["stop"]), 9.5)
+        self.assertEqual(int(pos["partial_taken"]), 1)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 import math
 import pandas as pd
 
-INDICATOR_COLUMNS = ("close", "rsi", "ema9", "ema21", "sma20", "sma50", "macd", "signal", "atr", "vol_ratio")
+INDICATOR_COLUMNS = ("open", "close", "rsi", "ema9", "ema21", "sma20", "sma50", "macd", "signal", "atr", "vol_ratio")
 
 
 def indicators(data):

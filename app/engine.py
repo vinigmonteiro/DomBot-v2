@@ -1,15 +1,18 @@
-"""PAPER execution engine. No exchange order endpoints are used here."""
+"""Adaptive PAPER-only execution engine. No exchange order endpoints are used."""
 import logging
 from .config import RISK, MAX_POS, RR
-from .store import balances, equity, open_position, close_position, open_positions, paused, FEE
-from .analysis import indicators
+from .store import (balances, equity, open_position, close_position, open_positions,
+                    paused, FEE, update_position_management)
 from .market import market_snapshot, ASSETS
 from .news import severe_news_alerts
+from .strategy import evaluate
+from .analysis import indicators
 
 logger = logging.getLogger(__name__)
+MIN_SCORE = 75
 
 
-def _finite_positive(value):
+def _positive(value):
     try:
         return float(value) > 0
     except (TypeError, ValueError):
@@ -17,104 +20,110 @@ def _finite_positive(value):
 
 
 def cycle():
-    frames, data_errors = market_snapshot(interval="15m", limit=250)
-    notes = [f"{asset}: dados indisponíveis ({error})." for asset, error in data_errors.items()]
-    marks = {asset: float(frame.iloc[-1].close) for asset, frame in frames.items()}
+    frames, errors = market_snapshot(interval="15m", limit=250)
+    frames_1h, errors_1h = market_snapshot(interval="1h", limit=250)
+    notes = [f"{a}: dados 15m indisponíveis ({e})." for a, e in errors.items()]
+    notes += [f"{a}: dados 1h indisponíveis ({e})." for a, e in errors_1h.items()]
+    marks = {a: float(f.iloc[-1].close) for a, f in frames.items()}
 
-    # Monitoramento por máxima/mínima do último candle FECHADO. Se stop e alvo
-    # ocorrerem no mesmo candle, adota-se o stop primeiro (premissa conservadora).
-    for position in list(open_positions()):
-        symbol = position["symbol"]
+    # Closed-candle stop/target handling, conservatively assuming stop first.
+    for pos in list(open_positions()):
+        symbol = pos["symbol"]
         frame = frames.get(symbol)
         if frame is None:
             continue
         candle = frame.iloc[-1]
-        stop, target = float(position["stop"]), float(position["target"])
+        stop, target = float(pos["stop"]), float(pos["target"])
         low, high, opn = float(candle.low), float(candle.high), float(candle.open)
         stop_hit, target_hit = low <= stop, high >= target
         if stop_hit or target_hit:
             if stop_hit:
-                execution = min(stop, opn)  # considera gap adverso na abertura
-                reason = "stop-loss tocado no candle fechado"
+                execution, reason = min(stop, opn), "stop-loss tocado no candle fechado"
             else:
-                execution = max(target, opn)
-                reason = "alvo tocado no candle fechado"
-            qty = float(position["qty"])
-            if close_position(int(position["id"]), qty, execution, "Saída PAPER: " + reason):
-                notes.append(
-                    f"FECHAMENTO PAPER #{position['id']} {symbol} {qty:.6f} @ ${execution:.4f}: {reason}."
-                )
+                execution, reason = max(target, opn), "alvo final tocado no candle fechado"
+            if close_position(int(pos["id"]), float(pos["qty"]), execution, "Saída PAPER: " + reason):
+                notes.append(f"FECHAMENTO PAPER #{pos['id']} {symbol} @ ${execution:.4f}: {reason}.")
+            continue
 
-    # Não abre posições com valuation incompleto: todos os ativos da carteira
-    # precisam ter cotação recente. O monitoramento individual acima continua.
+        # Flexible winner management: realize 35% at +1R, then protect at least breakeven.
+        entry, qty = float(pos["entry_price"]), float(pos["qty"])
+        initial_risk = max(0.0, entry - float(pos["stop"]))
+        # Reconstruct original risk from the initial target and configured RR.
+        original_risk = max(initial_risk, (float(pos["target"]) - entry) / RR)
+        if original_risk > 0 and high >= entry + original_risk and not int(pos["partial_taken"]):
+            partial_qty = qty * 0.35
+            if close_position(int(pos["id"]), partial_qty, max(entry + original_risk, opn),
+                              "Realização parcial PAPER de 35% em +1R"):
+                update_position_management(int(pos["id"]), stop=entry, partial_taken=1)
+                notes.append(f"REALIZAÇÃO PARCIAL PAPER #{pos['id']} {symbol}: 35% em +1R; stop protegido no preço de entrada.")
+        elif original_risk > 0 and high >= entry + 1.5 * original_risk:
+            # ATR trailing only tightens; never widens the existing stop.
+            try:
+                atr = float(indicators(frames[symbol])["atr"])
+                candidate = float(candle.close) - 1.8 * atr
+                if candidate > float(pos["stop"]):
+                    update_position_management(int(pos["id"]), stop=candidate)
+                    notes.append(f"TRAILING STOP PAPER #{pos['id']} {symbol}: stop elevado para ${candidate:.4f}.")
+            except Exception as exc:
+                logger.warning("Trailing stop indisponível para posição %s: %s", pos["id"], exc)
+
     if set(marks) != set(ASSETS):
         return notes + ["Novas entradas bloqueadas: cotação recente indisponível para parte da carteira."]
-
-    b = balances()
-    eq = equity(marks)
+    if set(frames_1h) != set(ASSETS):
+        return notes + ["Novas entradas bloqueadas: confirmação de timeframe 1h incompleta."]
+    b, eq = balances(), equity(marks)
     try:
         news_alerts = severe_news_alerts()
     except Exception as exc:
-        news_alerts = {asset: [] for asset in ASSETS}
-        logger.warning("Análise interna de notícias indisponível: %s", exc)
-
+        news_alerts = {a: [] for a in ASSETS}
+        logger.warning("Contexto interno de notícias indisponível: %s", exc)
     if paused():
         return notes + ["Bot pausado: posições existentes monitoradas; novas entradas bloqueadas."]
 
-    active_positions = list(open_positions())
-    active_symbols = {position["symbol"] for position in active_positions}
-    if len(active_positions) >= MAX_POS:
+    active = list(open_positions())
+    active_symbols = {p["symbol"] for p in active}
+    if len(active) >= MAX_POS:
         return notes + ["Limite de posições simultâneas atingido."]
 
     for asset in ASSETS:
-        if asset in active_symbols or len(active_positions) >= MAX_POS:
+        if asset in active_symbols or len(active) >= MAX_POS:
             continue
         try:
-            signal = indicators(frames[asset])
+            result = evaluate(asset, frames[asset], frames_1h[asset])
         except Exception as exc:
-            notes.append(f"{asset}: análise indisponível ({type(exc).__name__}: {exc}).")
+            notes.append(f"{asset}: avaliação adaptativa indisponível ({type(exc).__name__}: {exc}).")
             continue
-
+        score_line = f"{asset}: regime {result['regime']} | estratégia {result['strategy']} | score {result['score']}/100."
+        if result["score"] >= 55:
+            notes.append(score_line + " " + "; ".join(result["reasons"]) + ".")
         if news_alerts.get(asset):
-            logger.warning("Nova entrada em %s bloqueada por alerta RSS: %s", asset, " | ".join(news_alerts[asset][:3]))
+            logger.warning("Entrada %s bloqueada por alerta interno: %s", asset, " | ".join(news_alerts[asset][:3]))
             continue
-
-        px, atr = signal["close"], signal["atr"]
-        if not (
-            signal["ema9"] > signal["ema21"] and px > signal["sma20"]
-            and signal["macd"] > signal["signal"] and 48 <= signal["rsi"] <= 68
-            and signal["vol_ratio"] >= 1.1 and atr > 0
-        ):
+        if not result["eligible"] or result["score"] < MIN_SCORE:
             continue
-
-        stop = px - 1.8 * atr
-        if not _finite_positive(stop) or stop >= px:
+        sig = result["fast"]
+        px, atr = sig["close"], sig["atr"]
+        stop = px - 2.0 * atr
+        if not _positive(stop) or stop >= px:
             continue
-        # Inclui taxa simulada de compra e venda no dimensionamento de risco.
         risk_per_unit = (px - stop) + (px + stop) * FEE
-        if not _finite_positive(risk_per_unit):
+        if not _positive(risk_per_unit):
             continue
         target = (px * (1 + FEE) + RR * risk_per_unit) / (1 - FEE)
         risk_cash = eq * RISK
-        qty_by_risk = risk_cash / risk_per_unit
-        cash_room = max(0.0, b["USD"] / (1 + FEE))
-        qty = min(qty_by_risk, cash_room / px)
-        if not _finite_positive(qty) or qty * px < 10:
+        qty_risk = risk_cash / risk_per_unit
+        qty_cash = max(0.0, b["USD"] / ((1 + FEE) * px))
+        qty = min(qty_risk, qty_cash)
+        if not _positive(qty) or qty * px < 10:
             continue
-
-        rationale = (
-            f"Entrada PAPER por tendência/momentum: EMA9>EMA21, preço>SMA20, MACD>linha de sinal, "
-            f"RSI {signal['rsi']:.1f}, volume {signal['vol_ratio']:.2f}x. Risco planejado de até "
-            f"{RISK:.1%} do patrimônio até o stop, incluindo taxas estimadas; stop ${stop:.6f}, "
-            f"alvo ${target:.6f}, RR mínimo {RR:.2f}:1. Notícias RSS usadas somente como contexto interno."
-        )
-        position_id = open_position(asset, qty, px, stop, target, rationale)
-        if position_id:
-            notes.append(f"COMPRA PAPER #{position_id}: {qty:.6f} {asset} @ ${px:.4f}; stop ${stop:.4f}; alvo ${target:.4f}.")
-            b = balances()
-            active_positions = list(open_positions())
-            active_symbols = {pos["symbol"] for pos in active_positions}
+        rationale = (f"PAPER adaptativo: {result['strategy']} | regime {result['regime']} | score "
+                     f"{result['score']}/100 | 15m confirmado por 1h. Motivos: {'; '.join(result['reasons'])}. "
+                     f"Risco planejado até {RISK:.1%} do patrimônio incluindo taxas; stop ${stop:.6f}; "
+                     f"alvo ${target:.6f}; RR mínimo {RR:.2f}:1.")
+        pid = open_position(asset, qty, px, stop, target, rationale)
+        if pid:
+            notes.append(f"COMPRA PAPER #{pid}: {qty:.6f} {asset} @ ${px:.4f}; score {result['score']}/100; {result['strategy']}; stop ${stop:.4f}; alvo ${target:.4f}.")
+            b = balances(); active = list(open_positions()); active_symbols = {p["symbol"] for p in active}
         else:
-            notes.append(f"{asset}: sinal identificado, mas compra PAPER não executada (caixa insuficiente).")
-
-    return notes or ["Nenhuma operação: filtros técnicos, risco por trade, caixa ou limite de posições não atendidos."]
+            notes.append(f"{asset}: sinal aprovado, mas execução PAPER não realizada por caixa insuficiente.")
+    return notes or ["Nenhuma operação: score adaptativo abaixo de 75, confirmação 1h, risco, caixa ou limites não atendidos."]

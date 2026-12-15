@@ -64,3 +64,14 @@ Use `/relatorio` para solicitar imediatamente um relatório profissional com car
 - Testes locais: `python -m unittest discover -s tests -v`. Eles verificam validação de candles, rejeição de dados defasados, proteção da carteira-base, fechamento parcial e prioridade conservadora do stop.
 
 Esta revisão continua sendo uma etapa de confiabilidade. A estratégia de entrada ainda é a versão técnica fixa; a detecção adaptativa de regimes e a gestão dinâmica de vencedoras serão implementadas na próxima etapa, após validar esta versão em PAPER.
+
+
+## Versão 2.1.0 — Estratégia adaptativa (PAPER)
+
+A estratégia agora avalia candles fechados de 15 minutos e confirmação de 1 hora. Ela classifica o contexto como alta, baixa, lateral ou transição e calcula scores heurísticos para tendência, rompimento e reversão. Uma entrada exige score mínimo 75/100 e não pode contrariar uma tendência negativa confirmada em 1h.
+
+A gestão de vencedoras realiza 35% em +1R, protege o stop no preço de entrada e pode aplicar trailing stop por ATR após +1,5R. O stop nunca é alargado.
+
+Comandos adicionais: `/oportunidades`, `/estrategia`, `/diagnostico`, `/desempenho`, `/correlacao` e `/backtest`. O comando `/backtest` informa que a validação walk-forward ainda não está implementada; métricas não são inventadas.
+
+Consulte `RELEASE_NOTES_2.1.0.md` para regras, premissas e limitações.
