@@ -1,6 +1,6 @@
 """Read-only market data adapters with closed-candle and freshness validation."""
 from datetime import datetime, timezone
-import math
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
 import requests
 
@@ -58,7 +58,7 @@ def _coinbase_candles(asset, interval="15m", limit=250):
     response = requests.get(
         f"{COINBASE_URL}/products/{asset}-USD/candles",
         params={"granularity": seconds, "start": start, "end": end},
-        headers=HEADERS, timeout=20,
+        headers=HEADERS, timeout=(5, 12),
     )
     response.raise_for_status()
     raw = response.json()
@@ -76,7 +76,7 @@ def _hyperliquid_candles(interval="15m", limit=250):
         "startTime": end_ms - (int(limit) + 3) * seconds * 1000,
         "endTime": end_ms,
     }}
-    response = requests.post(HYPERLIQUID_URL, json=payload, headers=HEADERS, timeout=20)
+    response = requests.post(HYPERLIQUID_URL, json=payload, headers=HEADERS, timeout=(5, 12))
     response.raise_for_status()
     raw = response.json()
     rows = [[int(r["t"] / 1000), r["o"], r["h"], r["l"], r["c"], r["v"]] for r in raw]
@@ -93,14 +93,22 @@ def candles(asset, interval="15m", limit=250):
 
 
 def market_snapshot(interval="15m", limit=250):
-    """Return independently validated OHLCV frames and per-asset errors."""
+    """Fetch assets concurrently and return validated frames plus per-asset errors."""
     frames, errors = {}, {}
-    for asset in ASSETS:
-        try:
-            frames[asset] = candles(asset, interval=interval, limit=limit)
-        except Exception as exc:
-            errors[asset] = f"{type(exc).__name__}: {exc}"
-    return frames, errors
+    with ThreadPoolExecutor(max_workers=len(ASSETS), thread_name_prefix="market") as pool:
+        futures = {
+            pool.submit(candles, asset, interval=interval, limit=limit): asset
+            for asset in ASSETS
+        }
+        for future in as_completed(futures):
+            asset = futures[future]
+            try:
+                frames[asset] = future.result()
+            except Exception as exc:
+                errors[asset] = f"{type(exc).__name__}: {exc}"
+    # Keep deterministic ordering for reports, logs and tests.
+    return ({asset: frames[asset] for asset in ASSETS if asset in frames},
+            {asset: errors[asset] for asset in ASSETS if asset in errors})
 
 
 def prices():

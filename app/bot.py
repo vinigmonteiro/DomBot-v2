@@ -408,32 +408,59 @@ async def retomar(u,c):
     if await guard(u): set_paused(False); await u.message.reply_text("🟢 DomBot retomado. Novas entradas liberadas conforme os critérios da estratégia.")
 
 async def monitor(c):
-    """Executa o ciclo PAPER mesmo sem chat registrado; chat só controla notificações."""
-    from .store import put, score_history
-    chat = get("chat_id")
-    started = datetime.now(_timezone()).isoformat()
+    """Executa o ciclo PAPER sem depender do chat e registra saúde real do ciclo."""
+    from .store import put, score_history, score_statistics
+    chat = ""
+    started = datetime.now(_timezone())
+    started_at = started.isoformat()
     try:
+        chat = get("chat_id")
+        before_stats = score_statistics()
+        before_samples = sum(int(item.get("samples") or 0) for item in before_stats.values())
         msgs = cycle()
-        put("last_cycle_at", started)
-        put("last_cycle_status", "OK")
+        after_stats = score_statistics()
+        after_samples = sum(int(item.get("samples") or 0) for item in after_stats.values())
+        snapshots_added = max(0, after_samples - before_samples)
         latest = score_history(None, 1)
+        finished = datetime.now(_timezone())
+        degraded_markers = (
+            "dados 15m indisponíveis", "dados 1h indisponíveis",
+            "confirmação 4h indisponível", "avaliação adaptativa indisponível",
+            "dados defasados", "dados inválidos",
+        )
+        degraded = any(any(marker in str(msg).lower() for marker in degraded_markers) for msg in msgs)
+        status = "DEGRADADO" if degraded else ("SEM SNAPSHOT" if not latest else "OK")
+        put("last_cycle_at", finished.isoformat())
+        put("last_cycle_started_at", started_at)
+        put("last_cycle_duration_seconds", f"{(finished-started).total_seconds():.2f}")
+        put("last_cycle_status", status)
+        put("last_cycle_snapshot_count", snapshots_added)
         put("last_snapshot_at", str(latest[0]["ts"]) if latest else "")
-        logger.info("Ciclo automático PAPER concluído. Chat registrado: %s", bool(chat))
+        logger.info(
+            "Ciclo automático PAPER concluído: status=%s duração=%.2fs snapshots_novos=%s chat_registrado=%s.",
+            status, (finished-started).total_seconds(), snapshots_added, bool(chat)
+        )
+        if degraded:
+            logger.warning("Ciclo PAPER concluído com dados/avaliações incompletos: %s", " | ".join(msgs))
     except Exception as e:
-        put("last_cycle_at", started)
+        finished = datetime.now(_timezone())
+        put("last_cycle_at", finished.isoformat())
+        put("last_cycle_started_at", started_at)
+        put("last_cycle_duration_seconds", f"{(finished-started).total_seconds():.2f}")
         put("last_cycle_status", f"ERRO: {type(e).__name__}: {e}")
+        put("last_cycle_snapshot_count", 0)
         logger.exception("Falha no ciclo automático PAPER.")
         if chat:
             try:
-                await c.bot.send_message(int(chat), f"Falha no monitoramento PAPER: {type(e).__name__}: {e}")
+                await c.bot.send_message(chat_id=int(chat), text=f"Falha no monitoramento PAPER: {type(e).__name__}: {e}")
             except Exception:
                 logger.exception("Falha também ao notificar erro no Telegram.")
         return
 
     # Falha de entrega no Telegram não invalida um ciclo de mercado concluído.
-    if chat and any(msg.startswith(("COMPRA", "FECHAMENTO", "REALIZAÇÃO PARCIAL", "TRAILING STOP")) for msg in msgs):
+    if chat and any(str(msg).startswith(("COMPRA", "FECHAMENTO", "REALIZAÇÃO PARCIAL", "TRAILING STOP")) for msg in msgs):
         try:
-            await c.bot.send_message(int(chat), "\n".join(msgs))
+            await c.bot.send_message(chat_id=int(chat), text="\\n".join(msgs))
         except Exception:
             logger.exception("Ciclo PAPER concluído, mas falhou o envio da notificação Telegram.")
 
@@ -443,13 +470,27 @@ async def saude(u, c):
     if not await guard(u):
         return
     frames, errors = market_snapshot(interval="15m", limit=3)
+    hourly, hourly_errors = market_snapshot(interval="1h", limit=250)
     lines = ["🩺 SAÚDE OPERACIONAL — DOMBOT", "🧪 Ambiente: PAPER | Somente leitura de mercado"]
     for asset in ("SOL", "HYPE", "BTC"):
-        if asset in frames:
-            stamp = frames[asset].iloc[-1].time
-            lines.append(f"🟢 {asset}: OK | último candle fechado: {stamp.strftime('%d/%m %H:%M UTC')} | US$ {float(frames[asset].iloc[-1].close):,.4f}")
-        else:
-            lines.append(f"🔴 {asset}: FALHA | {errors.get(asset, 'sem informação')}")
+        if asset not in frames:
+            lines.append(f"🔴 {asset}: 15m FALHA | {errors.get(asset, 'sem informação')}")
+            continue
+        stamp = frames[asset].iloc[-1].time
+        if asset not in hourly:
+            lines.append(f"🟠 {asset}: 15m OK | 1h FALHA | {hourly_errors.get(asset, 'sem informação')}")
+            continue
+        try:
+            four_hour = resample_4h(hourly[asset])
+            h4_status = f"4h OK ({len(four_hour)} candles)"
+        except Exception as exc:
+            h4_status = f"4h FALHA ({type(exc).__name__}: {exc})"
+        icon = "🟢" if "FALHA" not in h4_status else "🟠"
+        lines.append(
+            f"{icon} {asset}: 15m OK | 1h OK | {h4_status} | "
+            f"último candle 15m: {stamp.strftime('%d/%m %H:%M UTC')} | "
+            f"US$ {float(frames[asset].iloc[-1].close):,.4f}"
+        )
     latest_snapshot = score_history(None, 1)
     snapshot_stamp = str(latest_snapshot[0]["ts"]) if latest_snapshot else "nenhum"
     last_cycle = get("last_cycle_at") or "nenhum ciclo registrado"
@@ -458,6 +499,7 @@ async def saude(u, c):
         f"📂 Banco SQLite: {__import__('os').getenv('DB_PATH', './data/dombot.sqlite3')}",
         f"🤖 Estado: {'PAUSADO' if paused() else 'ATIVO'} | posições abertas: {len(open_positions())}/{MAX_POS}",
         f"⚙️ Último ciclo automático: {last_cycle} | resultado: {cycle_status}",
+        f"⏱️ Duração do último ciclo: {get('last_cycle_duration_seconds') or 'indisponível'}s | snapshots novos: {get('last_cycle_snapshot_count') or '0'}",
         f"📈 Último snapshot de score: {snapshot_stamp}",
         f"📨 Chat Telegram registrado: {'sim' if get('chat_id') else 'não'} | {'notificações habilitadas' if get('chat_id') else 'ciclo continua rodando; notificações desabilitadas'}",
         "ℹ️ O motor PAPER executa independentemente do registro do chat. O chat é necessário apenas para receber notificações e relatórios agendados."
@@ -525,10 +567,15 @@ def build():
               "oportunidades":oportunidades,"estrategia":estrategia,"diagnostico":diagnostico,
               "desempenho":desempenho,"evolucao":evolucao,"correlacao":correlacao,"backtest":backtest}
     for name,fn in handlers.items(): app.add_handler(CommandHandler(name,fn))
-    timezone = ZoneInfo(__import__("os").getenv("TIMEZONE", "America/Sao_Paulo"))
+    timezone_name = __import__("os").getenv("TIMEZONE", "America/Sao_Paulo")
+    try:
+        timezone = ZoneInfo(timezone_name)
+    except Exception as exc:
+        raise RuntimeError(f"TIMEZONE inválido: {timezone_name}") from exc
     if app.job_queue is None:
         raise RuntimeError("JobQueue indisponível. Verifique a dependência python-telegram-bot[job-queue].")
-    app.job_queue.run_repeating(monitor, interval=900, first=60, name="paper_stop_monitor")
+    app.job_queue.run_repeating(monitor, interval=900, first=10, name="paper_stop_monitor")
+    logger.info("Monitor PAPER agendado: primeira execução em 10s; repetição a cada 900s.")
     now = datetime.now(timezone)
     next_hour = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
     seconds_until_next_hour = max(1.0, (next_hour - now).total_seconds())

@@ -252,10 +252,6 @@ class AdaptiveMonitoringTests(unittest.TestCase):
         self.assertIsInstance(_bullish_rsi_divergence(frame), bool)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TelegramMonitorTests(unittest.IsolatedAsyncioTestCase):
     def _load_bot_module(self):
         import importlib, sys, types
@@ -297,4 +293,75 @@ class TelegramMonitorTests(unittest.IsolatedAsyncioTestCase):
         send_message, cycle_mock = await self._run_monitor("12345", ["COMPRA PAPER #1: SOL"])
         cycle_mock.assert_called_once_with()
         send_message.assert_awaited_once()
-        self.assertEqual(send_message.await_args.args[0], 12345)
+        self.assertEqual(send_message.await_args.kwargs["chat_id"], 12345)
+
+class MarketSnapshotTests(unittest.TestCase):
+    def test_snapshot_returns_assets_in_stable_order_and_isolates_failures(self):
+        frame = pd.DataFrame([{"time": pd.Timestamp.now(tz="UTC"), "open": 1.0,
+                               "high": 1.1, "low": 0.9, "close": 1.0, "volume": 10.0}])
+        def fake_candles(asset, interval="15m", limit=250):
+            if asset == "HYPE":
+                raise RuntimeError("provider timeout")
+            return frame.copy()
+        with patch.object(market, "candles", side_effect=fake_candles):
+            frames, errors = market.market_snapshot()
+        self.assertEqual(tuple(frames), ("SOL", "BTC"))
+        self.assertEqual(tuple(errors), ("HYPE",))
+        self.assertIn("provider timeout", errors["HYPE"])
+
+
+class NewsFetchTests(unittest.TestCase):
+    def test_rss_fetch_uses_explicit_timeout(self):
+        from app import news
+        response = MagicMock()
+        response.content = b"<rss></rss>"
+        with patch.object(news.requests, "get", return_value=response) as request:
+            news.headlines()
+        self.assertEqual(request.call_args.kwargs["timeout"], (3, 5))
+
+
+class CycleHealthTests(unittest.IsolatedAsyncioTestCase):
+    async def _run_cycle(self, cycle_result, record_snapshot=False):
+        import tempfile
+        from unittest.mock import AsyncMock
+        from app import store
+        bot = TelegramMonitorTests()._load_bot_module()
+        tmp = tempfile.TemporaryDirectory()
+        db_patch = patch.object(store, "DB", tmp.name + "/cycle-health.sqlite3")
+        db_patch.start()
+        store.init()
+        context = type("Context", (), {})()
+        context.bot = type("TelegramBot", (), {"send_message": AsyncMock()})()
+
+        def fake_cycle():
+            if record_snapshot:
+                store.record_score_snapshot({
+                    "asset": "SOL", "score": 62, "strategy": "TENDÊNCIA",
+                    "regime": "ALTA", "score_gap": 13, "eligible": False,
+                    "pre_entry": True, "fast": {"vol_ratio": 0.9},
+                    "momentum": {"acceleration": 0.01},
+                    "bullish_divergence": False, "trend_1h": True,
+                    "trend_4h": True, "candle_time": "2026-12-15T16:45:00+00:00",
+                })
+            return cycle_result
+
+        try:
+            with patch.object(bot, "get", return_value=""), patch.object(bot, "cycle", side_effect=fake_cycle):
+                await bot.monitor(context)
+            return store.get("last_cycle_status"), store.get("last_cycle_snapshot_count")
+        finally:
+            db_patch.stop()
+            tmp.cleanup()
+
+    async def test_monitor_marks_market_data_failures_as_degraded(self):
+        status, _ = await self._run_cycle(["SOL: dados 15m indisponíveis (timeout)."])
+        self.assertEqual(status, "DEGRADADO")
+
+    async def test_monitor_records_success_and_snapshot_count(self):
+        status, count = await self._run_cycle(["Nenhuma operação PAPER."], record_snapshot=True)
+        self.assertEqual(status, "OK")
+        self.assertEqual(count, "1")
+
+
+if __name__ == "__main__":
+    unittest.main()

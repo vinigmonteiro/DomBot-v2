@@ -108,3 +108,14 @@ A versão continua PAPER. Pesos são heurísticos e ainda não foram calibrados 
 - `/diagnostico` diferencia divergência não detectada de uma confirmação positiva e explica momentum negativo perdendo força.
 - Preservados os parâmetros de risco, ativos, carteira-base e execução exclusivamente PAPER.
 - Testes locais: `python -m unittest discover -s tests -v` (20 testes).
+
+
+## Versão 2.3.2 — Auditoria de confiabilidade (PAPER)
+
+- `/saude` verifica 15m, 1h e histórico agregado de 4h.
+- O ciclo automático registra status degradado quando há falhas parciais, além de duração e snapshots novos.
+- Primeira execução do monitor em 10 segundos; agendamento registrado nos logs.
+- Consultas de mercado concorrentes, com timeouts explícitos; RSS também usa timeout.
+- SQLite configurado com WAL e busy timeout.
+- 24 testes locais aprovados. Consulte `AUDIT_2.3.2.md` e `RELEASE_NOTES_2.3.2.md`.
+- Limitação importante: candles intermediários não são reprocessados após interrupções prolongadas; o projeto permanece PAPER e não está validado para execução real.

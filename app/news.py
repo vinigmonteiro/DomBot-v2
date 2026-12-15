@@ -1,5 +1,6 @@
 import feedparser
 import re
+import requests
 
 FEEDS=[
     "https://www.coindesk.com/arc/outboundfeeds/rss/",
@@ -23,7 +24,12 @@ def headlines(limit=10):
     out=[]; seen=set()
     for url in FEEDS:
         try:
-            feed=feedparser.parse(url)
+            response = requests.get(
+                url, headers={"User-Agent": "DomBot-Intelligence/2.3.2"},
+                timeout=(3, 5),
+            )
+            response.raise_for_status()
+            feed = feedparser.parse(response.content)
             for entry in feed.entries:
                 title=getattr(entry,"title","")
                 summary=getattr(entry,"summary","")

@@ -15,6 +15,7 @@ def db():
     connection = sqlite3.connect(DB, timeout=30)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys=ON")
+    connection.execute("PRAGMA busy_timeout=30000")
     try:
         yield connection
         connection.commit()
@@ -27,6 +28,7 @@ def db():
 
 def init():
     with db() as c:
+        c.execute("PRAGMA journal_mode=WAL")
         c.execute("CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
         c.execute("""CREATE TABLE IF NOT EXISTS trades (
             id INTEGER PRIMARY KEY, ts TEXT, symbol TEXT, side TEXT,
