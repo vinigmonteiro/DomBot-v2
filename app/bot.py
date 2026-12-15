@@ -386,7 +386,9 @@ async def macro(u, c):
             f"Multiplicador de risco: {float(data.get('risk_multiplier', 1.0)):.2f}x (somente reduz o risco-base; nunca aumenta)",
             "\nEstado individual das fontes:",
             *[f"• {name}: {info.get('status', 'INDEFINIDO')} | consulta {_format_brasilia(info.get('checked_at'))} ({_age_label(info.get('checked_at'))}) | itens {info.get('items', 0)}"
-              + (f" | timeout leitura {info['timeout_seconds'].get('read')}s" if info.get('timeout_seconds') else "")
+              + (f" | timeout connect/read {info['timeout_seconds'].get('connect')}/{info['timeout_seconds'].get('read')}s" if info.get('timeout_seconds') else "")
+              + (f" | tentativas {info.get('attempts')}" if info.get('attempts') is not None else "")
+              + (f" | exceção transporte {info.get('transport_exception_type')}: {info.get('transport_exception')}" if info.get('transport_exception') else "")
               + (f" | cache da última consulta há {info.get('cache_age_seconds')}s" if info.get('cache_age_seconds') is not None else "")
               for name, info in data.get('source_status', {}).items()],
             "\nFontes: Federal Reserve, BLS, BEA e GDELT.",
@@ -679,6 +681,10 @@ async def saude(u, c):
                       f"{_format_brasilia(info.get('checked_at'))} ({_age_label(info.get('checked_at'))}) | itens {info.get('items', 0)}")
             if info.get("timeout_seconds"):
                 detail += f" | timeout connect/read {info['timeout_seconds'].get('connect')}/{info['timeout_seconds'].get('read')}s"
+            if info.get("attempts") is not None:
+                detail += f" | tentativas {info.get('attempts')}"
+            if info.get("transport_exception_type"):
+                detail += f" | exceção transporte {info.get('transport_exception_type')}: {info.get('transport_exception')}"
             if info.get("cache_age_seconds") is not None:
                 detail += f" | última consulta válida há {info.get('cache_age_seconds')}s"
             lines.append(detail)

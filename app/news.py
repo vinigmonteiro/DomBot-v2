@@ -1,6 +1,7 @@
 import feedparser
 import re
 import requests
+from .version import APP_VERSION
 
 FEEDS=[
     "https://www.coindesk.com/arc/outboundfeeds/rss/",

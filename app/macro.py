@@ -12,6 +12,7 @@ import time
 from datetime import datetime, timezone
 from threading import Lock
 from urllib.parse import urlparse
+from requests.adapters import HTTPAdapter
 from .version import APP_VERSION
 
 import xml.etree.ElementTree as ET
@@ -45,6 +46,7 @@ _bea_cache = {"at": 0.0, "items": []}
 FED_MAX_AGE_DAYS = 30
 _cache = {"at": 0.0, "data": None}
 _gdelt_cache = {"at": 0.0, "items": []}
+_gdelt_diagnostics = {"attempts": 0, "timeout_seconds": {"connect": GDELT_CONNECT_TIMEOUT_SECONDS, "read": GDELT_READ_TIMEOUT_SECONDS}, "last_exception_type": None, "last_exception": None, "request_host": "api.gdeltproject.org"}
 _lock = Lock()
 
 FED_TERMS = ("fomc", "federal funds", "monetary policy", "interest rate", "policy rate", "inflation", "balance sheet")
@@ -365,23 +367,65 @@ def _bea_nipa_items():
         raise
 
 
+class _GDELTTimeoutAuditAdapter(HTTPAdapter):
+    """Log the exact timeout tuple received by Requests' transport adapter."""
+
+    def send(self, request, **kwargs):
+        timeout = kwargs.get("timeout")
+        log.info("GDELT transport send host=%s timeout_argument=%r", urlparse(request.url).netloc, timeout)
+        return super().send(request, **kwargs)
+
+
+def _safe_gdelt_exception(exc):
+    """Keep transport diagnostics useful without exposing request query strings."""
+    message = str(exc)
+    message = re.sub(r"(https?://[^\s?]+)\?[^\s)\]]*", r"\1?[query redacted]", message)
+    message = re.sub(r"(\burl:\s*[^\s?]+)\?[^\s)\]]*", r"\1?[query redacted]", message, flags=re.IGNORECASE)
+    return message[:500]
+
+
+def _gdelt_request(params, timeout, attempt):
+    """Perform GDELT request through an isolated session with an auditable timeout."""
+    with requests.Session() as session:
+        session.mount("https://", _GDELTTimeoutAuditAdapter(max_retries=0))
+        return session.get(
+            GDELT_API,
+            params=params,
+            headers={"User-Agent": f"DomBot-Intelligence/{APP_VERSION}-paper"},
+            timeout=timeout,
+        )
+
+
 def _gdelt_geopolitics():
     """Fetch recent GDELT articles; retry once and expose cached results as stale only."""
     query = '(war OR invasion OR missile OR airstrike OR sanctions OR blockade OR "military escalation" OR "strait of hormuz" OR taiwan)'
     params = {"query": query, "mode": "ArtList", "format": "json",
               "timespan": "24h", "maxrecords": 25, "sort": "DateDesc"}
+    effective_timeout = (GDELT_CONNECT_TIMEOUT_SECONDS, GDELT_READ_TIMEOUT_SECONDS)
+    _gdelt_diagnostics.update(
+        attempts=0,
+        timeout_seconds={"connect": effective_timeout[0], "read": effective_timeout[1]},
+        last_exception_type=None,
+        last_exception=None,
+        request_host=urlparse(GDELT_API).netloc,
+    )
     last_error = None
     for attempt in range(2):
+        _gdelt_diagnostics["attempts"] = attempt + 1
         try:
-            effective_timeout = (GDELT_CONNECT_TIMEOUT_SECONDS, GDELT_READ_TIMEOUT_SECONDS)
-            log.info("GDELT request version=%s timeout connect/read=%s/%ss attempt=%s", APP_VERSION, *effective_timeout, attempt + 1)
-            response = requests.get(GDELT_API, params=params,
-                                    headers={"User-Agent": f"DomBot-Intelligence/{APP_VERSION}-paper"}, timeout=effective_timeout)
+            log.info("GDELT request version=%s host=%s timeout connect/read=%s/%ss attempt=%s",
+                     APP_VERSION, urlparse(GDELT_API).netloc, *effective_timeout, attempt + 1)
+            response = _gdelt_request(params, effective_timeout, attempt + 1)
             response.raise_for_status()
             data = response.json()
             break
         except Exception as exc:
             last_error = exc
+            _gdelt_diagnostics["last_exception_type"] = type(exc).__name__
+            safe_error = _safe_gdelt_exception(exc)
+            _gdelt_diagnostics["last_exception"] = safe_error
+            log.warning("GDELT request failed version=%s attempt=%s/2 timeout_argument=%r exception_type=%s exception=%s",
+                        APP_VERSION, attempt + 1, effective_timeout, type(exc).__name__, safe_error)
             if attempt == 0:
                 time.sleep(1.0)
     else:
@@ -442,7 +486,9 @@ def collect(force=False):
                                        "started_at": started, "items": len(values),
                                        "counts_as_available": bool(counts and not stale)}
                 if timeout_info:
-                    source_status[name]["timeout_seconds"] = timeout_info
+                    source_status[name]["timeout_seconds"] = dict(_gdelt_diagnostics.get("timeout_seconds", timeout_info))
+                    source_status[name]["attempts"] = int(_gdelt_diagnostics.get("attempts", 0))
+                    source_status[name]["request_host"] = _gdelt_diagnostics.get("request_host", "api.gdeltproject.org")
                 if stale:
                     cache_ages = [int(x.get("cache_age_seconds", 0)) for x in values if x.get("stale")]
                     source_status[name]["cache_age_seconds"] = max(cache_ages) if cache_ages else None
@@ -454,6 +500,8 @@ def collect(force=False):
                 return values
             except Exception as exc:
                 message = f"{type(exc).__name__}: {exc}"
+                if name == "GDELT":
+                    message = f"{type(exc).__name__}: {_safe_gdelt_exception(exc)}"
                 # Defesa adicional contra vazamento de credenciais em exceções de URL.
                 if name == "BEA" and BEA_API_KEY:
                     message = message.replace(BEA_API_KEY, "***")
@@ -462,7 +510,11 @@ def collect(force=False):
                                        "started_at": started, "items": 0,
                                        "counts_as_available": False, "error": message}
                 if timeout_info:
-                    source_status[name]["timeout_seconds"] = timeout_info
+                    source_status[name]["timeout_seconds"] = dict(_gdelt_diagnostics.get("timeout_seconds", timeout_info))
+                    source_status[name]["attempts"] = int(_gdelt_diagnostics.get("attempts", 0))
+                    source_status[name]["request_host"] = _gdelt_diagnostics.get("request_host", "api.gdeltproject.org")
+                    source_status[name]["transport_exception_type"] = _gdelt_diagnostics.get("last_exception_type")
+                    source_status[name]["transport_exception"] = _gdelt_diagnostics.get("last_exception")
                 log.warning("Fonte macro %s indisponível: %s", name, message)
                 return []
 

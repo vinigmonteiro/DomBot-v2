@@ -26,13 +26,67 @@ class MacroClassificationTests(unittest.TestCase):
         import app.macro as macro
         response = type("Response", (), {"raise_for_status": lambda self: None,
                                          "json": lambda self: {"articles": [{"title": "Missile attack reported", "url": "https://example.com/a", "seendate": "20261215T120000Z"}]}})()
-        with patch.object(macro.requests, "get", side_effect=[TimeoutError("timeout"), response]) as get_call, \
+        with patch.object(macro, "_gdelt_request", side_effect=[TimeoutError("timeout"), response]) as get_call, \
              patch.object(macro.time, "sleep"):
             items = macro._gdelt_geopolitics()
         self.assertEqual(get_call.call_count, 2)
-        self.assertEqual(get_call.call_args_list[0].kwargs["timeout"], (5, 15))
+        self.assertEqual(get_call.call_args_list[0].args[1], (5, 15))
+        self.assertEqual(macro._gdelt_diagnostics["attempts"], 2)
         self.assertEqual(len(items), 1)
         self.assertIn("2026", items[0]["published_at"] or "")
+
+
+    def test_gdelt_uses_isolated_request_helper_with_exact_timeout(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        response = type("Response", (), {"raise_for_status": lambda self: None,
+                                         "json": lambda self: {"articles": []}})()
+        with patch.object(macro, "_gdelt_request", return_value=response) as request, \
+             patch.object(macro.time, "sleep"):
+            self.assertEqual(macro._gdelt_geopolitics(), [])
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args[1], (5, 15))
+        self.assertEqual(macro._gdelt_diagnostics["attempts"], 1)
+
+    def test_gdelt_request_session_passes_timeout_tuple_to_requests(self):
+        from unittest.mock import patch, MagicMock
+        import app.macro as macro
+        fake_response = object()
+        with patch.object(macro.requests.Session, "get", return_value=fake_response) as session_get:
+            result = macro._gdelt_request({"q": "x"}, (5, 15), 1)
+        self.assertIs(result, fake_response)
+        self.assertEqual(session_get.call_args.kwargs["timeout"], (5, 15))
+
+    def test_gdelt_transport_adapter_receives_configured_timeout(self):
+        from unittest.mock import patch
+        from requests.adapters import HTTPAdapter
+        import requests
+        import app.macro as macro
+        fake_response = requests.Response()
+        fake_response.status_code = 200
+        fake_response._content = b"{}"
+        with patch.object(HTTPAdapter, "send", return_value=fake_response) as send:
+            result = macro._gdelt_request({"query": "test"}, (5, 15), 1)
+        self.assertIs(result, fake_response)
+        self.assertEqual(send.call_args.kwargs["timeout"], (5, 15))
+
+    def test_gdelt_exception_redacts_query_string(self):
+        import app.macro as macro
+        safe = macro._safe_gdelt_exception(RuntimeError("failed https://api.gdeltproject.org/api/v2/doc/doc?query=secret&format=json"))
+        self.assertNotIn("query=secret", safe)
+        self.assertIn("[query redacted]", safe)
+
+    def test_gdelt_failure_records_actual_attempt_and_transport_exception(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        with patch.object(macro, "_gdelt_request", side_effect=TimeoutError("read timeout=5")), \
+             patch.object(macro.time, "sleep"), \
+             patch.object(macro, "_gdelt_cache", {"at": 0.0, "items": []}):
+            with self.assertRaisesRegex(TimeoutError, "read timeout=5"):
+                macro._gdelt_geopolitics()
+        self.assertEqual(macro._gdelt_diagnostics["attempts"], 2)
+        self.assertEqual(macro._gdelt_diagnostics["timeout_seconds"], {"connect": 5, "read": 15})
+        self.assertEqual(macro._gdelt_diagnostics["last_exception_type"], "TimeoutError")
 
     def test_stale_gdelt_cache_keeps_macro_coverage_partial(self):
         from unittest.mock import patch
@@ -259,6 +313,22 @@ class MacroReliability264Tests(unittest.TestCase):
                 result = macro.collect(force=True)
             self.assertEqual(result["source_status"]["GDELT"]["status"], "ERROR")
             self.assertEqual(result["source_status"]["GDELT"]["timeout_seconds"]["read"], 15)
+        finally:
+            macro._cache.update(old_cache)
+
+    def test_macro_source_error_redacts_gdelt_query_string(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        old_cache = dict(macro._cache)
+        macro._cache.update(at=0.0, data=None)
+        try:
+            with patch.object(macro, "_read_rss", return_value=[]), \
+                 patch.object(macro, "_bls_latest", return_value=[]), \
+                 patch.object(macro, "_bea_nipa_items", return_value=[]), \
+                 patch.object(macro, "_gdelt_geopolitics", side_effect=RuntimeError("https://api.gdeltproject.org/doc?query=private")):
+                result = macro.collect(force=True)
+            self.assertNotIn("query=private", " ".join(result["errors"]))
+            self.assertIn("[query redacted]", " ".join(result["errors"]))
         finally:
             macro._cache.update(old_cache)
 

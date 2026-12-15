@@ -1,3 +1,5 @@
+DomBot Intelligence 2.6.5 — PAPER ONLY
+
 # DomBot Intelligence
 Telegram-based autonomous paper-trading research bot for SOL, HYPE and BTC.
 
