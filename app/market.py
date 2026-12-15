@@ -1,122 +1,89 @@
-"""Public market-data adapters for DomBot Intelligence.
-
-SOL/BTC: Coinbase Exchange public candles (USD pairs).
-HYPE: Hyperliquid public candleSnapshot endpoint.
-This module is read-only; it never submits orders.
-"""
+"""Read-only market data adapters with closed-candle and freshness validation."""
 from datetime import datetime, timezone
-
+import math
 import pandas as pd
 import requests
 
-HEADERS = {"User-Agent": "DomBot-Intelligence/1.0"}
+HEADERS = {"User-Agent": "DomBot-Intelligence/2.0"}
 COINBASE_URL = "https://api.exchange.coinbase.com"
 HYPERLIQUID_URL = "https://api.hyperliquid.xyz/info"
-
-_GRANULARITY = {
-    "1m": 60,
-    "5m": 300,
-    "15m": 900,
-    "1h": 3600,
-    "6h": 21600,
-    "1d": 86400,
-}
+GRANULARITY = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "6h": 21600, "1d": 86400}
+ASSETS = ("SOL", "HYPE", "BTC")
 
 
 def _to_frame(rows):
-    """Build a normalized OHLCV DataFrame; input timestamps are seconds."""
     if not rows:
         raise RuntimeError("A fonte de dados não retornou candles.")
-
-    frame = pd.DataFrame(
-        rows,
-        columns=["time", "open", "high", "low", "close", "volume"],
-    )
-    for column in ("open", "high", "low", "close", "volume"):
-        frame[column] = pd.to_numeric(frame[column], errors="coerce")
-
-    frame["time"] = pd.to_datetime(frame["time"], unit="s", utc=True)
-    frame = frame.dropna().sort_values("time").reset_index(drop=True)
-
+    frame = pd.DataFrame(rows, columns=["time", "open", "high", "low", "close", "volume"])
+    for col in ("open", "high", "low", "close", "volume"):
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    frame["time"] = pd.to_datetime(frame["time"], unit="s", utc=True, errors="coerce")
+    frame = frame.dropna().sort_values("time").drop_duplicates("time").reset_index(drop=True)
     if frame.empty:
-        raise RuntimeError("Candles recebidos, mas nenhum registro válido foi encontrado.")
+        raise RuntimeError("Nenhum candle válido foi recebido.")
+    valid = (
+        (frame[["open", "high", "low", "close"]] > 0).all(axis=1)
+        & (frame["volume"] >= 0)
+        & (frame["high"] >= frame[["open", "close", "low"]].max(axis=1))
+        & (frame["low"] <= frame[["open", "close", "high"]].min(axis=1))
+    )
+    frame = frame.loc[valid].reset_index(drop=True)
+    if frame.empty:
+        raise RuntimeError("Candles recebidos com OHLCV inválido.")
     return frame
 
 
+def _closed_and_fresh(frame, interval="15m", now=None, max_age_intervals=2):
+    seconds = GRANULARITY[interval]
+    now = now or datetime.now(timezone.utc)
+    now_ts = int(now.timestamp())
+    current_bucket = (now_ts // seconds) * seconds
+    # O candle que começa no bucket atual ainda está em formação.
+    frame = frame.loc[frame.time < pd.to_datetime(current_bucket, unit="s", utc=True)].copy()
+    if frame.empty:
+        raise RuntimeError("Ainda não há candle fechado disponível.")
+    latest_ts = int(frame.iloc[-1].time.timestamp())
+    age = now_ts - (latest_ts + seconds)
+    if age > seconds * max_age_intervals:
+        raise RuntimeError(f"Dados defasados: último candle fechado tem {age}s de atraso.")
+    return frame.reset_index(drop=True)
+
+
 def _coinbase_candles(asset, interval="15m", limit=250):
-    """Fetch SOL-USD or BTC-USD candles from Coinbase Exchange."""
-    if interval not in _GRANULARITY:
+    if interval not in GRANULARITY:
         raise ValueError(f"Intervalo não suportado pela Coinbase: {interval}")
-
-    product = f"{asset}-USD"
-    granularity = _GRANULARITY[interval]
+    seconds = GRANULARITY[interval]
     end = int(datetime.now(timezone.utc).timestamp())
-    start = end - granularity * min(int(limit), 300)
-
+    start = end - seconds * min(int(limit) + 3, 300)
     response = requests.get(
-        f"{COINBASE_URL}/products/{product}/candles",
-        params={
-            "granularity": granularity,
-            "start": start,
-            "end": end,
-        },
-        headers=HEADERS,
-        timeout=20,
+        f"{COINBASE_URL}/products/{asset}-USD/candles",
+        params={"granularity": seconds, "start": start, "end": end},
+        headers=HEADERS, timeout=20,
     )
     response.raise_for_status()
-
-    # Coinbase format: [time, low, high, open, close, volume]
     raw = response.json()
-    rows = [
-        [item[0], item[3], item[2], item[1], item[4], item[5]]
-        for item in raw
-    ]
-    return _to_frame(rows).tail(limit).reset_index(drop=True)
+    rows = [[r[0], r[3], r[2], r[1], r[4], r[5]] for r in raw]
+    return _closed_and_fresh(_to_frame(rows), interval).tail(limit).reset_index(drop=True)
 
 
 def _hyperliquid_candles(interval="15m", limit=250):
-    """Fetch HYPE candles from Hyperliquid public info endpoint."""
-    if interval != "15m":
-        raise ValueError("Nesta versão, HYPE está configurado para candles de 15m.")
-
+    if interval not in GRANULARITY:
+        raise ValueError(f"Intervalo não suportado pela Hyperliquid: {interval}")
     end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    start_ms = end_ms - int(limit) * 15 * 60 * 1000
-
-    payload = {
-        "type": "candleSnapshot",
-        "req": {
-            "coin": "HYPE",
-            "interval": interval,
-            "startTime": start_ms,
-            "endTime": end_ms,
-        },
-    }
-
-    response = requests.post(
-        HYPERLIQUID_URL,
-        json=payload,
-        headers=HEADERS,
-        timeout=20,
-    )
+    seconds = GRANULARITY[interval]
+    payload = {"type": "candleSnapshot", "req": {
+        "coin": "HYPE", "interval": interval,
+        "startTime": end_ms - (int(limit) + 3) * seconds * 1000,
+        "endTime": end_ms,
+    }}
+    response = requests.post(HYPERLIQUID_URL, json=payload, headers=HEADERS, timeout=20)
     response.raise_for_status()
-
     raw = response.json()
-    rows = [
-        [
-            int(item["t"] / 1000),
-            item["o"],
-            item["h"],
-            item["l"],
-            item["c"],
-            item["v"],
-        ]
-        for item in raw
-    ]
-    return _to_frame(rows).tail(limit).reset_index(drop=True)
+    rows = [[int(r["t"] / 1000), r["o"], r["h"], r["l"], r["c"], r["v"]] for r in raw]
+    return _closed_and_fresh(_to_frame(rows), interval).tail(limit).reset_index(drop=True)
 
 
 def candles(asset, interval="15m", limit=250):
-    """Return normalized candles for SOL, BTC or HYPE."""
     asset = asset.upper()
     if asset in ("SOL", "BTC"):
         return _coinbase_candles(asset, interval, limit)
@@ -125,20 +92,20 @@ def candles(asset, interval="15m", limit=250):
     raise ValueError(f"Ativo não suportado: {asset}")
 
 
-def prices():
-    """Return latest close for all portfolio assets or raise a useful error."""
-    latest = {}
-    errors = []
-
-    for asset in ("SOL", "HYPE", "BTC"):
+def market_snapshot(interval="15m", limit=250):
+    """Return independently validated OHLCV frames and per-asset errors."""
+    frames, errors = {}, {}
+    for asset in ASSETS:
         try:
-            data = candles(asset, interval="15m", limit=3)
-            if data.empty:
-                raise RuntimeError("sem candles")
-            latest[asset] = float(data.iloc[-1]["close"])
+            frames[asset] = candles(asset, interval=interval, limit=limit)
         except Exception as exc:
-            errors.append(f"{asset}: {type(exc).__name__}: {exc}")
+            errors[asset] = f"{type(exc).__name__}: {exc}"
+    return frames, errors
 
+
+def prices():
+    frames, errors = market_snapshot(interval="15m", limit=3)
+    latest = {asset: float(frame.iloc[-1].close) for asset, frame in frames.items()}
     if errors:
-        raise RuntimeError("Falha ao consultar preços: " + " | ".join(errors))
+        raise RuntimeError("Falha ao consultar preços: " + " | ".join(f"{a}: {e}" for a, e in errors.items()))
     return latest

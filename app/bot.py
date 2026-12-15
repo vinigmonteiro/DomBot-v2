@@ -4,8 +4,8 @@ from datetime import time, datetime, timedelta
 import logging
 from zoneinfo import ZoneInfo
 from .config import TOKEN,ALLOWED,DAILY_HOUR,RISK,MAX_POS,RR
-from .store import init,balances,paused,set_paused,history,open_positions,performance,equity,FEE
-from .market import prices
+from .store import init,balances,paused,set_paused,history,open_positions,performance,equity,FEE,get
+from .market import prices, market_snapshot
 from .engine import cycle
 from .analysis import inspect
 
@@ -267,6 +267,27 @@ async def monitor(c):
         await c.bot.send_message(int(chat), f"Falha no monitoramento PAPER: {type(e).__name__}: {e}")
 
 
+async def saude(u, c):
+    """Operational diagnostics: source availability and latest closed candles."""
+    if not await guard(u):
+        return
+    frames, errors = market_snapshot(interval="15m", limit=3)
+    lines = ["🩺 SAÚDE OPERACIONAL — DOMBOT", "🧪 Ambiente: PAPER | Somente leitura de mercado"]
+    for asset in ("SOL", "HYPE", "BTC"):
+        if asset in frames:
+            stamp = frames[asset].iloc[-1].time
+            lines.append(f"🟢 {asset}: OK | último candle fechado: {stamp.strftime('%d/%m %H:%M UTC')} | US$ {float(frames[asset].iloc[-1].close):,.4f}")
+        else:
+            lines.append(f"🔴 {asset}: FALHA | {errors.get(asset, 'sem informação')}")
+    lines += [
+        f"📂 Banco SQLite: {__import__('os').getenv('DB_PATH', './data/dombot.sqlite3')}",
+        f"🤖 Estado: {'PAUSADO' if paused() else 'ATIVO'} | posições abertas: {len(open_positions())}/{MAX_POS}",
+        f"📨 Chat Telegram registrado: {'sim' if get('chat_id') else 'não'}",
+        "ℹ️ Dados ausentes ou defasados bloqueiam novas entradas; posições com dados válidos continuam sendo monitoradas."
+    ]
+    await u.message.reply_text("\n".join(lines))
+
+
 async def relatorio(u, c):
     """Envia imediatamente o relatório completo quando o usuário digita /relatorio."""
     if not await guard(u):
@@ -322,7 +343,7 @@ def build():
     if not TOKEN or not ALLOWED: raise RuntimeError("Configure TELEGRAM_BOT_TOKEN e TELEGRAM_ALLOWED_USER_IDS.")
     init(); app=Application.builder().token(TOKEN).build()
     handlers={"start":start,"status":status,"carteira":carteira,"mercado":mercado,
-              "operacoes":operacoes,"resultado":resultado,"relatorio":relatorio,
+              "operacoes":operacoes,"resultado":resultado,"relatorio":relatorio,"saude":saude,
               "risco":risco,"pausar":pausar,"retomar":retomar}
     for name,fn in handlers.items(): app.add_handler(CommandHandler(name,fn))
     timezone = ZoneInfo(__import__("os").getenv("TIMEZONE", "America/Sao_Paulo"))

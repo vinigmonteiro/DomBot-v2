@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 from .config import DB
@@ -7,12 +8,21 @@ INITIAL = {"SOL": 5.0, "HYPE": 5.0, "BTC": 0.01, "USD": 200.0}
 FEE = 0.001  # 0.10% por execução
 
 
+@contextmanager
 def db():
+    """Yield a SQLite connection and always commit/rollback and close it."""
     Path(DB).parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(DB, timeout=30)
-    c.row_factory = sqlite3.Row
-    c.execute("PRAGMA foreign_keys=ON")
-    return c
+    connection = sqlite3.connect(DB, timeout=30)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys=ON")
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def init():

@@ -1,0 +1,105 @@
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from unittest.mock import patch
+import pandas as pd
+import sys
+from unittest.mock import MagicMock
+sys.modules.setdefault("feedparser", MagicMock())
+
+from app import store, market, engine, analysis
+
+
+class MarketValidationTests(unittest.TestCase):
+    def test_forming_candle_is_excluded(self):
+        now = datetime.fromtimestamp(10_000 * 900 + 120, tz=timezone.utc)
+        rows = [
+            [10_000 * 900 - 900, 10, 11, 9, 10.5, 100],
+            [10_000 * 900, 10.5, 12, 10, 11.5, 120],
+        ]
+        frame = market._to_frame(rows)
+        result = market._closed_and_fresh(frame, "15m", now=now)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(float(result.iloc[-1].close), 10.5)
+
+    def test_stale_candles_are_rejected(self):
+        now = datetime.fromtimestamp(20_000 * 900 + 8000, tz=timezone.utc)
+        rows = [[20_000 * 900, 10, 11, 9, 10.5, 100]]
+        frame = market._to_frame(rows)
+        with self.assertRaisesRegex(RuntimeError, "defasados"):
+            market._closed_and_fresh(frame, "15m", now=now)
+
+    def test_invalid_ohlc_is_rejected(self):
+        rows = [[10_000 * 900, 10, 9, 8, 10.5, 100]]
+        with self.assertRaisesRegex(RuntimeError, "OHLCV inválido"):
+            market._to_frame(rows)
+
+
+class IndicatorTests(unittest.TestCase):
+    def test_indicators_return_finite_values_with_sufficient_history(self):
+        count = 80
+        close = [100 + i * 0.2 + ((i % 5) - 2) * 0.1 for i in range(count)]
+        data = pd.DataFrame({
+            "open": close, "high": [v + 1 for v in close],
+            "low": [v - 1 for v in close], "close": close,
+            "volume": [1000 + (i % 7) * 10 for i in range(count)],
+        })
+        result = analysis.indicators(data)
+        self.assertEqual(set(result), set(analysis.INDICATOR_COLUMNS))
+        self.assertTrue(all(pd.notna(value) for value in result.values()))
+
+    def test_insufficient_history_is_rejected(self):
+        data = pd.DataFrame({"open": [1] * 20, "high": [2] * 20,
+                             "low": [.5] * 20, "close": [1] * 20,
+                             "volume": [100] * 20})
+        with self.assertRaisesRegex(ValueError, "60 candles"):
+            analysis.indicators(data)
+
+
+class LedgerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = self.tmp.name + "/test.sqlite3"
+        self.db_patch = patch.object(store, "DB", self.db_path)
+        self.db_patch.start()
+        store.init()
+
+    def tearDown(self):
+        self.db_patch.stop()
+        self.tmp.cleanup()
+
+    def test_bot_close_does_not_sell_base_holdings(self):
+        position_id = store.open_position("SOL", 1.0, 10.0, 9.0, 12.0, "test")
+        self.assertTrue(position_id)
+        self.assertAlmostEqual(store.balances()["SOL"], 6.0)
+        self.assertTrue(store.close_position(position_id, 1.0, 11.0, "test close"))
+        self.assertAlmostEqual(store.balances()["SOL"], 5.0)
+
+    def test_partial_close_preserves_remaining_bot_quantity(self):
+        position_id = store.open_position("HYPE", 1.0, 10.0, 9.0, 12.0, "test")
+        self.assertTrue(store.close_position(position_id, 0.4, 11.0, "partial"))
+        positions = list(store.open_positions())
+        self.assertEqual(len(positions), 1)
+        self.assertAlmostEqual(float(positions[0]["qty"]), 0.6)
+        self.assertAlmostEqual(store.balances()["HYPE"], 5.6)
+
+
+class StopMonitoringTests(unittest.TestCase):
+    def test_stop_wins_if_stop_and_target_touch_same_candle(self):
+        frame = pd.DataFrame([{"time": pd.Timestamp.now(tz="UTC"), "open": 100.0,
+                               "high": 120.0, "low": 80.0, "close": 105.0, "volume": 1.0}])
+        frames = {asset: frame for asset in market.ASSETS}
+        position = {"id": 7, "symbol": "SOL", "qty": 1.0, "stop": 90.0, "target": 110.0}
+        with patch.object(engine, "market_snapshot", return_value=(frames, {})), \
+             patch.object(engine, "open_positions", side_effect=[[position], []]), \
+             patch.object(engine, "close_position", return_value=True) as close, \
+             patch.object(engine, "balances", return_value={"USD": 200, "SOL": 5, "HYPE": 5, "BTC": .01}), \
+             patch.object(engine, "equity", return_value=1000), \
+             patch.object(engine, "paused", return_value=True):
+            messages = engine.cycle()
+        close.assert_called_once_with(7, 1.0, 90.0, "Saída PAPER: stop-loss tocado no candle fechado")
+        self.assertTrue(any("stop-loss" in msg for msg in messages))
+
+
+if __name__ == "__main__":
+    unittest.main()

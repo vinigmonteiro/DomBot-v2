@@ -16,8 +16,7 @@ risk/reward. Entries remain spot-only and are limited by available USD cash; no 
 borrowing, shorting, or automatic sale of the initial wallet. Fees are simulated at 0.10%.
 
 Data sources: Coinbase Exchange public candles for SOL/BTC; Hyperliquid public candle endpoint for
-HYPE; RSS feeds for news. FRED key is optional. News feeds are not authoritative event
-verification. Validate this paper system over an extended period before considering
+HYPE; RSS feeds for news. News feeds are not authoritative event verification. Validate this paper system over an extended period before considering
 real execution.
 
 Render: deploy as a Docker Background Worker and mount a persistent disk at `/data`.
@@ -53,3 +52,15 @@ o limite de 7% é por operação, não uma garantia de perda máxima agregada da
 ### Relatório completo pelo Telegram
 
 Use `/relatorio` para solicitar imediatamente um relatório profissional com carteira e alocação, P&L do bot, risco e posições abertas, indicadores técnicos e filtros de entrada de SOL/HYPE/BTC, últimas movimentações e limitações dos dados. Notícias e contexto macroeconômico são usados apenas na análise interna do motor e não aparecem nos relatórios nem em comandos públicos do Telegram. Alertas RSS com termos de risco severo e relevância para o ativo podem bloquear novas entradas; não geram sinais de compra. O relatório é dividido em mensagens se ultrapassar o limite do Telegram. O envio horário e o fechamento diário usam o mesmo formato expandido.
+
+
+## Confiabilidade operacional — revisão 2.0
+- Somente candles de 15 minutos fechados entram nos indicadores e na gestão de stops.
+- Candles com OHLCV inválido ou dados defasados são rejeitados.
+- O monitoramento de posições continua individualmente quando uma fonte de outro ativo falha; novas entradas ficam bloqueadas se a carteira não tiver cotações completas e recentes.
+- Stops e alvos são verificados pela mínima/máxima do candle fechado. Se ambos forem tocados no mesmo candle, o stop é considerado primeiro, por premissa conservadora. Gaps na abertura são considerados na simulação.
+- O comando `/saude` mostra disponibilidade das fontes, horário do último candle fechado, estado e quantidade de posições.
+- O limite de posições é limitado no código a cinco; o RR mínimo não pode ser configurado abaixo de 2:1.
+- Testes locais: `python -m unittest discover -s tests -v`. Eles verificam validação de candles, rejeição de dados defasados, proteção da carteira-base, fechamento parcial e prioridade conservadora do stop.
+
+Esta revisão continua sendo uma etapa de confiabilidade. A estratégia de entrada ainda é a versão técnica fixa; a detecção adaptativa de regimes e a gestão dinâmica de vencedoras serão implementadas na próxima etapa, após validar esta versão em PAPER.
