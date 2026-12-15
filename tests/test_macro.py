@@ -143,8 +143,8 @@ class MacroReliability263Tests(unittest.TestCase):
         with patch.object(macro.requests, "post", return_value=response):
             items = macro._bls_latest()
         self.assertEqual(len(items), 2)
-        self.assertIn("4.1", items[0]["title"])
-        self.assertIn("158000", items[1]["title"])
+        self.assertIn("4,1%", items[0]["title"])
+        self.assertIn("158.000 mil", items[1]["title"])
 
     def test_bea_retries_503_and_masks_key_in_terminal_error(self):
         from unittest.mock import patch
@@ -225,3 +225,53 @@ class MacroReliability263Tests(unittest.TestCase):
             self.assertIn("cache_age_seconds", items[0])
         finally:
             macro._bea_cache.update(old_cache)
+
+class MacroReliability264Tests(unittest.TestCase):
+    def test_bls_report_labels_units_and_computes_cpi_changes(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        payload = {"status": "REQUEST_SUCCEEDED", "Results": {"series": [
+            {"seriesID": "LNS14000000", "data": [{"year": "2026", "period": "M11", "value": "4.0"}]},
+            {"seriesID": "CES0000000001", "data": [{"year": "2026", "period": "M11", "value": "159209"}]},
+            {"seriesID": "CUUR0000SA0", "data": [
+                {"year": "2025", "period": "M11", "value": "320"},
+                {"year": "2026", "period": "M10", "value": "335"},
+                {"year": "2026", "period": "M11", "value": "336.04"}]},
+        ]}}
+        response = type("Response", (), {"raise_for_status": lambda self: None, "json": lambda self: payload})()
+        with patch.object(macro.requests, "post", return_value=response):
+            items = macro._bls_latest()
+        self.assertIn("4,0%", items[0]["title"])
+        self.assertIn("159.209 mil", items[1]["title"])
+        self.assertIn("pontos de índice", items[2]["title"])
+        self.assertIn("anual", items[2]["summary"])
+
+    def test_gdelt_timeout_is_reported_even_when_request_fails(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        old_cache = dict(macro._cache)
+        macro._cache.update(at=0.0, data=None)
+        try:
+            with patch.object(macro, "_read_rss", return_value=[]), \
+                 patch.object(macro, "_bls_latest", return_value=[]), \
+                 patch.object(macro, "_bea_nipa_items", return_value=[]), \
+                 patch.object(macro, "_gdelt_geopolitics", side_effect=TimeoutError("read timeout=15")):
+                result = macro.collect(force=True)
+            self.assertEqual(result["source_status"]["GDELT"]["status"], "ERROR")
+            self.assertEqual(result["source_status"]["GDELT"]["timeout_seconds"]["read"], 15)
+        finally:
+            macro._cache.update(old_cache)
+
+    def test_macro_cache_is_reused_until_expiry(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        old_cache = dict(macro._cache)
+        sentinel = {"checked_at": "snapshot-264", "source_status": {}}
+        macro._cache.update(at=__import__("time").time(), data=sentinel)
+        try:
+            with patch.object(macro, "_read_rss") as rss:
+                result = macro.collect(force=False)
+            self.assertIs(result, sentinel)
+            rss.assert_not_called()
+        finally:
+            macro._cache.update(old_cache)

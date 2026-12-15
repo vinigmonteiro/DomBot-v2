@@ -1,9 +1,9 @@
 # DomBot Intelligence
 Telegram-based autonomous paper-trading research bot for SOL, HYPE and BTC.
 
-## Versão 2.6.3 — Macro Reliability (PAPER)
+## Versão 2.6.4 — Runtime Identity & Macro Snapshot Consistency (PAPER)
 
-A 2.6.3 corrige a tolerância a observações ausentes do BLS, aplica retry controlado e cache em memória com idade explícita para dados BEA, expõe o timeout efetivo do GDELT (mínimo de 15s), sincroniza o snapshot macro em memória entre `/macro` e `/saude`, sem alterar o esquema do SQLite e evita reapresentar releases FED antigos como notícias recentes. A formatação de `/comandos` e todas as regras de estratégia permanecem inalteradas. Consulte `RELEASE_NOTES_2.6.3.md`.
+A 2.6.4 identifica versão/build/processo no `/saude`, registra o timeout efetivo do GDELT antes de cada tentativa (connect/read 5/15s por padrão), faz `/macro` reutilizar o snapshot vigente e usa esse mesmo snapshot no `/saude`. O relatório macro passa a explicar unidades e resumos de BLS/BEA, inclusive variações de CPI quando há períodos comparáveis. O cache BEA continua sem contar como fonte disponível, mas diferencia idade da consulta e idade econômica da observação. O pacote não inclui banco SQLite; o Render mantém o banco persistente em `/data/dombot.sqlite3`. `/comandos` e as regras de estratégia permanecem inalterados. Consulte `RELEASE_NOTES_2.6.4.md`.
 
 ## Start
 1. Copy `.env.example` to `.env`.

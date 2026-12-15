@@ -12,6 +12,7 @@ import time
 from datetime import datetime, timezone
 from threading import Lock
 from urllib.parse import urlparse
+from .version import APP_VERSION
 
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
@@ -123,7 +124,7 @@ def _item(title, url, source, published_at=None, summary=""):
 
 
 def _read_rss(url, source, timeout=(3, 7)):
-    response = requests.get(url, headers={"User-Agent": "DomBot-Intelligence/2.6.3-paper"}, timeout=timeout)
+    response = requests.get(url, headers={"User-Agent": f"DomBot-Intelligence/{APP_VERSION}-paper"}, timeout=timeout)
     response.raise_for_status()
     root = ET.fromstring(response.content)
     out = []
@@ -162,7 +163,7 @@ def _bls_latest():
     """Fetch public BLS observations and calculate CPI monthly/annual changes."""
     year = datetime.now(timezone.utc).year
     payload = {"seriesid": list(BLS_SERIES), "startyear": str(year - 1), "endyear": str(year)}
-    response = requests.post(BLS_API, json=payload, headers={"User-Agent": "DomBot-Intelligence/2.6.3-paper"}, timeout=(3, 10))
+    response = requests.post(BLS_API, json=payload, headers={"User-Agent": f"DomBot-Intelligence/{APP_VERSION}-paper"}, timeout=(3, 10))
     response.raise_for_status()
     data = response.json()
     if data.get("status") != "REQUEST_SUCCEEDED":
@@ -193,9 +194,19 @@ def _bls_latest():
             continue
         if not __import__("math").isfinite(value):
             continue
-        title = f"{BLS_SERIES.get(sid, sid)}: {value:g} ({observation})"
-        summary = "Última observação mensal disponível; o período entre parênteses é o mês observado, não a data de publicação."
-        if sid in ("CUSR0000SA0", "CUSR0000SA0L1E"):
+        if sid == "LNS14000000":
+            display_value = f"{value:.1f}%".replace(".", ",")
+            unit_note = "Unidade: percentual da força de trabalho."
+        elif sid == "CES0000000001":
+            display_value = f"{value:,.0f}".replace(",", ".") + " mil (≈" + f"{value / 1000:.1f}".replace(".", ",") + " milhões)"
+            unit_note = "Unidade da série BLS: milhares de empregos não agrícolas."
+        else:
+            display_value = f"{value:.3f}".replace(".", ",") + " pontos de índice"
+            unit_note = "Unidade: nível de índice de preços; não é uma taxa percentual de inflação."
+        title = f"{BLS_SERIES.get(sid, sid)}: {display_value} ({observation})"
+        summary = ("Última observação mensal numérica disponível; o período entre parênteses é o mês observado, "
+                   "não a data de publicação. " + unit_note)
+        if sid in ("CUUR0000SA0", "CUSR0000SA0", "CUSR0000SA0L1E"):
             lookup = {}
             for candidate in points:
                 try:
@@ -237,7 +248,7 @@ def _bea_api_request(dataset_name, table_name, frequency, years):
     for attempt in range(BEA_MAX_ATTEMPTS):
         try:
             response = requests.get(BEA_API, params=params,
-                                    headers={"User-Agent": "DomBot-Intelligence/2.6.3-paper"}, timeout=BEA_TIMEOUT)
+                                    headers={"User-Agent": f"DomBot-Intelligence/{APP_VERSION}-paper"}, timeout=BEA_TIMEOUT)
             if getattr(response, "status_code", None) == 503 and attempt < BEA_MAX_ATTEMPTS - 1:
                 retry_after = response.headers.get("Retry-After") if getattr(response, "headers", None) else None
                 try:
@@ -345,8 +356,9 @@ def _bea_nipa_items():
                 item = dict(cached)
                 item["stale"] = True
                 item["cache_age_seconds"] = int(age)
+                item["cache_fetched_at"] = datetime.fromtimestamp(_bea_cache["at"], timezone.utc).isoformat()
                 item["summary"] = (item.get("summary", "") +
-                    f" | CACHE BEA desatualizado: {int(age)}s; não conta como fonte disponível nesta coleta.").strip(" |")
+                    f" | Fallback de cache BEA: última consulta bem-sucedida há {int(age)}s; API indisponível nesta coleta, portanto não conta como fonte disponível.").strip(" |")
                 stale.append(item)
             log.warning("BEA indisponível; usando %d observações em cache com idade %ss apenas como contexto.", len(stale), int(age))
             return stale
@@ -361,8 +373,10 @@ def _gdelt_geopolitics():
     last_error = None
     for attempt in range(2):
         try:
+            effective_timeout = (GDELT_CONNECT_TIMEOUT_SECONDS, GDELT_READ_TIMEOUT_SECONDS)
+            log.info("GDELT request version=%s timeout connect/read=%s/%ss attempt=%s", APP_VERSION, *effective_timeout, attempt + 1)
             response = requests.get(GDELT_API, params=params,
-                                    headers={"User-Agent": "DomBot-Intelligence/2.6.3-paper"}, timeout=(GDELT_CONNECT_TIMEOUT_SECONDS, GDELT_READ_TIMEOUT_SECONDS))
+                                    headers={"User-Agent": f"DomBot-Intelligence/{APP_VERSION}-paper"}, timeout=effective_timeout)
             response.raise_for_status()
             data = response.json()
             break
@@ -418,18 +432,25 @@ def collect(force=False):
         source_status = {}
         def run_source(name, callback, *, counts=True):
             started = datetime.now(timezone.utc).isoformat()
+            timeout_info = ({"connect": GDELT_CONNECT_TIMEOUT_SECONDS,
+                             "read": GDELT_READ_TIMEOUT_SECONDS} if name == "GDELT" else None)
             try:
                 values = callback()
+                completed = datetime.now(timezone.utc).isoformat()
                 stale = any(x.get("stale") for x in values if isinstance(x, dict))
-                source_status[name] = {"status": "STALE" if stale else "OK", "checked_at": started,
-                                       "items": len(values), "counts_as_available": bool(counts and not stale)}
-                if name == "GDELT":
-                    source_status[name]["timeout_seconds"] = {"connect": GDELT_CONNECT_TIMEOUT_SECONDS,
-                                                               "read": GDELT_READ_TIMEOUT_SECONDS}
+                source_status[name] = {"status": "STALE" if stale else "OK", "checked_at": completed,
+                                       "started_at": started, "items": len(values),
+                                       "counts_as_available": bool(counts and not stale)}
+                if timeout_info:
+                    source_status[name]["timeout_seconds"] = timeout_info
+                if stale:
+                    cache_ages = [int(x.get("cache_age_seconds", 0)) for x in values if x.get("stale")]
+                    source_status[name]["cache_age_seconds"] = max(cache_ages) if cache_ages else None
+                    source_status[name]["last_successful_at"] = next((x.get("cache_fetched_at") for x in values if x.get("cache_fetched_at")), None)
                 if stale:
                     ages = [int(x.get("cache_age_seconds", 0)) for x in values if x.get("stale")]
                     age = max(ages) if ages else 0
-                    errors.append(f"{name}: cache desatualizado ({age}s); não conta como fonte disponível")
+                    errors.append(f"{name}: API indisponível; usando fallback da última consulta bem-sucedida há {age}s; não conta como fonte disponível")
                 return values
             except Exception as exc:
                 message = f"{type(exc).__name__}: {exc}"
@@ -437,8 +458,11 @@ def collect(force=False):
                 if name == "BEA" and BEA_API_KEY:
                     message = message.replace(BEA_API_KEY, "***")
                 errors.append(f"{name}: {message}")
-                source_status[name] = {"status": "ERROR", "checked_at": started, "items": 0,
+                source_status[name] = {"status": "ERROR", "checked_at": datetime.now(timezone.utc).isoformat(),
+                                       "started_at": started, "items": 0,
                                        "counts_as_available": False, "error": message}
+                if timeout_info:
+                    source_status[name]["timeout_seconds"] = timeout_info
                 log.warning("Fonte macro %s indisponível: %s", name, message)
                 return []
 

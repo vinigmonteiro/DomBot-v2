@@ -10,6 +10,7 @@ from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map, b
 from .engine import cycle
 from .analysis import inspect
 from .strategy import evaluate, resample_4h
+from .version import APP_VERSION, BUILD_COMMIT, PROCESS_ID
 
 logger = logging.getLogger(__name__)
 
@@ -360,10 +361,12 @@ async def diagnostico(u, c):
 async def macro(u, c):
     if not await guard(u):
         return
-    from .macro import collect
+    from .macro import collect, last_snapshot
     from .store import record_macro_events, put
     try:
-        data = collect(force=True)
+        previous_snapshot = last_snapshot()
+        data = collect(force=False)
+        reused_snapshot = previous_snapshot is data
         record_macro_events(data.get("items", []))
         # Mantém o resumo persistido nas chaves já existentes, sem alterar o esquema do banco.
         for key, value in {
@@ -377,12 +380,14 @@ async def macro(u, c):
             put(key, value)
         lines = [
             "🌐 INTELIGÊNCIA MACROECONÔMICA E GEOPOLÍTICA",
-            f"Estado: {data.get('risk_state', 'INDEFINIDO')} | coleta: {_format_brasilia(data.get('checked_at'))} (Brasília)",
-            f"Fontes disponíveis: {data.get('sources_ok', 0)}/{data.get('sources_total', 5)} | status: {data.get('status', 'INDEFINIDO')}",
+            f"Estado: {data.get('risk_state', 'INDEFINIDO')} | snapshot: {_format_brasilia(data.get('checked_at'))} (Brasília)",
+            f"Fontes disponíveis: {data.get('sources_ok', 0)}/{data.get('sources_total', 5)} | status: {data.get('status', 'INDEFINIDO')} | {'snapshot reutilizado' if reused_snapshot else 'nova coleta'}",
             f"Eventos de risco alto: {data.get('high_count', 0)} | moderado: {data.get('moderate_count', 0)}",
             f"Multiplicador de risco: {float(data.get('risk_multiplier', 1.0)):.2f}x (somente reduz o risco-base; nunca aumenta)",
             "\nEstado individual das fontes:",
             *[f"• {name}: {info.get('status', 'INDEFINIDO')} | consulta {_format_brasilia(info.get('checked_at'))} ({_age_label(info.get('checked_at'))}) | itens {info.get('items', 0)}"
+              + (f" | timeout leitura {info['timeout_seconds'].get('read')}s" if info.get('timeout_seconds') else "")
+              + (f" | cache da última consulta há {info.get('cache_age_seconds')}s" if info.get('cache_age_seconds') is not None else "")
               for name, info in data.get('source_status', {}).items()],
             "\nFontes: Federal Reserve, BLS, BEA e GDELT.",
             "ℹ️ Notícias e indicadores são contexto; não comprovam causalidade nem geram sinais de compra.",
@@ -390,7 +395,11 @@ async def macro(u, c):
         if data.get("errors"):
             lines.append("\nFontes com falha: " + " | ".join(data["errors"][:4]))
         for item in data.get("items", [])[:12]:
-            lines.append(f"\n[{item['severity']}] {item['category']} — {item['title']}\nFonte: {item['source']} | {item['url']}")
+            detail = f"\n[{item['severity']}] {item['category']} — {item['title']}"
+            if item.get("summary"):
+                detail += f"\nDetalhe: {item['summary']}"
+            detail += f"\nFonte: {item['source']} | {item['url']}"
+            lines.append(detail)
         if not data.get("items"):
             lines.append("\nNenhum evento relevante retornado nesta coleta.")
         await send_report_chunks(u.message.reply_text, "\n".join(lines))
@@ -601,7 +610,7 @@ async def saude(u, c):
         return
     frames, errors = market_snapshot(interval="15m", limit=3)
     hourly, hourly_errors = market_snapshot(interval="1h", limit=250)
-    lines = ["🩺 SAÚDE OPERACIONAL — DOMBOT", "🧪 Ambiente: PAPER | Somente leitura de mercado", f"📡 Fontes paralelas: {MARKET_PROVIDER}"]
+    lines = ["🩺 SAÚDE OPERACIONAL — DOMBOT", f"🧩 Versão: {APP_VERSION} | build: {BUILD_COMMIT[:12] if BUILD_COMMIT != 'unknown' else 'não informado'} | processo: {PROCESS_ID}", "🧪 Ambiente: PAPER | Somente leitura de mercado", f"📡 Fontes paralelas: {MARKET_PROVIDER}"]
     try:
         hl_pairs = spot_market_map()
         bn_pairs = binance_market_map()
@@ -646,26 +655,44 @@ async def saude(u, c):
         if checks:
             lines.append(f"🔁 {asset} validação cruzada: " + " | ".join(checks))
     lines.append("ℹ️ Indicadores e volume calculados sobre Hyperliquid; Binance é fonte independente de validação. Divergência acima de 1,00% bloqueia novas entradas; somente um outlier histórico interno, isolado e com candles vizinhos válidos pode ser colocado em quarentena e removido da série de análise.")
-    macro_stamp = get("macro_last_checked_at")
-    lines.append(
-        f"🌐 Macro/geopolítica: {get('macro_risk_state', 'ainda não consultado')} | "
-        f"fontes {get('macro_sources_status', '0/5')} | status {get('macro_status', 'não executado')} | "
-        f"última coleta: {_format_brasilia(macro_stamp) if macro_stamp else 'ainda não consultada'} (estado persistido; /saude não dispara nova coleta)"
-    )
-    macro_error = get("macro_last_error")
-    if macro_error:
-        lines.append(f"⚠️ Último detalhe de falha macro: {macro_error}")
     try:
         from .macro import last_snapshot
-        source_snapshot = (last_snapshot() or {}).get("source_status", {})
-        if source_snapshot:
-            lines.append("📡 Estado individual das fontes macro (snapshot em memória da coleta mais recente):")
-            for source_name, info in source_snapshot.items():
-                lines.append(f"• {source_name}: {info.get('status', 'INDEFINIDO')} | consulta {_format_brasilia(info.get('checked_at'))} ({_age_label(info.get('checked_at'))}) | itens {info.get('items', 0)}" + (f" | timeout {info['timeout_seconds'].get('read')}s leitura" if info.get("timeout_seconds") else ""))
-        else:
-            lines.append("ℹ️ Detalhe individual das fontes macro será exibido após a próxima coleta; resumo persistido acima não dispara consulta.")
+        macro_snapshot = last_snapshot()
     except Exception:
-        lines.append("⚠️ Estado individual das fontes macro indisponível nesta sessão.")
+        macro_snapshot = None
+    if macro_snapshot:
+        macro_stamp = macro_snapshot.get("checked_at")
+        macro_state = macro_snapshot.get("risk_state", "INDEFINIDO")
+        macro_sources = f"{macro_snapshot.get('sources_ok', 0)}/{macro_snapshot.get('sources_total', 5)}"
+        macro_status = macro_snapshot.get("status", "INDEFINIDO")
+        macro_error = " | ".join(macro_snapshot.get("errors", []))
+        lines.append(
+            f"🌐 Macro/geopolítica: {macro_state} | fontes {macro_sources} | status {macro_status} | "
+            f"snapshot: {_format_brasilia(macro_stamp)} (mesmo snapshot em memória usado por /macro)"
+        )
+        if macro_error:
+            lines.append(f"⚠️ Detalhes de falha macro deste snapshot: {macro_error}")
+        source_snapshot = macro_snapshot.get("source_status", {})
+        lines.append("📡 Estado individual das fontes macro (mesmo snapshot):")
+        for source_name, info in source_snapshot.items():
+            detail = (f"• {source_name}: {info.get('status', 'INDEFINIDO')} | consulta "
+                      f"{_format_brasilia(info.get('checked_at'))} ({_age_label(info.get('checked_at'))}) | itens {info.get('items', 0)}")
+            if info.get("timeout_seconds"):
+                detail += f" | timeout connect/read {info['timeout_seconds'].get('connect')}/{info['timeout_seconds'].get('read')}s"
+            if info.get("cache_age_seconds") is not None:
+                detail += f" | última consulta válida há {info.get('cache_age_seconds')}s"
+            lines.append(detail)
+    else:
+        macro_stamp = get("macro_last_checked_at")
+        lines.append(
+            f"🌐 Macro/geopolítica: {get('macro_risk_state', 'ainda não consultado')} | "
+            f"fontes {get('macro_sources_status', '0/5')} | status {get('macro_status', 'não executado')} | "
+            f"último estado persistido: {_format_brasilia(macro_stamp) if macro_stamp else 'ainda não consultado'}; "
+            "detalhes por fonte aparecerão após a primeira coleta desta sessão."
+        )
+        macro_error = get("macro_last_error")
+        if macro_error:
+            lines.append(f"⚠️ Último detalhe de falha macro persistido: {macro_error}")
     latest_snapshot = score_history(None, 1)
     snapshot_stamp = _format_brasilia(latest_snapshot[0]["ts"]) if latest_snapshot else "nenhum"
     last_cycle_raw = get("last_cycle_at")
