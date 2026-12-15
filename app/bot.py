@@ -20,6 +20,18 @@ async def guard(u):
         return False
     return True
 
+def _momentum_description(momentum):
+    histogram = float(momentum.get("histogram", 0.0))
+    accelerating = bool(momentum.get("accelerating"))
+    if histogram < 0 and accelerating:
+        return "pressão negativa perdendo força (ainda abaixo de zero)"
+    if histogram < 0:
+        return "momentum vendedor (histograma negativo)"
+    if accelerating:
+        return "momentum comprador acelerando"
+    return "momentum positivo, mas sem aceleração"
+
+
 def _timezone():
     return ZoneInfo(__import__("os").getenv("TIMEZONE", "America/Sao_Paulo"))
 
@@ -150,7 +162,7 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
         macd_state = "🟢 positivo" if sig["macd"] > sig["signal"] else "🔴 negativo"
         lines += [
             f"\n🔸 {asset} | Cotação: US$ {sig['close']:,.4f} | Regime: {trend}",
-            f"🎯 Score: {result['score']}/100 | Estratégia dominante: {result['strategy']} | Entrada: {'🟢 elegível' if result['eligible'] and result['score'] >= 75 else '🟡 em observação'}",
+            f"🎯 Score: {result['score']}/100 | Estratégia dominante: {result['strategy']} | Entrada: {'🟢 elegível' if result['eligible'] and result['score'] >= 75 else ('🟠 PRÉ-ENTRADA' if result.get('pre_entry') else '🟡 em observação')}",
             f"15m — RSI: {sig['rsi']:.1f} | EMA9: US$ {sig['ema9']:,.4f} | EMA21: US$ {sig['ema21']:,.4f}",
             f"15m — SMA20: US$ {sig['sma20']:,.4f} | SMA50: US$ {sig['sma50']:,.4f} | MACD: {macd_state}",
             f"15m — ATR: US$ {sig['atr']:,.4f} ({result['atr_pct']:.2f}%) | Volume: {sig['vol_ratio']:.2f}x média",
@@ -224,7 +236,7 @@ async def oportunidades(u, c):
                   "Motivos: " + "; ".join(r["reasons"]),
                   "Scores: " + " | ".join(f"{k} {v:.0f}" for k,v in r["scores"].items()),
                   "Detalhamento: " + " | ".join(f"{name} {value:.0f}" for name,value in r["score_parts"][r["strategy"]].items()),
-                  f"Momentum: {'acelerando' if r['momentum']['accelerating'] else 'sem aceleração'} | aceleração normalizada: {r['momentum']['acceleration']:+.3f} ATR",
+                  f"Momentum: {_momentum_description(r['momentum'])} | aceleração normalizada: {r['momentum']['acceleration']:+.3f} ATR",
                   f"Divergência altista RSI: {'SIM' if r['bullish_divergence'] else 'não detectada'}"]
         if r.get("pre_entry"):
             lines.append("Pré-entrada: " + "; ".join(r["pre_entry_reasons"]))
@@ -239,7 +251,7 @@ async def estrategia(u, c):
         "• Tendência: acompanha alinhamento EMA9/EMA21, preço/SMA20 e MACD.\n"
         "• Rompimento: verifica máxima dos 20 candles anteriores, volume e confirmação de 1h.\n"
         "• Reversão: procura sobrevenda em regime lateral com sinal de recuperação; RSI baixo isolado não compra.\n"
-        "• Momentum: acompanha a aceleração do histograma MACD normalizada pelo ATR.\n"
+        "• Momentum: acompanha a aceleração do histograma MACD normalizada pelo ATR; histograma negativo subindo significa pressão vendedora perdendo força, não momentum comprador confirmado.\n"
         "• Divergência: procura fundos descendentes no preço acompanhados por fundos ascendentes no RSI; é um alerta, não um sinal isolado.\n"
         "• Pré-entrada: identifica scores de 60 a 74 e lista as confirmações pendentes; não autoriza ordem.\n"
         "• Correlação: reduz o risco dimensionado quando uma nova posição tem alta correlação com posições abertas.\n"
@@ -265,15 +277,14 @@ async def diagnostico(u, c):
             ("Confirmação 1h positiva", r["trend_1h"]),
             ("Confirmação 4h positiva", r["trend_4h"]),
             ("RSI abaixo de 75", f["rsi"] < 75),
-            ("Momentum acelerando", r["momentum"]["accelerating"]),
-            ("Divergência altista RSI", r["bullish_divergence"]),
         ]
         lines.append(f"\n{asset} | {r['score']}/100 | {r['regime']} | {r['strategy']}")
         lines.extend(("🟢 " if ok else "🟡 ") + label for label, ok in checks)
         lines.append(f"Volume relativo: {f['vol_ratio']:.2f}x (pontuação ponderada conforme a estratégia)")
         lines.append("Pontuação por fator: " + " | ".join(f"{k} {v}" for k,v in r["score_parts"][r["strategy"]].items()))
         lines.append("Pendências: " + ("; ".join(r["blockers"]) if r["blockers"] else ("score abaixo de 75" if r["score"] < 75 else "nenhuma")))
-        lines.append(f"Momentum: histograma {r['momentum']['histogram']:+.6f} | aceleração {r['momentum']['acceleration']:+.3f} ATR")
+        lines.append(f"Momentum: {_momentum_description(r['momentum'])} | histograma {r['momentum']['histogram']:+.6f} | aceleração {r['momentum']['acceleration']:+.3f} ATR")
+        lines.append("Divergência altista RSI: " + ("DETECTADA" if r["bullish_divergence"] else "não detectada (sem sinal)") )
         lines.append("Pré-entrada: " + ("SIM — " + "; ".join(r["pre_entry_reasons"]) if r["pre_entry"] else "não"))
         lines.append("Decisão: " + ("elegível para avaliação de entrada" if r["eligible"] and r["score"] >= 75 else "aguardar; critérios ainda insuficientes"))
     await u.message.reply_text("\n".join(lines))
@@ -300,7 +311,7 @@ async def desempenho(u, c):
                 lines.append(f"{asset}: aguardando primeiras amostras do ciclo automático.")
         if len(sells) < 10:
             lines.append("Amostra de operações ainda insuficiente para métricas estatísticas confiáveis.")
-        await u.message.reply_text("\\n".join(lines))
+        await u.message.reply_text("\n".join(lines))
     except Exception as exc:
         await u.message.reply_text(f"Não foi possível calcular desempenho: {type(exc).__name__}: {exc}")
 
@@ -311,17 +322,17 @@ async def evolucao(u, c):
     for asset in ("SOL", "HYPE", "BTC"):
         rows = list(reversed(score_history(asset, 8)))
         if not rows:
-            lines.append(f"\\n{asset}: aguardando registros automáticos.")
+            lines.append(f"\n{asset}: aguardando registros automáticos.")
             continue
         scores = [int(row["score"]) for row in rows]
         delta = scores[-1] - scores[0] if len(scores) > 1 else 0
         direction = "↗️" if delta > 0 else ("↘️" if delta < 0 else "➡️")
-        lines.append(f"\\n{asset} {direction} variação {delta:+d} pontos | pico {max(scores)}")
+        lines.append(f"\n{asset} {direction} variação {delta:+d} pontos | pico {max(scores)}")
         lines.append(" → ".join(str(value) for value in scores))
         last = rows[-1]
         lines.append(f"Atual: {last['score']}/100 | {last['strategy']} | {last['regime']} | {'pré-entrada' if last['pre_entry'] else ('elegível' if last['eligible'] else 'observação')}")
-    lines.append("\\nℹ️ Os registros são gravados pelo ciclo automático. Scores são heurísticos, não probabilidades de lucro.")
-    await u.message.reply_text("\\n".join(lines))
+    lines.append("\nℹ️ Os registros são gravados pelo ciclo automático. Scores são heurísticos, não probabilidades de lucro.")
+    await u.message.reply_text("\n".join(lines))
 
 
 async def correlacao(u, c):
@@ -397,22 +408,38 @@ async def retomar(u,c):
     if await guard(u): set_paused(False); await u.message.reply_text("🟢 DomBot retomado. Novas entradas liberadas conforme os critérios da estratégia.")
 
 async def monitor(c):
-    """Executa a gestão de stops a cada 15 minutos, mesmo com novas entradas pausadas."""
-    from .store import get
+    """Executa o ciclo PAPER mesmo sem chat registrado; chat só controla notificações."""
+    from .store import put, score_history
     chat = get("chat_id")
-    if not chat:
-        return
+    started = datetime.now(_timezone()).isoformat()
     try:
         msgs = cycle()
-        # Evita mensagens repetitivas a cada ciclo sem evento operacional.
-        if any(msg.startswith(("COMPRA", "FECHAMENTO")) for msg in msgs):
-            await c.bot.send_message(int(chat), "\n".join(msgs))
+        put("last_cycle_at", started)
+        put("last_cycle_status", "OK")
+        latest = score_history(None, 1)
+        put("last_snapshot_at", str(latest[0]["ts"]) if latest else "")
+        logger.info("Ciclo automático PAPER concluído. Chat registrado: %s", bool(chat))
     except Exception as e:
-        await c.bot.send_message(int(chat), f"Falha no monitoramento PAPER: {type(e).__name__}: {e}")
+        put("last_cycle_at", started)
+        put("last_cycle_status", f"ERRO: {type(e).__name__}: {e}")
+        logger.exception("Falha no ciclo automático PAPER.")
+        if chat:
+            try:
+                await c.bot.send_message(int(chat), f"Falha no monitoramento PAPER: {type(e).__name__}: {e}")
+            except Exception:
+                logger.exception("Falha também ao notificar erro no Telegram.")
+        return
+
+    # Falha de entrega no Telegram não invalida um ciclo de mercado concluído.
+    if chat and any(msg.startswith(("COMPRA", "FECHAMENTO", "REALIZAÇÃO PARCIAL", "TRAILING STOP")) for msg in msgs):
+        try:
+            await c.bot.send_message(int(chat), "\n".join(msgs))
+        except Exception:
+            logger.exception("Ciclo PAPER concluído, mas falhou o envio da notificação Telegram.")
 
 
 async def saude(u, c):
-    """Operational diagnostics: source availability and latest closed candles."""
+    """Diagnóstico operacional, incluindo execução do motor e snapshots."""
     if not await guard(u):
         return
     frames, errors = market_snapshot(interval="15m", limit=3)
@@ -423,11 +450,17 @@ async def saude(u, c):
             lines.append(f"🟢 {asset}: OK | último candle fechado: {stamp.strftime('%d/%m %H:%M UTC')} | US$ {float(frames[asset].iloc[-1].close):,.4f}")
         else:
             lines.append(f"🔴 {asset}: FALHA | {errors.get(asset, 'sem informação')}")
+    latest_snapshot = score_history(None, 1)
+    snapshot_stamp = str(latest_snapshot[0]["ts"]) if latest_snapshot else "nenhum"
+    last_cycle = get("last_cycle_at") or "nenhum ciclo registrado"
+    cycle_status = get("last_cycle_status") or "ainda não executado nesta versão"
     lines += [
         f"📂 Banco SQLite: {__import__('os').getenv('DB_PATH', './data/dombot.sqlite3')}",
         f"🤖 Estado: {'PAUSADO' if paused() else 'ATIVO'} | posições abertas: {len(open_positions())}/{MAX_POS}",
-        f"📨 Chat Telegram registrado: {'sim' if get('chat_id') else 'não'}",
-        "ℹ️ Dados ausentes ou defasados bloqueiam novas entradas; posições com dados válidos continuam sendo monitoradas."
+        f"⚙️ Último ciclo automático: {last_cycle} | resultado: {cycle_status}",
+        f"📈 Último snapshot de score: {snapshot_stamp}",
+        f"📨 Chat Telegram registrado: {'sim' if get('chat_id') else 'não'} | {'notificações habilitadas' if get('chat_id') else 'ciclo continua rodando; notificações desabilitadas'}",
+        "ℹ️ O motor PAPER executa independentemente do registro do chat. O chat é necessário apenas para receber notificações e relatórios agendados."
     ]
     await u.message.reply_text("\n".join(lines))
 

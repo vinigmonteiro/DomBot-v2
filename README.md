@@ -96,3 +96,15 @@ A versão continua PAPER. Pesos são heurísticos e ainda não foram calibrados 
 - `/evolucao` mostra a sequência recente dos scores; `/desempenho` mostra amostras, picos e quantas avaliações chegaram a 60 e 75.
 - Os registros de score começam após o deploy; não são reconstruídos retroativamente. Ainda não existe backtest walk-forward validado.
 - Testes locais: `python -m unittest discover -s tests -v` (18 testes).
+
+
+## Versão 2.3.1 — Correções do ciclo automático e relatórios (PAPER)
+
+- O ciclo automático de 15 minutos agora executa mesmo quando ainda não existe `chat_id` registrado. O registro do chat controla somente notificações e relatórios agendados.
+- O estado operacional registra horário e resultado do último ciclo e o timestamp do snapshot mais recente; `/saude` apresenta esses dados.
+- Falhas de envio no Telegram não são confundidas com falhas do motor PAPER.
+- `/evolucao` e `/desempenho` usam quebras de linha reais.
+- `/relatorio` identifica corretamente scores de pré-entrada (60–74).
+- `/diagnostico` diferencia divergência não detectada de uma confirmação positiva e explica momentum negativo perdendo força.
+- Preservados os parâmetros de risco, ativos, carteira-base e execução exclusivamente PAPER.
+- Testes locais: `python -m unittest discover -s tests -v` (20 testes).

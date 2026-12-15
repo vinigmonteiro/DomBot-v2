@@ -254,3 +254,47 @@ class AdaptiveMonitoringTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TelegramMonitorTests(unittest.IsolatedAsyncioTestCase):
+    def _load_bot_module(self):
+        import importlib, sys, types
+        telegram = types.ModuleType("telegram")
+        telegram.Update = object
+        telegram_ext = types.ModuleType("telegram.ext")
+        telegram_ext.Application = object
+        telegram_ext.CommandHandler = object
+        telegram_ext.ContextTypes = object
+        with patch.dict(sys.modules, {"telegram": telegram, "telegram.ext": telegram_ext}):
+            return importlib.import_module("app.bot")
+
+    async def _run_monitor(self, chat_id, messages):
+        import tempfile
+        from unittest.mock import AsyncMock
+        from app import store
+        bot = self._load_bot_module()
+        tmp = tempfile.TemporaryDirectory()
+        db_patch = patch.object(store, "DB", tmp.name + "/monitor.sqlite3")
+        db_patch.start()
+        store.init()
+        context = type("Context", (), {})()
+        context.bot = type("TelegramBot", (), {"send_message": AsyncMock()})()
+        try:
+            with patch.object(bot, "get", return_value=chat_id), \
+                 patch.object(bot, "cycle", return_value=messages) as cycle_mock:
+                await bot.monitor(context)
+            return context.bot.send_message, cycle_mock
+        finally:
+            db_patch.stop()
+            tmp.cleanup()
+
+    async def test_monitor_runs_cycle_without_registered_chat_and_does_not_send(self):
+        send_message, cycle_mock = await self._run_monitor("", ["Nenhuma operação PAPER."])
+        cycle_mock.assert_called_once_with()
+        send_message.assert_not_awaited()
+
+    async def test_monitor_sends_operational_event_when_chat_is_registered(self):
+        send_message, cycle_mock = await self._run_monitor("12345", ["COMPRA PAPER #1: SOL"])
+        cycle_mock.assert_called_once_with()
+        send_message.assert_awaited_once()
+        self.assertEqual(send_message.await_args.args[0], 12345)
