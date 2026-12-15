@@ -70,8 +70,7 @@ class MacroClassificationTests(unittest.TestCase):
             result = macro._gdelt_request({"query": "test"}, (5, 20), 1)
         self.assertIs(result, fake_response)
         effective = send.call_args.kwargs["timeout"]
-        self.assertEqual(effective.connect_timeout, 5)
-        self.assertEqual(effective.read_timeout, 20)
+        self.assertEqual(effective, (5, 20))
 
     def test_gdelt_exception_redacts_query_string(self):
         import app.macro as macro
@@ -352,7 +351,7 @@ class MacroReliability264Tests(unittest.TestCase):
 
 
 class MacroReliability266Tests(unittest.TestCase):
-    def test_gdelt_transport_uses_explicit_urllib3_timeout_object(self):
+    def test_gdelt_transport_leaves_timeout_conversion_to_requests(self):
         from unittest.mock import patch
         import requests
         import app.macro as macro
@@ -363,9 +362,8 @@ class MacroReliability266Tests(unittest.TestCase):
         with patch.object(HTTPAdapter, "send", return_value=response) as send:
             macro._gdelt_request({"query": "x"}, (5, 20), 1)
         actual = send.call_args.kwargs["timeout"]
-        self.assertEqual(actual.connect_timeout, 5)
-        self.assertEqual(actual.read_timeout, 20)
-        self.assertEqual(macro._gdelt_diagnostics["transport_timeout_seconds"], {"connect": 5, "read": 20})
+        self.assertEqual(actual, (5, 20))
+        self.assertEqual(macro._gdelt_diagnostics["transport_timeout_seconds"], {"connect": 5.0, "read": 20.0})
 
     def test_proxy_diagnostics_never_expose_proxy_credentials(self):
         from unittest.mock import patch
@@ -433,6 +431,8 @@ class MacroReliability267Tests(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["title"], "Missile strike reported near border")
         self.assertEqual(items[0]["severity"], "ALTO")
+        self.assertEqual(macro._gdelt_diagnostics["fallback_filter_counts"]["feed_items"], 4)
+        self.assertEqual(macro._gdelt_diagnostics["fallback_filter_counts"]["selected"], 1)
 
     def test_generic_geopolitical_reference_does_not_raise_fallback_severity(self):
         import app.macro as macro
@@ -443,14 +443,30 @@ class MacroReliability267Tests(unittest.TestCase):
     def test_gdelt_connectivity_probe_reports_stage_results(self):
         from unittest.mock import patch
         import app.macro as macro
-        fake_tls = type("TLS", (), {"version": lambda self: "TLSv1.3", "settimeout": lambda self, x: None,
+        fake_tls = type("TLS", (), {"version": lambda self: "TLSv1.3", "cipher": lambda self: ("TLS_AES_128_GCM_SHA256", "TLSv1.3", 128),
+                                    "settimeout": lambda self, x: None, "do_handshake": lambda self: None,
                                     "sendall": lambda self, data: None,
                                     "recv": lambda self, n: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
                                     "close": lambda self: None})()
-        fake_socket = type("Socket", (), {"close": lambda self: None})()
+        fake_socket = type("Socket", (), {"settimeout": lambda self, x: None, "close": lambda self: None})()
         with patch.object(macro.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]), \
              patch.object(macro.socket, "create_connection", return_value=fake_socket), \
-             patch.object(macro.ssl, "create_default_context", return_value=type("Ctx", (), {"wrap_socket": lambda self, sock, server_hostname: fake_tls})()):
+             patch.object(macro.ssl, "create_default_context", return_value=type("Ctx", (), {"wrap_socket": lambda self, sock, server_hostname, do_handshake_on_connect=False: fake_tls})()):
             result = macro._gdelt_connectivity_probe()
         self.assertEqual(result["overall"], "OK")
+        self.assertEqual(result["stages"]["tls"]["status"], "OK")
         self.assertEqual(result["stages"]["http"]["status_code"], 200)
+
+    def test_tls_handshake_failure_is_not_mislabeled_as_http_failure(self):
+        from unittest.mock import patch
+        import app.macro as macro
+        fake_tls = type("TLS", (), {"settimeout": lambda self, x: None,
+                                    "do_handshake": lambda self: (_ for _ in ()).throw(TimeoutError("handshake timeout")),
+                                    "close": lambda self: None})()
+        fake_socket = type("Socket", (), {"settimeout": lambda self, x: None, "close": lambda self: None})()
+        with patch.object(macro.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]), \
+             patch.object(macro.socket, "create_connection", return_value=fake_socket), \
+             patch.object(macro.ssl, "create_default_context", return_value=type("Ctx", (), {"wrap_socket": lambda self, sock, server_hostname, do_handshake_on_connect=False: fake_tls})()):
+            result = macro._gdelt_connectivity_probe()
+        self.assertEqual(result["stages"]["tls"]["status"], "ERROR")
+        self.assertNotIn("http", result["stages"])

@@ -395,6 +395,7 @@ async def macro(u, c):
               + (" | probe DNS/TCP/TLS/HTTP: " + ", ".join(f"{stage}={detail.get('status')}" + (f"/{detail.get('status_code')}" if detail.get('status_code') is not None else "") for stage, detail in info.get('connectivity_probe', {}).get('stages', {}).items()) if info.get('connectivity_probe') else "")
               + (f" | exceção transporte {info.get('transport_exception_type')}: {info.get('transport_exception')}" if info.get('transport_exception') else "")
               + (f" | cache da última consulta há {info.get('cache_age_seconds')}s" if info.get('cache_age_seconds') is not None else "")
+              + (" | filtro BBC feed/geo/ação/recente/selecionadas " + "/".join(str(info.get('filter_counts', {}).get(k, 0)) for k in ("feed_items", "geopolitical_matches", "action_matches", "recent_matches", "selected")) if info.get('filter_counts') else "")
               for name, info in data.get('source_status', {}).items()],
             "\nFontes: Federal Reserve, BLS, BEA e GDELT (primária); BBC World RSS pode aparecer como fallback de contexto, sem substituir a cobertura primária.",
             "ℹ️ Notícias e indicadores são contexto; não comprovam causalidade nem geram sinais de compra.",
@@ -703,6 +704,9 @@ async def saude(u, c):
                 probe = info["connectivity_probe"]
                 stages = ", ".join(f"{stage}={stage_info.get('status')}" + (f"/{stage_info.get('status_code')}" if stage_info.get("status_code") is not None else "") for stage, stage_info in probe.get("stages", {}).items())
                 detail += f" | probe independente {probe.get('overall', 'INDEFINIDO')}: {stages}"
+            if info.get("filter_counts"):
+                counts = info["filter_counts"]
+                detail += " | filtro BBC feed/geo/ação/recente/selecionadas " + "/".join(str(counts.get(k, 0)) for k in ("feed_items", "geopolitical_matches", "action_matches", "recent_matches", "selected"))
             if info.get("role"):
                 detail += f" | função {info.get('role')}"
             if info.get("transport_exception_type"):
