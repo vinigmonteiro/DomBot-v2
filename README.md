@@ -21,3 +21,10 @@ real execution.
 
 Render: deploy as a Docker Background Worker and mount a persistent disk at `/data`.
 Set `DB_PATH=/data/dombot.sqlite3`.
+
+
+## Market-data provider update
+SOL and BTC candles use Coinbase Exchange public market data (USD pairs) to avoid
+Binance HTTP 451 restrictions affecting some Render hosting regions. HYPE uses
+Hyperliquid's public candle endpoint. No exchange credentials or trading permissions
+are required for these read-only data requests.
