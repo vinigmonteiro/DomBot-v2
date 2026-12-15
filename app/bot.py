@@ -8,7 +8,6 @@ from .store import init,balances,paused,set_paused,history,open_positions,perfor
 from .market import prices
 from .engine import cycle
 from .analysis import inspect
-from .news import headlines,macro
 
 logger = logging.getLogger(__name__)
 
@@ -55,8 +54,8 @@ def _split_telegram(text, limit=3800):
     return chunks
 
 
-def build_report(title="RELATÓRIO DOMBOT"):
-    """Build an expanded PAPER report using only data actually available to this version."""
+def build_report(title="📊 DOMBOT INTELLIGENCE"):
+    """Build a professional, emoji-coded PAPER report. News is intentionally excluded."""
     tz = _timezone()
     now = datetime.now(tz)
     p = prices()
@@ -65,31 +64,44 @@ def build_report(title="RELATÓRIO DOMBOT"):
     realized, unrealized = performance(p)
     positions = list(open_positions())
     rows = history(10)
+    state = "⏸️ PAUSADO" if paused() else "🟢 ATIVO"
+    pnl_total = realized + unrealized
+    pnl_icon = "🟢" if pnl_total >= 0 else "🔴"
     lines = [
-        f"{title} — {now.strftime('%d/%m/%Y %H:%M:%S')} (Brasília)",
-        "MODO: PAPER — nenhuma ordem real é enviada.",
-        "",
-        "1) CARTEIRA E ALOCAÇÃO",
-        portfolio(p, b),
-        f"Patrimônio total: US$ {total:,.2f}",
-        "",
-        "2) RESULTADO DO BOT",
-        f"P&L realizado acumulado: US$ {realized:,.2f}",
-        f"P&L não realizado estimado (líquido de taxas estimadas): US$ {unrealized:,.2f}",
-        f"P&L combinado estimado: US$ {realized + unrealized:,.2f}",
-        f"Taxa simulada por execução: {FEE:.2%}",
-        "",
-        "3) RISCO E ESTADO OPERACIONAL",
-        f"Estado: {'PAUSADO para novas entradas' if paused() else 'ATIVO para novas entradas'}",
-        f"Risco planejado por operação: {RISK:.1%} do patrimônio até o stop (não é o valor investido).",
-        f"Relação risco/retorno mínima configurada: {RR:.2f}:1",
-        f"Posições simultâneas: {len(positions)}/{MAX_POS}",
-        "Limites fixos de concentração por ativo e exposição total: removidos.",
-        "Carteira inicial: patrimônio de referência, sem stops automáticos.",
+        f"{title}",
+        f"🕒 {now.strftime('%d/%m/%Y às %H:%M:%S')} | 🇧🇷 Brasília",
+        "🧪 Ambiente: PAPER — nenhuma ordem real é enviada.",
+        "━━━━━━━━━━━━━━━━━━━━",
+        "💼 1. CARTEIRA E PATRIMÔNIO",
+        f"💰 Patrimônio estimado: US$ {total:,.2f}",
+        f"💵 Caixa disponível: US$ {b['USD']:,.2f} ({(b['USD']/total*100 if total else 0):.1f}%)",
+    ]
+    for asset in ("SOL", "HYPE", "BTC"):
+        value = b[asset] * p[asset]
+        pct = value / total * 100 if total else 0
+        lines.append(f"🪙 {asset}: {b[asset]:.6f} | US$ {value:,.2f} ({pct:.1f}%) | cotação US$ {p[asset]:,.4f}")
+    invested = total - b["USD"]
+    lines += [
+        f"📈 Exposição em ativos: US$ {invested:,.2f} ({(invested/total*100 if total else 0):.1f}%)",
+        "━━━━━━━━━━━━━━━━━━━━",
+        "📊 2. DESEMPENHO DO BOT",
+        f"🟢 P&L realizado: US$ {realized:,.2f}" if realized >= 0 else f"🔴 P&L realizado: US$ {realized:,.2f}",
+        f"🟢 P&L não realizado estimado: US$ {unrealized:,.2f}" if unrealized >= 0 else f"🔴 P&L não realizado estimado: US$ {unrealized:,.2f}",
+        f"{pnl_icon} Resultado combinado estimado: US$ {pnl_total:,.2f}",
+        f"🧾 Taxa simulada por execução: {FEE:.2%}",
+        "━━━━━━━━━━━━━━━━━━━━",
+        "🛡️ 3. RISCO E ESTADO OPERACIONAL",
+        f"🤖 Estado: {state}",
+        f"🎯 Risco planejado por operação: {RISK:.1%} do patrimônio até o stop (não é o valor investido).",
+        f"⚖️ Relação risco/retorno mínima: {RR:.2f}:1",
+        f"📌 Posições simultâneas: {len(positions)}/{MAX_POS}",
+        "♾️ Tetos fixos de concentração por ativo e exposição total: removidos.",
+        "🔒 Carteira inicial: patrimônio de referência, sem stops automáticos.",
+        "━━━━━━━━━━━━━━━━━━━━",
     ]
 
     if positions:
-        lines += ["", "4) POSIÇÕES ABERTAS DO BOT"]
+        lines.append("📂 4. POSIÇÕES ABERTAS PELO BOT")
         total_stop_risk = 0.0
         for pos in positions:
             symbol = pos["symbol"]
@@ -111,64 +123,57 @@ def build_report(title="RELATÓRIO DOMBOT"):
                 age = str(now - opened_dt).split(".")[0]
             except Exception:
                 age = "indisponível"
+            pnl_mark = "🟢" if net_unrealized >= 0 else "🔴"
             lines += [
-                f"#{pos['id']} {symbol} — {qty:.6f} unidades | aberta há {age}",
-                f"Entrada: US$ {entry:,.4f} | preço atual: US$ {mark:,.4f}",
-                f"Stop: US$ {stop:,.4f} | alvo: US$ {target:,.4f}",
-                f"P&L não realizado estimado: US$ {net_unrealized:,.2f}",
-                f"Perda estimada até o stop: US$ {stop_risk:,.2f} | ganho estimado até o alvo: US$ {target_gain:,.2f}",
-                f"Racional de entrada: {pos['rationale']}",
+                f"\n🔹 Operação #{pos['id']} — {symbol} | {qty:.6f} unidades | duração: {age}",
+                f"🎬 Entrada: US$ {entry:,.4f} | 📍 Atual: US$ {mark:,.4f}",
+                f"🛑 Stop-loss: US$ {stop:,.4f} | 🎯 Take-profit: US$ {target:,.4f}",
+                f"{pnl_mark} P&L não realizado estimado: US$ {net_unrealized:,.2f}",
+                f"⚠️ Perda estimada no stop: US$ {stop_risk:,.2f} | 💎 Ganho estimado no alvo: US$ {target_gain:,.2f}",
+                f"🧠 Tese da entrada: {pos['rationale']}",
             ]
-        lines.append(f"Risco financeiro agregado estimado até os stops das posições abertas: US$ {total_stop_risk:,.2f}.")
+        lines.append(f"📉 Risco financeiro agregado estimado até os stops: US$ {total_stop_risk:,.2f}.")
     else:
-        lines += ["", "4) POSIÇÕES ABERTAS DO BOT", "Nenhuma posição aberta pelo robô no momento."]
+        lines += ["📂 4. POSIÇÕES ABERTAS PELO BOT", "ℹ️ Nenhuma posição aberta pelo robô neste momento."]
 
-    lines += ["", "5) LEITURA TÉCNICA — CANDLES DE 15 MINUTOS"]
+    lines += ["━━━━━━━━━━━━━━━━━━━━", "📈 5. ANÁLISE TÉCNICA — CANDLES DE 15 MINUTOS"]
     for asset in ("SOL", "HYPE", "BTC"):
         try:
             sig = inspect(asset)
-            trend = "ALTA" if sig["ema9"] > sig["ema21"] else "BAIXA/NEUTRA"
-            macd_state = "positivo" if sig["macd"] > sig["signal"] else "negativo"
+            bullish = sig["ema9"] > sig["ema21"]
+            trend = "🟢 ALTA" if bullish else "🔴 BAIXA/NEUTRA"
+            macd_up = sig["macd"] > sig["signal"]
+            macd_state = "🟢 positivo" if macd_up else "🔴 negativo"
             filters = {
-                "EMA9>EMA21": sig["ema9"] > sig["ema21"],
-                "preço>SMA20": sig["close"] > sig["sma20"],
-                "MACD>sinal": sig["macd"] > sig["signal"],
-                "RSI 48–68": 48 <= sig["rsi"] <= 68,
-                "volume>=1.10x": sig["vol_ratio"] >= 1.1,
+                "EMA9 acima da EMA21": bullish,
+                "preço acima da SMA20": sig["close"] > sig["sma20"],
+                "MACD acima da linha de sinal": macd_up,
+                "RSI entre 48 e 68": 48 <= sig["rsi"] <= 68,
+                "volume mínimo de 1,10x": sig["vol_ratio"] >= 1.1,
                 "ATR positivo": sig["atr"] > 0,
             }
             failed = [name for name, passed in filters.items() if not passed]
-            filter_text = "todos os filtros técnicos aprovados" if not failed else "filtros pendentes: " + ", ".join(failed)
+            if not failed:
+                filter_text = "🟢 filtros técnicos aprovados"
+            else:
+                filter_text = "🟡 pendências: " + ", ".join(failed)
             if asset in {pos["symbol"] for pos in positions}:
                 filter_text += "; já existe posição do bot neste ativo"
             elif paused():
                 filter_text += "; novas entradas pausadas"
             elif len(positions) >= MAX_POS:
                 filter_text += "; limite de posições simultâneas atingido"
-            lines.append(
-                f"{asset}: preço US$ {sig['close']:,.4f} | tendência EMA9/21: {trend} | "
-                f"RSI(14): {sig['rsi']:.1f} | MACD: {macd_state} | "
-                f"SMA20: US$ {sig['sma20']:,.4f} | SMA50: US$ {sig['sma50']:,.4f} | "
-                f"ATR(14): US$ {sig['atr']:,.4f} | volume: {sig['vol_ratio']:.2f}x média\n"
-                f"  Avaliação dos filtros de entrada: {filter_text}."
-            )
+            lines += [
+                f"\n🔸 {asset} | Cotação: US$ {sig['close']:,.4f} | Tendência: {trend}",
+                f"RSI(14): {sig['rsi']:.1f} | EMA9: US$ {sig['ema9']:,.4f} | EMA21: US$ {sig['ema21']:,.4f}",
+                f"SMA20: US$ {sig['sma20']:,.4f} | SMA50: US$ {sig['sma50']:,.4f}",
+                f"MACD: {macd_state} | ATR(14): US$ {sig['atr']:,.4f} | Volume: {sig['vol_ratio']:.2f}x média",
+                f"🔎 Filtros de entrada: {filter_text}.",
+            ]
         except Exception as exc:
-            lines.append(f"{asset}: análise técnica indisponível ({type(exc).__name__}: {exc}).")
+            lines.append(f"\n🔸 {asset}: 🔴 análise técnica indisponível ({type(exc).__name__}: {exc}).")
 
-    lines += ["", "6) NOTÍCIAS E CONTEXTO MACRO"]
-    try:
-        items = headlines(5)
-        if items:
-            for headline, url in items:
-                lines.append(f"• {headline} — {url}")
-        else:
-            lines.append("Nenhuma manchete elegível retornada pelos feeds RSS configurados.")
-    except Exception as exc:
-        lines.append(f"Consulta de notícias indisponível ({type(exc).__name__}: {exc}).")
-    lines.append("Radar macro configurado: Fed, inflação, emprego, DXY, Treasuries e geopolítica.")
-    lines.append("Nota: esta versão não apresenta séries quantitativas macro em tempo real; não interpretar o radar como leitura atual desses indicadores.")
-
-    lines += ["", "7) ÚLTIMAS MOVIMENTAÇÕES"]
+    lines += ["━━━━━━━━━━━━━━━━━━━━", "🧾 6. HISTÓRICO — ÚLTIMAS MOVIMENTAÇÕES"]
     if rows:
         for row in rows:
             stamp = str(row["ts"])
@@ -176,21 +181,25 @@ def build_report(title="RELATÓRIO DOMBOT"):
                 stamp = datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(tz).strftime("%d/%m %H:%M:%S")
             except Exception:
                 pass
+            side_icon = "🟢" if str(row["side"]).upper() == "BUY" else "🔴"
             lines.append(
-                f"#{row['id']} {stamp} | {row['side']} {float(row['qty']):.6f} {row['symbol']} "
+                f"{side_icon} #{row['id']} | {stamp} | {row['side']} {float(row['qty']):.6f} {row['symbol']} "
                 f"@ US$ {float(row['price']):,.4f} | taxa US$ {float(row['fee']):.4f} | {row['status']}"
             )
             if row["rationale"]:
-                lines.append(f"  Motivo: {row['rationale']}")
+                lines.append(f"   🧠 Motivo: {row['rationale']}")
     else:
-        lines.append("Nenhuma operação registrada até o momento.")
+        lines.append("ℹ️ Nenhuma operação registrada até o momento.")
 
     lines += [
-        "",
-        "8) OBSERVAÇÕES E LIMITAÇÕES",
-        "Preços e indicadores refletem os dados consultados no momento da geração; podem variar entre consultas.",
-        "Stops são verificados pelo ciclo do bot a cada 15 minutos e dependem da disponibilidade da fonte de preços.",
-        "Este relatório é informativo e não garante execução no preço do stop/alvo nem limita perdas em gaps ou falhas de dados.",
+        "━━━━━━━━━━━━━━━━━━━━",
+        "ℹ️ 7. OBSERVAÇÕES",
+        "• Notícias e eventos macroeconômicos são utilizados exclusivamente como contexto interno de análise do bot; não são exibidos neste relatório.",
+        "• Preços e indicadores refletem os dados consultados no momento da geração e podem variar.",
+        "• Stops são verificados pelo ciclo do bot a cada 15 minutos, sujeitos à disponibilidade dos dados.",
+        "• PAPER é simulação: preços, taxas e execuções não garantem resultados equivalentes no mercado real.",
+        "━━━━━━━━━━━━━━━━━━━━",
+        "✅ Fim do relatório | DomBot Intelligence",
     ]
     return "\n".join(lines)
 
@@ -203,50 +212,45 @@ async def start(u,c):
     if not await guard(u): return
     from .store import put
     put("chat_id",u.effective_chat.id)
-    await u.message.reply_text("DomBot Intelligence ativo em PAPER. Nenhuma ordem real é enviada. Use /status.")
+    await u.message.reply_text("🤖 DOMBOT INTELLIGENCE\n🧪 Modo PAPER ativo — nenhuma ordem real é enviada.\nDigite /status para consultar a carteira ou /relatorio para receber o relatório completo.")
 async def status(u,c):
-    if await guard(u): await u.message.reply_text(("PAUSADO\n" if paused() else "ATIVO\n")+portfolio())
+    if await guard(u): await u.message.reply_text(("⏸️ DOMBOT PAUSADO\n" if paused() else "🟢 DOMBOT ATIVO\n")+"\n"+portfolio())
 async def carteira(u,c):
-    if await guard(u): await u.message.reply_text(portfolio())
+    if await guard(u): await u.message.reply_text("💼 CARTEIRA — DOMBOT\n"+portfolio())
 async def mercado(u,c):
     if not await guard(u): return
-    lines=["MERCADO — candles 15m"]
+    lines=["📈 MERCADO — CANDLES DE 15 MINUTOS"]
     for a in ("SOL","HYPE","BTC"):
         try:
-            s=inspect(a); lines.append(f"{a}: ${s['close']:.4f} | RSI {s['rsi']:.1f} | EMA9/21 {'alta' if s['ema9']>s['ema21'] else 'baixa'} | volume {s['vol_ratio']:.2f}x")
+            s=inspect(a); lines.append(f"{'🟢' if s['ema9']>s['ema21'] else '🔴'} {a}: US$ {s['close']:.4f} | RSI {s['rsi']:.1f} | EMA9/21 {'alta' if s['ema9']>s['ema21'] else 'baixa'} | volume {s['vol_ratio']:.2f}x")
         except Exception as e: lines.append(f"{a}: dados indisponíveis ({e})")
     await u.message.reply_text("\n".join(lines))
-async def noticias(u,c):
-    if not await guard(u): return
-    h=headlines(); await u.message.reply_text("\n\n".join(f"• {t}\n{url}" for t,url in h) if h else "Nenhuma manchete relevante localizada.")
-async def macro_cmd(u,c):
-    if await guard(u): await u.message.reply_text(macro())
 async def operacoes(u,c):
     if not await guard(u): return
-    rows=history(); await u.message.reply_text("\n\n".join(f"#{r['id']} {r['side']} {r['qty']:.5f} {r['symbol']} @ ${r['price']:.4f} [{r['status']}]\nRacional: {r['rationale']}" for r in rows) if rows else "Sem operações.")
+    rows=history(); await u.message.reply_text("🧾 HISTÓRICO DE OPERAÇÕES\n\n"+"\n\n".join(f"{'🟢' if r['side']=='BUY' else '🔴'} #{r['id']} {r['side']} {r['qty']:.5f} {r['symbol']} @ US$ {r['price']:.4f} [{r['status']}]\n🧠 Racional: {r['rationale']}" for r in rows) if rows else "🧾 HISTÓRICO DE OPERAÇÕES\nℹ️ Nenhuma operação registrada.")
 async def resultado(u,c):
     if not await guard(u): return
     p = prices()
     realized, unrealized = performance(p)
     await u.message.reply_text(
-        portfolio() + f"\nP&L realizado do bot: US$ {realized:,.2f}"
-        + f"\nP&L não realizado estimado do bot: US$ {unrealized:,.2f}"
-        + "\nRegistros recentes: " + str(len(history(500)))
+        "📊 RESULTADO DO DOMBOT\n" + portfolio() + f"\n{'🟢' if realized >= 0 else '🔴'} P&L realizado: US$ {realized:,.2f}"
+        + f"\n{'🟢' if unrealized >= 0 else '🔴'} P&L não realizado estimado: US$ {unrealized:,.2f}"
+        + "\n🧾 Registros históricos: " + str(len(history(500)))
     )
 async def risco(u,c):
     if not await guard(u): return
     from .config import RISK, MAX_POS, RR
     positions = open_positions()
     await u.message.reply_text(
-        f"Moderado-agressivo | risco planejado máximo {RISK:.1%} por trade | "
-        f"sem teto fixo de exposição por ativo ou total | até {MAX_POS} posições | "
+        f"🛡️ PERFIL DE RISCO — MODERADO-AGRESSIVO\n🎯 Risco planejado máximo: {RISK:.1%} por operação | "
+        f"sem tetos fixos de exposição por ativo ou total | até {MAX_POS} posições | "
         f"RR mínimo {RR:.1f}:1 | spot sem alavancagem; compras limitadas ao caixa disponível.\n"
-        f"Posições do bot abertas: {len(positions)}. Carteira inicial: referência patrimonial, sem stops automáticos."
+        f"\n📌 Posições do bot abertas: {len(positions)}.\n🔒 Carteira inicial: referência patrimonial, sem stops automáticos."
     )
 async def pausar(u,c):
-    if await guard(u): set_paused(True); await u.message.reply_text("Novas entradas pausadas. O monitoramento permanece ativo.")
+    if await guard(u): set_paused(True); await u.message.reply_text("⏸️ Novas entradas pausadas. O monitoramento de stops permanece ativo.")
 async def retomar(u,c):
-    if await guard(u): set_paused(False); await u.message.reply_text("Bot retomado.")
+    if await guard(u): set_paused(False); await u.message.reply_text("🟢 DomBot retomado. Novas entradas liberadas conforme os critérios da estratégia.")
 
 async def monitor(c):
     """Executa a gestão de stops a cada 15 minutos, mesmo com novas entradas pausadas."""
@@ -317,8 +321,8 @@ async def daily(c):
 def build():
     if not TOKEN or not ALLOWED: raise RuntimeError("Configure TELEGRAM_BOT_TOKEN e TELEGRAM_ALLOWED_USER_IDS.")
     init(); app=Application.builder().token(TOKEN).build()
-    handlers={"start":start,"status":status,"carteira":carteira,"mercado":mercado,"noticias":noticias,
-              "macro":macro_cmd,"operacoes":operacoes,"resultado":resultado,"relatorio":relatorio,
+    handlers={"start":start,"status":status,"carteira":carteira,"mercado":mercado,
+              "operacoes":operacoes,"resultado":resultado,"relatorio":relatorio,
               "risco":risco,"pausar":pausar,"retomar":retomar}
     for name,fn in handlers.items(): app.add_handler(CommandHandler(name,fn))
     timezone = ZoneInfo(__import__("os").getenv("TIMEZONE", "America/Sao_Paulo"))

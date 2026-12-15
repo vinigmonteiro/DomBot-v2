@@ -52,4 +52,4 @@ o limite de 7% é por operação, não uma garantia de perda máxima agregada da
 
 ### Relatório completo pelo Telegram
 
-Use `/relatorio` para solicitar imediatamente um relatório com carteira e alocação, P&L do bot, risco e posições abertas, indicadores técnicos e filtros de entrada de SOL/HYPE/BTC, manchetes RSS disponíveis, últimas movimentações e limitações dos dados. O relatório é dividido em mensagens se ultrapassar o limite do Telegram. O envio horário e o fechamento diário usam o mesmo formato expandido.
+Use `/relatorio` para solicitar imediatamente um relatório profissional com carteira e alocação, P&L do bot, risco e posições abertas, indicadores técnicos e filtros de entrada de SOL/HYPE/BTC, últimas movimentações e limitações dos dados. Notícias e contexto macroeconômico são usados apenas na análise interna do motor e não aparecem nos relatórios nem em comandos públicos do Telegram. Alertas RSS com termos de risco severo e relevância para o ativo podem bloquear novas entradas; não geram sinais de compra. O relatório é dividido em mensagens se ultrapassar o limite do Telegram. O envio horário e o fechamento diário usam o mesmo formato expandido.

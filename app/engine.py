@@ -2,6 +2,10 @@ from .config import RISK, MAX_POS, RR
 from .store import balances, equity, open_position, close_position, open_positions, paused
 from .analysis import inspect
 from .market import prices
+from .news import severe_news_alerts
+import logging
+
+logger = logging.getLogger(__name__)
 
 ASSETS = ("SOL", "HYPE", "BTC")
 
@@ -11,6 +15,11 @@ def cycle():
     notes = []
     b = balances()
     eq = equity(p)
+    try:
+        news_alerts = severe_news_alerts()
+    except Exception as exc:
+        news_alerts = {asset: [] for asset in ASSETS}
+        logger.warning("Análise interna de notícias indisponível: %s", exc)
 
     # Gerencia exclusivamente posições abertas pelo bot. A carteira-base não
     # possui registros em positions e, portanto, nunca recebe stop automático.
@@ -38,8 +47,7 @@ def cycle():
     if len(active_positions) >= MAX_POS:
         return notes + ["Limite de posições simultâneas atingido."]
 
-    # Exposição inclui a carteira-base e as posições do bot. Não liquida a base:
-    # apenas impede novas compras que ultrapassem os limites definidos.
+    # A carteira-base compõe o patrimônio, mas não recebe stops automáticos.
     for asset in ASSETS:
         if asset in active_symbols or len(active_positions) >= MAX_POS:
             continue
@@ -47,6 +55,10 @@ def cycle():
             signal = inspect(asset)
         except Exception as exc:
             notes.append(f"{asset}: análise indisponível ({type(exc).__name__}: {exc}).")
+            continue
+
+        if news_alerts.get(asset):
+            logger.warning("Nova entrada em %s bloqueada por alerta de risco em manchete RSS: %s", asset, " | ".join(news_alerts[asset][:3]))
             continue
 
         px = signal["close"]
@@ -86,7 +98,7 @@ def cycle():
             f"{signal['vol_ratio']:.2f}x. Risco planejado máximo de {RISK:.1%} "
             f"do patrimônio até o stop (incluindo taxas estimadas); "
             f"stop ${stop:.6f}, alvo ${target:.6f}, RR mínimo {RR:.2f}:1. "
-            "Limites de exposição calculados sobre a carteira total, sem vender a carteira-base."
+            "Notícias RSS avaliadas internamente como contexto de risco; manchetes severas relevantes podem bloquear novas entradas. Sem venda automática da carteira-base."
         )
         position_id = open_position(asset, qty, px, stop, target, rationale)
         if position_id:
