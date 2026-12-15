@@ -25,7 +25,7 @@ def headlines(limit=10):
     for url in FEEDS:
         try:
             response = requests.get(
-                url, headers={"User-Agent": "DomBot-Intelligence/2.3.2"},
+                url, headers={"User-Agent": "DomBot-Intelligence/2.6.2"},
                 timeout=(3, 5),
             )
             response.raise_for_status()

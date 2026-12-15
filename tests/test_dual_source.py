@@ -69,6 +69,47 @@ class DualSourceTests(unittest.TestCase):
                 market.candles("SOL", "15m", 5)
         self.assertEqual(market.source_health()["SOL_15m"]["status"], "FAIL")
 
+    def test_single_internal_historical_outlier_is_quarantined(self):
+        a, b = self._frame(100), self._frame(100)
+        a["close"] = a["close"].astype(float)
+        a.loc[2, "close"] = 105.111
+        result = market._validate_cross_source(a, b, "SOL", "15m")
+        self.assertEqual(len(result["quarantined_candles"]), 1)
+        self.assertAlmostEqual(result["quarantined_candles"][0]["divergence_pct"], 5.111, places=3)
+        self.assertLessEqual(result["max_divergence_pct"], 1.0)
+
+    def test_multiple_or_adjacent_outliers_still_fail_closed(self):
+        a, b = self._frame(100), self._frame(100)
+        a.loc[2, "close"] = 105
+        a.loc[3, "close"] = 104
+        with self.assertRaisesRegex(RuntimeError, "Divergência entre Hyperliquid e Binance"):
+            market._validate_cross_source(a, b, "SOL", "15m")
+
+    def test_boundary_outlier_is_not_quarantined(self):
+        a, b = self._frame(100), self._frame(100)
+        a.loc[0, "close"] = 105
+        with self.assertRaisesRegex(RuntimeError, "Divergência entre Hyperliquid e Binance"):
+            market._validate_cross_source(a, b, "SOL", "15m")
+
+    def test_candles_removes_quarantined_outlier_from_primary_analysis_frame(self):
+        primary, secondary = self._frame(100), self._frame(100)
+        primary["close"] = primary["close"].astype(float)
+        primary.loc[2, "close"] = 105.111
+        with patch.object(market, "_hyperliquid_candles", return_value=(primary, "SOL/USDC")), \
+             patch.object(market, "_binance_candles", return_value=(secondary, "SOLUSDT")):
+            result = market.candles("SOL", "15m", 5)
+        self.assertEqual(len(result), len(primary) - 1)
+        health = market.source_health()["SOL_15m"]
+        self.assertEqual(health["status"], "OK")
+        self.assertEqual(len(health["quarantined_candles"]), 1)
+
+    def test_quarantine_that_leaves_too_few_common_candles_fails_closed(self):
+        a, b = self._frame(100, periods=3), self._frame(100, periods=3)
+        a["close"] = a["close"].astype(float)
+        a.loc[1, "close"] = 105
+        with self.assertRaisesRegex(RuntimeError, "dados insuficientes após quarentena"):
+            market._validate_cross_source(a, b, "SOL", "15m")
+
 
 if __name__ == "__main__":
     unittest.main()

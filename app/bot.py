@@ -560,7 +560,7 @@ async def monitor(c):
     # Falha de entrega no Telegram não invalida um ciclo de mercado concluído.
     if chat and any(str(msg).startswith(("COMPRA", "FECHAMENTO", "REALIZAÇÃO PARCIAL", "TRAILING STOP")) for msg in msgs):
         try:
-            await c.bot.send_message(chat_id=int(chat), text="\\n".join(msgs))
+            await c.bot.send_message(chat_id=int(chat), text="\n".join(msgs))
         except Exception:
             logger.exception("Ciclo PAPER concluído, mas falhou o envio da notificação Telegram.")
 
@@ -604,12 +604,18 @@ async def saude(u, c):
         for interval in ("15m", "1h"):
             item = health.get(f"{asset}_{interval}", {})
             if item.get("status") == "OK":
-                checks.append(f"{interval}: máx. {item.get('max_divergence_pct', 0):.3f}% | último {item.get('latest_divergence_pct', 0):.3f}%")
+                detail = f"{interval}: máx. {item.get('max_divergence_pct', 0):.3f}% | último {item.get('latest_divergence_pct', 0):.3f}%"
+                quarantined = item.get("quarantined_candles", [])
+                if quarantined:
+                    anomaly = quarantined[0]
+                    detail += (f" | ⚠️ outlier histórico {anomaly['divergence_pct']:.3f}% em "
+                               f"{_format_brasilia(anomaly['time'])}; candle removido da análise")
+                checks.append(detail)
             elif item:
                 checks.append(f"{interval}: FALHA ({item.get('error', 'sem detalhe')})")
         if checks:
             lines.append(f"🔁 {asset} validação cruzada: " + " | ".join(checks))
-    lines.append("ℹ️ Indicadores e volume calculados sobre Hyperliquid; Binance é fonte independente de validação. Divergência acima de 1,00% ou falha de qualquer fonte bloqueia novas entradas.")
+    lines.append("ℹ️ Indicadores e volume calculados sobre Hyperliquid; Binance é fonte independente de validação. Divergência acima de 1,00% bloqueia novas entradas; somente um outlier histórico interno, isolado e com candles vizinhos válidos pode ser colocado em quarentena e removido da série de análise.")
     macro_stamp = get("macro_last_checked_at")
     lines.append(
         f"🌐 Macro/geopolítica: {get('macro_risk_state', 'ainda não consultado')} | "
@@ -714,10 +720,14 @@ async def comandos(u, c):
         ("/retomar", "Retoma a avaliação e permite novas entradas quando os critérios forem atendidos."),
         ("/backtest", "Informa a disponibilidade e as limitações da validação histórica da estratégia."),
     ]
-    text = ["📚 COMANDOS — DOMBOT INTELLIGENCE", "🧪 Ambiente PAPER | comandos restritos a usuários autorizados"]
-    text.extend(f"{command} — {description}" for command, description in entries)
-    text.append("ℹ️ O bot não envia ordens reais, não utiliza alavancagem e não abre posições vendidas.")
-    await send_report_chunks(u.message.reply_text, "\\n".join(text))
+    text = [
+        "📚 COMANDOS — DOMBOT INTELLIGENCE",
+        "🧪 Ambiente PAPER | comandos restritos a usuários autorizados",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+    text.extend(f"{command}\n{description}\n" for command, description in entries)
+    text.extend(["━━━━━━━━━━━━━━━━━━━━", "ℹ️ O bot não envia ordens reais, não utiliza alavancagem e não abre posições vendidas."])
+    await send_report_chunks(u.message.reply_text, "\n".join(text))
 
 
 def build():

@@ -6,6 +6,7 @@ Headlines are context, not causal proof or standalone trade signals.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -13,7 +14,6 @@ from threading import Lock
 from urllib.parse import urlparse
 
 import xml.etree.ElementTree as ET
-from html.parser import HTMLParser
 from email.utils import parsedate_to_datetime
 import requests
 
@@ -22,16 +22,22 @@ log = logging.getLogger(__name__)
 FED_FEED = "https://www.federalreserve.gov/feeds/press_monetary.xml"
 BLS_FEED = "https://www.bls.gov/feed/bls_latest.rss"
 BLS_API = "https://api.bls.gov/publicAPI/v1/timeseries/data/"
-BEA_SCHEDULE = "https://www.bea.gov/news/schedule/full"
+BEA_API = "https://apps.bea.gov/api/data"
+BEA_API_KEY = os.getenv("BEA_API_KEY", "").strip()
 GDELT_API = "https://api.gdeltproject.org/api/v2/doc/doc"
 BLS_SERIES = {
     "LNS14000000": "Taxa de desemprego dos EUA",
     "CES0000000001": "Emprego não agrícola (payroll) dos EUA",
-    "CUUR0000SA0": "CPI — inflação ao consumidor dos EUA",
+    "CUUR0000SA0": "CPI — índice não dessazonalizado",
+    "CUSR0000SA0": "CPI — inflação ao consumidor (dessazonalizado)",
+    "CUSR0000SA0L1E": "Núcleo do CPI — exclui alimentos e energia",
 }
 
 CACHE_SECONDS = 900
 GDELT_CACHE_MAX_AGE_SECONDS = 1800
+GDELT_CONNECT_TIMEOUT_SECONDS = 5
+GDELT_READ_TIMEOUT_SECONDS = 15
+BEA_TIMEOUT = (5, 20)
 _cache = {"at": 0.0, "data": None}
 _gdelt_cache = {"at": 0.0, "items": []}
 _lock = Lock()
@@ -113,7 +119,7 @@ def _item(title, url, source, published_at=None, summary=""):
 
 
 def _read_rss(url, source, timeout=(3, 7)):
-    response = requests.get(url, headers={"User-Agent": "DomBot-Intelligence/2.6.1-paper"}, timeout=timeout)
+    response = requests.get(url, headers={"User-Agent": "DomBot-Intelligence/2.6.2-paper"}, timeout=timeout)
     response.raise_for_status()
     root = ET.fromstring(response.content)
     out = []
@@ -144,77 +150,130 @@ def _read_rss(url, source, timeout=(3, 7)):
     return out
 
 
+def _period_key(point):
+    return (int(point.get("year", 0)), int(str(point.get("period", "M00"))[1:] or 0))
+
+
 def _bls_latest():
-    """Fetch latest public BLS observations (API v1, no registration key)."""
+    """Fetch public BLS observations and calculate CPI monthly/annual changes."""
     year = datetime.now(timezone.utc).year
     payload = {"seriesid": list(BLS_SERIES), "startyear": str(year - 1), "endyear": str(year)}
-    response = requests.post(BLS_API, json=payload, headers={"User-Agent": "DomBot-Intelligence/2.6.1-paper"}, timeout=(3, 8))
+    response = requests.post(BLS_API, json=payload, headers={"User-Agent": "DomBot-Intelligence/2.6.2-paper"}, timeout=(3, 10))
     response.raise_for_status()
     data = response.json()
     if data.get("status") != "REQUEST_SUCCEEDED":
-        raise RuntimeError("BLS API não confirmou REQUEST_SUCCEEDED")
+        raise RuntimeError("BLS API não confirmou REQUEST_SUCCEEDED: " + "; ".join(data.get("message", [])[:2]))
     out = []
     for series in data.get("Results", {}).get("series", []):
         sid = series.get("seriesID")
         points = [p for p in series.get("data", []) if str(p.get("period", "")).startswith("M") and p.get("period") != "M13"]
         if not points:
             continue
-        point = max(points, key=lambda p: (int(p.get("year", 0)), int(str(p.get("period", "M00"))[1:] or 0)))
+        points = sorted(points, key=_period_key)
+        point = points[-1]
         observation = f"{point.get('year')}-{point.get('period')}"
-        title = f"{BLS_SERIES.get(sid, sid)}: {point.get('value')} ({observation})"
+        value = float(point.get("value"))
+        title = f"{BLS_SERIES.get(sid, sid)}: {value:g} ({observation})"
+        summary = "Última observação mensal disponível; o período entre parênteses é o mês observado, não a data de publicação."
+        if sid in ("CUSR0000SA0", "CUSR0000SA0L1E"):
+            lookup = {_period_key(p): float(p.get("value")) for p in points}
+            year_num, month_num = _period_key(point)
+            prior_month = (year_num - 1, 12) if month_num == 1 else (year_num, month_num - 1)
+            prior_year = (year_num - 1, month_num)
+            changes = []
+            if prior_month in lookup and lookup[prior_month]:
+                changes.append(f"mensal {((value / lookup[prior_month]) - 1) * 100:+.2f}%")
+            if prior_year in lookup and lookup[prior_year]:
+                changes.append(f"anual {((value / lookup[prior_year]) - 1) * 100:+.2f}%")
+            if changes:
+                summary += " Variação do índice: " + "; ".join(changes) + "."
+            else:
+                summary += " Variação mensal/anual indisponível por falta de período comparável."
         out.append({"title": title, "url": "https://www.bls.gov/data/" + sid, "source": "BLS API",
                     "category": "DADO ECONÔMICO", "severity": "INFORMATIVO",
-                    "published_at": None,
-                    "event_date": observation, "fetched_at": datetime.now(timezone.utc).isoformat(),
-                    "summary": "Valor da última observação mensal disponível; a data entre parênteses é o período observado, não a data de publicação. Não representa surpresa frente ao consenso."})
+                    "published_at": None, "event_date": observation,
+                    "fetched_at": datetime.now(timezone.utc).isoformat(), "summary": summary})
+    if not out:
+        raise RuntimeError("BLS API não retornou observações mensais utilizáveis.")
     return out
 
 
-class _ScheduleParser(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.links = []
-        self._href = None
-        self._text = []
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "a":
-            self._href = dict(attrs).get("href", "")
-            self._text = []
-
-    def handle_data(self, data):
-        if self._href is not None:
-            self._text.append(data)
-
-    def handle_endtag(self, tag):
-        if tag == "a" and self._href is not None:
-            title = re.sub(r"\s+", " ", " ".join(self._text)).strip()
-            if title:
-                url = self._href if self._href.startswith("http") else "https://www.bea.gov" + self._href
-                self.links.append((title, url))
-            self._href, self._text = None, []
-
-
-def _bea_schedule_items():
-    response = requests.get(BEA_SCHEDULE, headers={"User-Agent": "DomBot-Intelligence/2.6.1-paper"}, timeout=(5, 12))
+def _bea_api_request(dataset_name, table_name, frequency, years):
+    if not BEA_API_KEY:
+        raise RuntimeError("BEA_API_KEY não configurada; a API oficial do BEA exige chave de usuário.")
+    params = {
+        "UserID": BEA_API_KEY, "method": "GetData", "datasetname": dataset_name,
+        "TableName": table_name, "Frequency": frequency,
+        "Year": ",".join(str(y) for y in years), "ResultFormat": "JSON",
+    }
+    response = requests.get(BEA_API, params=params,
+                            headers={"User-Agent": "DomBot-Intelligence/2.6.2-paper"}, timeout=BEA_TIMEOUT)
     response.raise_for_status()
-    parser = _ScheduleParser()
-    parser.feed(response.text)
+    payload = response.json().get("BEAAPI", {})
+    results = payload.get("Results", {})
+    errors = results.get("Error", [])
+    if errors:
+        errors = errors if isinstance(errors, list) else [errors]
+        descriptions = [str(e.get("APIErrorDescription", e)) if isinstance(e, dict) else str(e) for e in errors[:2]]
+        raise RuntimeError("BEA API: " + "; ".join(descriptions))
+    rows = results.get("Data", [])
+    if not isinstance(rows, list) or not rows:
+        raise RuntimeError(f"BEA API não retornou dados para {table_name}.")
+    return rows
+
+
+def _bea_nipa_items():
+    """Fetch actual NIPA observations; no calendar-only item counts as BEA coverage."""
+    current_year = datetime.now(timezone.utc).year
+    years = (current_year - 1, current_year)
+    pce_rows = _bea_api_request("NIUnderlyingDetail", "U20304", "M", years)
+    gdp_rows = _bea_api_request("NIPA", "T10101", "Q", years)
     out = []
-    seen = set()
-    for title, url in parser.links:
-        text = title.lower()
-        if not any(term in text for term in ("personal income and outlays", "gross domestic product", "gdp")):
-            continue
-        if url in seen:
-            continue
-        seen.add(url)
-        out.append({"title": "Calendário BEA: " + title, "url": url, "source": "BEA",
-                    "category": "PCE / PIB — CALENDÁRIO", "severity": "INFORMATIVO",
-                    "published_at": None,
-                    "event_type": "CALENDAR", "fetched_at": datetime.now(timezone.utc).isoformat(),
-                    "summary": "Somente evento do calendário oficial; não é valor observado de PCE/PIB e não informa surpresa frente ao consenso."})
-    return out[:15]
+
+    def emit_latest(rows, line_number, title, url, change_label=None):
+        matches = [r for r in rows if str(r.get("LineNumber", "")).strip() == str(line_number)]
+        matches = [r for r in matches if r.get("DataValue") not in (None, "", "--")]
+        if not matches:
+            raise RuntimeError(f"BEA não retornou linha {line_number} para {title}.")
+        def period_key(row):
+            raw = str(row.get("TimePeriod", ""))
+            nums = re.findall(r"\d+", raw)
+            return tuple(int(n) for n in nums) if nums else (0,)
+        row = max(matches, key=period_key)
+        period = str(row.get("TimePeriod", "desconhecido"))
+        value = float(str(row.get("DataValue", "")).replace(",", ""))
+        label = f"{title}: {value:.2f}% ({period})" if change_label else f"{title}: {value:.3f} ({period})"
+        summary = f"Observação efetiva publicada pelo BEA. Período observado: {period}; não representa surpresa frente ao consenso."
+        if not change_label and "M" in period:
+            match = re.match(r"^(\d{4})M(\d{1,2})$", period)
+            if match:
+                year_num, month_num = int(match.group(1)), int(match.group(2))
+                history = {}
+                for candidate in matches:
+                    candidate_period = str(candidate.get("TimePeriod", ""))
+                    parsed = re.match(r"^(\d{4})M(\d{1,2})$", candidate_period)
+                    if parsed:
+                        try:
+                            history[(int(parsed.group(1)), int(parsed.group(2)))] = float(str(candidate.get("DataValue", "")).replace(",", ""))
+                        except (TypeError, ValueError):
+                            continue
+                previous_month = (year_num - 1, 12) if month_num == 1 else (year_num, month_num - 1)
+                previous_year = (year_num - 1, month_num)
+                changes = []
+                if previous_month in history and history[previous_month]:
+                    changes.append(f"mensal {(value / history[previous_month] - 1) * 100:+.2f}%")
+                if previous_year in history and history[previous_year]:
+                    changes.append(f"anual {(value / history[previous_year] - 1) * 100:+.2f}%")
+                if changes:
+                    summary += " Variação do índice: " + "; ".join(changes) + "."
+        out.append({"title": label, "url": url, "source": "BEA", "category": "PCE / PIB — DADO OFICIAL",
+                    "severity": "INFORMATIVO", "published_at": None, "event_date": period,
+                    "event_type": "OBSERVATION", "fetched_at": datetime.now(timezone.utc).isoformat(),
+                    "summary": summary})
+    emit_latest(pce_rows, 1, "Índice de preços PCE", "https://apps.bea.gov/iTable/?reqid=19&step=3&isuri=1&nipa_table_list=2013")
+    emit_latest(pce_rows, 25, "Núcleo do PCE (exclui alimentos e energia)", "https://apps.bea.gov/iTable/?reqid=19&step=3&isuri=1&nipa_table_list=2013")
+    emit_latest(gdp_rows, 1, "Variação anualizada do PIB real", "https://apps.bea.gov/iTable/?reqid=19&step=3&isuri=1&nipa_table_list=1", change_label="percent")
+    return out
 
 
 def _gdelt_geopolitics():
@@ -226,7 +285,7 @@ def _gdelt_geopolitics():
     for attempt in range(2):
         try:
             response = requests.get(GDELT_API, params=params,
-                                    headers={"User-Agent": "DomBot-Intelligence/2.6.1-paper"}, timeout=(5, 15))
+                                    headers={"User-Agent": "DomBot-Intelligence/2.6.2-paper"}, timeout=(GDELT_CONNECT_TIMEOUT_SECONDS, GDELT_READ_TIMEOUT_SECONDS))
             response.raise_for_status()
             data = response.json()
             break
@@ -291,10 +350,10 @@ def collect(force=False):
             errors.append(f"BLS API: {type(exc).__name__}: {exc}")
             log.warning("BLS API indisponível: %s", exc)
         try:
-            items.extend(_bea_schedule_items())
+            items.extend(_bea_nipa_items())
         except Exception as exc:
             errors.append(f"BEA: {type(exc).__name__}: {exc}")
-            log.warning("Calendário BEA indisponível: %s", exc)
+            log.warning("Dados NIPA do BEA indisponíveis: %s", exc)
         try:
             gdelt_items = _gdelt_geopolitics()
             items.extend(gdelt_items)

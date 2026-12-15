@@ -13,7 +13,7 @@ import time
 import pandas as pd
 import requests
 
-HEADERS = {"User-Agent": "DomBot-Intelligence/2.6.1-paper", "Content-Type": "application/json"}
+HEADERS = {"User-Agent": "DomBot-Intelligence/2.6.2-paper", "Content-Type": "application/json"}
 HYPERLIQUID_URL = "https://api.hyperliquid.xyz/info"
 BINANCE_DATA_URL = "https://data-api.binance.vision"
 MARKET_PROVIDER = "Hyperliquid Spot + Binance Spot (validação cruzada)"
@@ -31,6 +31,7 @@ SPOT_META_TTL_SECONDS = 6 * 60 * 60
 BINANCE_INFO_TTL_SECONDS = 6 * 60 * 60
 MAX_CROSS_SOURCE_DIVERGENCE_PCT = 1.0
 MIN_COMMON_CANDLES = 3
+ISOLATED_OUTLIER_NEIGHBOR_TOLERANCE_PCT = 1.0
 _spot_market_cache = {}
 _spot_meta_loaded_at = 0.0
 _binance_market_cache = {}
@@ -208,31 +209,62 @@ def _binance_candles(asset, interval, limit):
 
 
 def _validate_cross_source(primary, secondary, asset, interval):
+    """Validate synchronized closes and quarantine only a single isolated historical outlier.
+
+    A candle is quarantined only when it is internal to the common series, is the sole
+    candle above the 1% threshold, and both immediately adjacent common candles agree
+    within 1%. Boundary, repeated, or clustered divergences still fail closed.
+    """
     left = primary[["time", "close"]].rename(columns={"close": "hl_close"})
     right = secondary[["time", "close"]].rename(columns={"close": "bn_close"})
-    common = left.merge(right, on="time", how="inner")
+    common = left.merge(right, on="time", how="inner").sort_values("time").reset_index(drop=True)
     if len(common) < MIN_COMMON_CANDLES:
         raise RuntimeError(f"Validação cruzada {asset} {interval}: apenas {len(common)} candles sincronizados; mínimo {MIN_COMMON_CANDLES}.")
     common["divergence_pct"] = (common["hl_close"] / common["bn_close"] - 1.0).abs() * 100.0
-    worst = common.loc[common["divergence_pct"].idxmax()]
-    max_divergence = float(worst["divergence_pct"])
-    latest = common.iloc[-1]
-    latest_divergence = float(latest["divergence_pct"])
-    if max_divergence > MAX_CROSS_SOURCE_DIVERGENCE_PCT:
-        raise RuntimeError(
-            f"Divergência entre Hyperliquid e Binance em {asset} {interval}: "
-            f"máxima {max_divergence:.3f}% em {worst['time'].isoformat()} "
-            f"(HL {float(worst['hl_close']):.8f}; Binance {float(worst['bn_close']):.8f}); "
-            f"último candle {latest['time'].isoformat()} = {latest_divergence:.3f}% "
-            f"(HL {float(latest['hl_close']):.8f}; Binance {float(latest['bn_close']):.8f}); "
-            f"limite {MAX_CROSS_SOURCE_DIVERGENCE_PCT:.2f}%."
+    outlier_indices = [int(i) for i in common.index[common["divergence_pct"] > MAX_CROSS_SOURCE_DIVERGENCE_PCT]]
+    quarantined = []
+    if outlier_indices:
+        isolated = (
+            len(outlier_indices) == 1
+            and 0 < outlier_indices[0] < len(common) - 1
+            and float(common.iloc[outlier_indices[0] - 1]["divergence_pct"]) <= ISOLATED_OUTLIER_NEIGHBOR_TOLERANCE_PCT
+            and float(common.iloc[outlier_indices[0] + 1]["divergence_pct"]) <= ISOLATED_OUTLIER_NEIGHBOR_TOLERANCE_PCT
         )
+        if not isolated:
+            worst = common.loc[common["divergence_pct"].idxmax()]
+            latest = common.iloc[-1]
+            raise RuntimeError(
+                f"Divergência entre Hyperliquid e Binance em {asset} {interval}: "
+                f"máxima {float(worst['divergence_pct']):.3f}% em {worst['time'].isoformat()} "
+                f"(HL {float(worst['hl_close']):.8f}; Binance {float(worst['bn_close']):.8f}); "
+                f"último candle {latest['time'].isoformat()} = {float(latest['divergence_pct']):.3f}% "
+                f"(HL {float(latest['hl_close']):.8f}; Binance {float(latest['bn_close']):.8f}); "
+                f"limite {MAX_CROSS_SOURCE_DIVERGENCE_PCT:.2f}%."
+            )
+        bad = common.iloc[outlier_indices[0]]
+        quarantined.append({
+            "time": bad["time"].isoformat(),
+            "divergence_pct": float(bad["divergence_pct"]),
+            "hyperliquid_close": float(bad["hl_close"]),
+            "binance_close": float(bad["bn_close"]),
+            "reason": "outlier histórico isolado; candles vizinhos dentro do limite",
+        })
+        common = common.drop(index=outlier_indices).reset_index(drop=True)
+        if len(common) < MIN_COMMON_CANDLES:
+            raise RuntimeError(f"Validação cruzada {asset} {interval}: dados insuficientes após quarentena do candle histórico isolado.")
+    max_row = common.loc[common["divergence_pct"].idxmax()]
+    latest = common.iloc[-1]
     latest_left, latest_right = primary.iloc[-1].time, secondary.iloc[-1].time
     if latest_left != latest_right:
         raise RuntimeError(f"Último candle não sincronizado entre as fontes para {asset} {interval}.")
-    return {"common_candles": len(common), "max_divergence_pct": max_divergence,
-            "latest_divergence_pct": latest_divergence,
-            "hyperliquid_latest": latest_left.isoformat(), "binance_latest": latest_right.isoformat()}
+    return {
+        "common_candles": len(common),
+        "max_divergence_pct": float(max_row["divergence_pct"]),
+        "latest_divergence_pct": float(latest["divergence_pct"]),
+        "hyperliquid_latest": latest_left.isoformat(),
+        "binance_latest": latest_right.isoformat(),
+        "quarantined_candles": quarantined,
+    }
 
 
 def _set_status(asset, interval, status):
@@ -268,6 +300,13 @@ def candles(asset, interval="15m", limit=250):
         "status": "OK", "hyperliquid_pair": hl_pair, "binance_pair": bn_pair,
         **validation,
     })
+    # Remove any explicitly quarantined isolated historical outlier from the primary
+    # analysis series too; never feed a known suspect candle into indicators.
+    quarantined_times = {item["time"] for item in validation.get("quarantined_candles", [])}
+    if quarantined_times:
+        primary = primary.loc[~primary["time"].map(lambda value: value.isoformat()).isin(quarantined_times)].copy()
+        if len(primary) < MIN_COMMON_CANDLES:
+            raise RuntimeError(f"Após quarentena de candle anômalo, dados insuficientes para {asset} {interval}.")
     # Hyperliquid remains the primary indicator/volume series; Binance validates it.
     return primary.tail(limit).reset_index(drop=True)
 

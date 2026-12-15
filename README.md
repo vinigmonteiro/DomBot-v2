@@ -176,3 +176,17 @@ A versão continua PAPER. Pesos são heurísticos e ainda não foram calibrados 
 - Parâmetros de risco, score, RR, limites de posições, carteira-base e modo PAPER foram preservados.
 
 Limitação conhecida: a integração BEA desta versão continua consultando o calendário oficial; não apresenta valores observados de PCE/PIB. Não se deve interpretar itens do calendário como divulgação econômica efetiva.
+
+
+## Versão 2.6.2 — integridade de mercado e inteligência macro
+
+- Validação cruzada mantém o limite estrito de 1,00%. Um único candle histórico discrepante só é colocado em quarentena quando está entre dois candles vizinhos sincronizados e ambos respeitam o limite; candles em sequência, nas bordas ou múltiplos outliers continuam bloqueando o ativo. O candle suspeito é removido também da série primária usada nos indicadores.
+- GDELT usa timeout de leitura explícito de 15 segundos, retry único e cache marcado como desatualizado.
+- BLS calcula variação mensal e anual dos índices CPI total e núcleo, além de manter desemprego e payroll.
+- BEA agora exige `BEA_API_KEY` e consulta observações NIPA efetivas de PCE, núcleo do PCE e PIB; o calendário não é contado como dado econômico. A API do BEA exige chave registrada.
+- `/comandos` usa quebras de linha reais, separa comando e descrição e envia o texto com divisão segura para Telegram.
+- O arquivo SQLite local de desenvolvimento não é distribuído no pacote; mantenha o disco `/data` existente no Render.
+
+Configure `BEA_API_KEY` no ambiente do Render para habilitar a fonte BEA. Sem a chave, a fonte é declarada indisponível e a cobertura macro permanece parcial; o bot não inventa dados.
+
+Cadastre gratuitamente a chave em https://apps.bea.gov/api/signup/ e informe o valor de 36 caracteres em `BEA_API_KEY` nas variáveis de ambiente do Render. O BEA exige chave registrada para consultas de dados via API.
