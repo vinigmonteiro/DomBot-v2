@@ -36,6 +36,30 @@ def _timezone():
     return ZoneInfo(__import__("os").getenv("TIMEZONE", "America/Sao_Paulo"))
 
 
+def _format_brasilia(value, fmt="%d/%m/%Y %H:%M:%S"):
+    """Format an ISO timestamp in the configured local timezone (Brasília by default)."""
+    if not value:
+        return "indisponível"
+    try:
+        stamp = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=ZoneInfo("UTC"))
+        return stamp.astimezone(ZoneInfo("America/Sao_Paulo")).strftime(fmt)
+    except (TypeError, ValueError, OverflowError):
+        return str(value)
+
+
+def _entry_state(result):
+    """Return a transparent state without changing any strategy eligibility rule."""
+    if result.get("eligible") and int(result.get("score", 0)) >= 75:
+        return "🟢 ELEGÍVEL"
+    if int(result.get("score", 0)) >= 75:
+        return "🟠 SCORE ATINGIDO — BLOQUEADO"
+    if result.get("pre_entry"):
+        return "🔵 PRÉ-ENTRADA"
+    return "🟡 EM OBSERVAÇÃO"
+
+
 def portfolio(prices_snapshot=None, balances_snapshot=None):
     p = prices_snapshot if prices_snapshot is not None else prices()
     b = balances_snapshot if balances_snapshot is not None else balances()
@@ -162,7 +186,8 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
         macd_state = "🟢 positivo" if sig["macd"] > sig["signal"] else "🔴 negativo"
         lines += [
             f"\n🔸 {asset} | Cotação: US$ {sig['close']:,.4f} | Regime: {trend}",
-            f"🎯 Score: {result['score']}/100 | Estratégia dominante: {result['strategy']} | Entrada: {'🟢 elegível' if result['eligible'] and result['score'] >= 75 else ('🟠 PRÉ-ENTRADA' if result.get('pre_entry') else '🟡 em observação')}",
+            f"🎯 Score: {result['score']}/100 | Estratégia dominante: {result['strategy']} | Entrada: {_entry_state(result)}",
+            *([f"⛔ Bloqueios: {'; '.join(result.get('blockers', []))}"] if result['score'] >= 75 and not result['eligible'] else []),
             f"15m — RSI: {sig['rsi']:.1f} | EMA9: US$ {sig['ema9']:,.4f} | EMA21: US$ {sig['ema21']:,.4f}",
             f"15m — SMA20: US$ {sig['sma20']:,.4f} | SMA50: US$ {sig['sma50']:,.4f} | MACD: {macd_state}",
             f"15m — ATR: US$ {sig['atr']:,.4f} ({result['atr_pct']:.2f}%) | Volume: {sig['vol_ratio']:.2f}x média",
@@ -227,17 +252,21 @@ async def oportunidades(u, c):
     for asset, r in results.items():
         if "error" in r:
             lines.append(f"\n🔴 {asset}: {r['error']}"); continue
-        state = ("🟢 ELEGÍVEL" if r["eligible"] and r["score"] >= 75
-                 else ("🟠 PRÉ-ENTRADA" if r.get("pre_entry") else "🟡 EM OBSERVAÇÃO"))
+        state = _entry_state(r)
         h4 = "ALTA" if r["trend_4h"] else ("BAIXA" if r["four"]["ema9"] < r["four"]["ema21"] and r["four"]["close"] < r["four"]["sma20"] else "NEUTRA")
-        lines += [f"\n{state} {asset} | Score {r['score']}/100 | faltam {r['score_gap']} pontos | Regime: {r['regime']}",
+        score_gap_label = "mínimo atingido" if r["score"] >= 75 else f"faltam {r['score_gap']} pontos"
+        lines += [f"\n{state} {asset} | Score {r['score']}/100 | {score_gap_label} | Regime: {r['regime']}",
                   f"Estratégia dominante: {r['strategy']} | RSI 15m: {r['fast']['rsi']:.1f} | Volume: {r['fast']['vol_ratio']:.2f}x",
                   f"Timeframes: 1h {'ALTA' if r['trend_1h'] else 'BAIXA/NEUTRA'} | 4h {h4}",
                   "Motivos: " + "; ".join(r["reasons"]),
                   "Scores: " + " | ".join(f"{k} {v:.0f}" for k,v in r["scores"].items()),
                   "Detalhamento: " + " | ".join(f"{name} {value:.0f}" for name,value in r["score_parts"][r["strategy"]].items()),
                   f"Momentum: {_momentum_description(r['momentum'])} | aceleração normalizada: {r['momentum']['acceleration']:+.3f} ATR",
+                  f"MACD: {'acima' if r['fast']['macd'] > r['fast']['signal'] else 'abaixo'} da linha de sinal | histograma: {'positivo' if r['momentum'].get('histogram', 0) > 0 else 'negativo'}",
+                  f"Volume exigido: {'0,75x' if r['strategy'] == 'TENDÊNCIA' else ('1,20x' if r['strategy'] == 'ROMPIMENTO' else 'ponderado; reversão não usa corte fixo de elegibilidade')} | atual: {r['fast']['vol_ratio']:.2f}x",
                   f"Divergência altista RSI: {'SIM' if r['bullish_divergence'] else 'não detectada'}"]
+        if r["score"] >= 75 and not r["eligible"]:
+            lines.append("⛔ BLOQUEIOS DE ENTRADA: " + "; ".join(r.get("blockers", []) or ["condição técnica adicional não satisfeita"]))
         if r.get("pre_entry"):
             lines.append("Pré-entrada: " + "; ".join(r["pre_entry_reasons"]))
     lines.append("\nℹ️ Score é classificação heurística, não probabilidade de lucro. Volume é ponderado por estratégia. Nenhuma ordem real é enviada.")
@@ -280,13 +309,18 @@ async def diagnostico(u, c):
         ]
         lines.append(f"\n{asset} | {r['score']}/100 | {r['regime']} | {r['strategy']}")
         lines.extend(("🟢 " if ok else "🟡 ") + label for label, ok in checks)
-        lines.append(f"Volume relativo: {f['vol_ratio']:.2f}x (pontuação ponderada conforme a estratégia)")
+        lines.append(f"Volume relativo: {f['vol_ratio']:.2f}x | mínimo de elegibilidade: {'0,75x' if r['strategy'] == 'TENDÊNCIA' else ('1,20x' if r['strategy'] == 'ROMPIMENTO' else 'condição técnica de reversão')}")
+        lines.append(f"MACD: {'acima' if f['macd'] > f['signal'] else 'abaixo'} da linha de sinal | histograma: {'positivo' if r['momentum'].get('histogram', 0) > 0 else 'negativo'}")
         lines.append("Pontuação por fator: " + " | ".join(f"{k} {v}" for k,v in r["score_parts"][r["strategy"]].items()))
+        lines.append("Estado da entrada: " + _entry_state(r))
+        if r["score"] >= 75 and not r["eligible"]:
+            lines.append("Bloqueios obrigatórios: " + "; ".join(r.get("blockers", []) or ["condição técnica adicional não satisfeita"]))
         lines.append("Pendências: " + ("; ".join(r["blockers"]) if r["blockers"] else ("score abaixo de 75" if r["score"] < 75 else "nenhuma")))
         lines.append(f"Momentum: {_momentum_description(r['momentum'])} | histograma {r['momentum']['histogram']:+.6f} | aceleração {r['momentum']['acceleration']:+.3f} ATR")
         lines.append("Divergência altista RSI: " + ("DETECTADA" if r["bullish_divergence"] else "não detectada (sem sinal)") )
         lines.append("Pré-entrada: " + ("SIM — " + "; ".join(r["pre_entry_reasons"]) if r["pre_entry"] else "não"))
-        lines.append("Decisão: " + ("elegível para avaliação de entrada" if r["eligible"] and r["score"] >= 75 else "aguardar; critérios ainda insuficientes"))
+        decision = "elegível para avaliação de entrada" if r["eligible"] and r["score"] >= 75 else ("score mínimo atingido, mas entrada bloqueada pelos filtros obrigatórios" if r["score"] >= 75 else "aguardar; score/condições ainda insuficientes")
+        lines.append("Decisão: " + decision)
     await u.message.reply_text("\n".join(lines))
 
 
@@ -488,19 +522,20 @@ async def saude(u, c):
         icon = "🟢" if "FALHA" not in h4_status else "🟠"
         lines.append(
             f"{icon} {asset}: 15m OK | 1h OK | {h4_status} | "
-            f"último candle 15m: {stamp.strftime('%d/%m %H:%M UTC')} | "
+            f"último candle 15m: {_format_brasilia(stamp, '%d/%m %H:%M Brasília')} | "
             f"US$ {float(frames[asset].iloc[-1].close):,.4f}"
         )
     latest_snapshot = score_history(None, 1)
-    snapshot_stamp = str(latest_snapshot[0]["ts"]) if latest_snapshot else "nenhum"
-    last_cycle = get("last_cycle_at") or "nenhum ciclo registrado"
+    snapshot_stamp = _format_brasilia(latest_snapshot[0]["ts"]) if latest_snapshot else "nenhum"
+    last_cycle_raw = get("last_cycle_at")
+    last_cycle = _format_brasilia(last_cycle_raw) if last_cycle_raw else "nenhum ciclo registrado"
     cycle_status = get("last_cycle_status") or "ainda não executado nesta versão"
     lines += [
         f"📂 Banco SQLite: {__import__('os').getenv('DB_PATH', './data/dombot.sqlite3')}",
         f"🤖 Estado: {'PAUSADO' if paused() else 'ATIVO'} | posições abertas: {len(open_positions())}/{MAX_POS}",
-        f"⚙️ Último ciclo automático: {last_cycle} | resultado: {cycle_status}",
+        f"⚙️ Último ciclo automático: {last_cycle} (Brasília) | resultado: {cycle_status}",
         f"⏱️ Duração do último ciclo: {get('last_cycle_duration_seconds') or 'indisponível'}s | snapshots novos: {get('last_cycle_snapshot_count') or '0'}",
-        f"📈 Último snapshot de score: {snapshot_stamp}",
+        f"📈 Último snapshot de score: {snapshot_stamp} (Brasília)",
         f"📨 Chat Telegram registrado: {'sim' if get('chat_id') else 'não'} | {'notificações habilitadas' if get('chat_id') else 'ciclo continua rodando; notificações desabilitadas'}",
         "ℹ️ O motor PAPER executa independentemente do registro do chat. O chat é necessário apenas para receber notificações e relatórios agendados."
     ]
@@ -558,10 +593,41 @@ async def daily(c):
         logger.exception("Falha ao gerar/enviar fechamento diário.")
 
 
+async def comandos(u, c):
+    """Lista os comandos realmente registrados no bot."""
+    if not await guard(u):
+        return
+    entries = [
+        ("/start", "Registra esta conversa para receber notificações e relatórios agendados."),
+        ("/comandos", "Exibe esta lista de comandos e suas descrições."),
+        ("/status", "Mostra se o motor está ativo ou pausado e resume a carteira."),
+        ("/saude", "Verifica fontes de mercado, candles, ciclos automáticos, snapshots e Telegram; horários em Brasília."),
+        ("/carteira", "Mostra patrimônio estimado, caixa e distribuição dos ativos da carteira PAPER."),
+        ("/mercado", "Mostra cotações e indicadores de mercado dos ativos acompanhados."),
+        ("/oportunidades", "Mostra scores, estratégias dominantes, filtros e bloqueios de entrada para SOL, HYPE e BTC."),
+        ("/diagnostico", "Detalha os critérios técnicos aprovados, pendentes e os motivos que impedem uma entrada."),
+        ("/estrategia", "Explica as regras, indicadores e gestão da estratégia adaptativa."),
+        ("/relatorio", "Gera imediatamente o relatório completo de carteira, desempenho, risco e análise técnica."),
+        ("/operacoes", "Lista as operações PAPER registradas no histórico."),
+        ("/resultado", "Mostra P&L realizado e não realizado estimado das posições do bot."),
+        ("/desempenho", "Apresenta métricas de desempenho e estatísticas das avaliações."),
+        ("/evolucao", "Mostra a evolução recente dos scores por ativo."),
+        ("/correlacao", "Calcula a correlação recente entre os retornos de SOL, HYPE e BTC."),
+        ("/risco", "Mostra parâmetros de risco e posições abertas."),
+        ("/pausar", "Pausa novas entradas; o monitoramento de posições continua ativo."),
+        ("/retomar", "Retoma a avaliação e permite novas entradas quando os critérios forem atendidos."),
+        ("/backtest", "Informa a disponibilidade e as limitações da validação histórica da estratégia."),
+    ]
+    text = ["📚 COMANDOS — DOMBOT INTELLIGENCE", "🧪 Ambiente PAPER | comandos restritos a usuários autorizados"]
+    text.extend(f"{command} — {description}" for command, description in entries)
+    text.append("ℹ️ O bot não envia ordens reais, não utiliza alavancagem e não abre posições vendidas.")
+    await send_report_chunks(u.message.reply_text, "\\n".join(text))
+
+
 def build():
     if not TOKEN or not ALLOWED: raise RuntimeError("Configure TELEGRAM_BOT_TOKEN e TELEGRAM_ALLOWED_USER_IDS.")
     init(); app=Application.builder().token(TOKEN).build()
-    handlers={"start":start,"status":status,"carteira":carteira,"mercado":mercado,
+    handlers={"start":start,"comandos":comandos,"status":status,"carteira":carteira,"mercado":mercado,
               "operacoes":operacoes,"resultado":resultado,"relatorio":relatorio,"saude":saude,
               "risco":risco,"pausar":pausar,"retomar":retomar,
               "oportunidades":oportunidades,"estrategia":estrategia,"diagnostico":diagnostico,

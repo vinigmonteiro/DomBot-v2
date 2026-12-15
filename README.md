@@ -119,3 +119,11 @@ A versão continua PAPER. Pesos são heurísticos e ainda não foram calibrados 
 - SQLite configurado com WAL e busy timeout.
 - 24 testes locais aprovados. Consulte `AUDIT_2.3.2.md` e `RELEASE_NOTES_2.3.2.md`.
 - Limitação importante: candles intermediários não são reprocessados após interrupções prolongadas; o projeto permanece PAPER e não está validado para execução real.
+
+
+## Versão 2.3.3 — Diagnóstico e horário de Brasília (PAPER)
+- `/saude` exibe timestamps convertidos para `America/Sao_Paulo`, independentemente do fuso dos agendamentos.
+- `/comandos` lista os comandos registrados com descrição.
+- `/oportunidades`, `/diagnostico` e `/relatorio` diferenciam score atingido de entrada realmente elegível e explicam bloqueios.
+- Os filtros e pesos da estratégia permanecem inalterados.
+- Testes locais: 30 testes aprovados.
