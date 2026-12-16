@@ -607,7 +607,10 @@ async def backtest(u, c):
                     f"P&L/un. ${item['net_pnl_per_unit']:.4f}"
                 )
 
+        portfolio_stats = report.get("_PORTFOLIO", {})
         for asset, modes in report.items():
+            if asset == "_PORTFOLIO":
+                continue
             lines += ["", "━━━━━━━━━━━━━━━━━━━━", f"2. RESULTADOS — {asset}", "━━━━━━━━━━━━━━━━━━━━"]
             for mode, label in (("DAY", "DAY TRADE"), ("SWING", "SWING TRADE")):
                 stats = modes[mode]
@@ -631,6 +634,15 @@ async def backtest(u, c):
                         f"   Excursões médias: MFE {stats['avg_mfe_r']:.2f}R | "
                         f"MAE {stats['avg_mae_r']:.2f}R | stop inicial {stats['avg_stop_distance_atr']:.2f} ATR"
                     )
+                    lines.append(
+                        f"   Tempo médio até MFE/MAE: {stats['avg_bars_to_mfe']:.1f}/{stats['avg_bars_to_mae']:.1f} candles | "
+                        f"captura média do MFE: {stats['avg_profit_capture_pct_of_mfe']:.1f}%"
+                    )
+                    scenarios = stats.get("exit_scenarios", {})
+                    if scenarios:
+                        lines.append("   🧪 Saídas alternativas (contrafactuais, posição integral, stop inicial): " +
+                            " | ".join(f"{k}: P&L/un. ${v['net_pnl_per_unit']:.4f}, PF {pf_text(v['profit_factor'])}"
+                                       for k, v in scenarios.items()))
                     lines.append(
                         f"   Parciais: {stats['partial_trades']} | "
                         f"atualizações trailing: {stats['trailing_updates']}"
@@ -671,7 +683,19 @@ async def backtest(u, c):
         lines += [
             "",
             "━━━━━━━━━━━━━━━━━━━━",
-            "3. MÉTRICAS DE EXCURSÃO E RISCO",
+            "3. SIMULAÇÃO DE CARTEIRA COMPARTILHADA",
+            "━━━━━━━━━━━━━━━━━━━━",
+            f"Patrimônio inicial estimado: ${portfolio_stats.get('starting_equity', 0.0):,.2f}",
+            f"Patrimônio final estimado: ${portfolio_stats.get('ending_equity', 0.0):,.2f}",
+            f"P&L realizado simulado: ${portfolio_stats.get('realized_pnl', 0.0):,.2f} | "
+            f"variação patrimonial: {portfolio_stats.get('return_pct', 0.0):+.2f}%",
+            f"Operações aceitas: {portfolio_stats.get('accepted_trades', 0)} | "
+            f"rejeitadas por caixa/limites: {portfolio_stats.get('rejected_trades', 0)} | "
+            f"abertas no fim: {portfolio_stats.get('open_at_end', 0)}",
+            "⚠️ " + portfolio_stats.get("assumptions", "Premissas indisponíveis."),
+            "",
+            "━━━━━━━━━━━━━━━━━━━━",
+            "4. MÉTRICAS DE EXCURSÃO E RISCO",
             "━━━━━━━━━━━━━━━━━━━━",
             "• MFE/MAE medidos em preço, percentual e múltiplos do risco inicial (R).",
             "• Resultado em R usa P&L líquido por unidade dividido pelo risco inicial por unidade.",
@@ -679,7 +703,7 @@ async def backtest(u, c):
             "• Teste RSI >= 70 é contrafactual e não altera sinais nem operações.",
             "",
             "━━━━━━━━━━━━━━━━━━━━",
-            "4. REGRAS DA SIMULAÇÃO",
+            "5. REGRAS DA SIMULAÇÃO",
             "━━━━━━━━━━━━━━━━━━━━",
             "• Parcial: 35% em +1R; stop no breakeven após parcial.",
             "• Trailing ATR após +1,5R; stop tem prioridade no candle.",
@@ -687,8 +711,10 @@ async def backtest(u, c):
             "",
             "⚠️ Métricas em R são normalizadas por operação, não retorno da carteira.",
             "P&L/unidade permanece informativo e não deve ser comparado diretamente entre ativos.",
-            "Não inclui sizing histórico, caixa compartilhado, concorrência entre ativos "
-            "ou teto agregado de risco. Amostras pequenas não permitem conclusões estatísticas.",
+            "A carteira compartilhada é uma aproximação: sinais de cada ativo/estratégia são gerados "
+            "independentemente; inventário inicial é marcado a mercado e mantido como reserva, "
+            "sem vendas discricionárias simuladas. Sem mark-to-market intraperíodo. "
+            "Amostras pequenas não permitem conclusões estatísticas.",
         ]
         await send_report_chunks(u.message.reply_text, "\n".join(lines))
     except Exception as exc:

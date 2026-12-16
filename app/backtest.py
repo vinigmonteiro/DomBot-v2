@@ -91,14 +91,42 @@ def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0, diagnostics=None
         trailing_updates = 0
         mfe_price = 0.0
         mae_price = 0.0
+        mfe_bars = mae_bars = 0
+        mfe_time = mae_time = None
+        scenario_state = {
+            multiple: {"done": False, "pnl": None, "reason": None, "bars": None}
+            for multiple in (1.0, 1.5, 2.0)
+        }
 
         for j in range(i + 1, len(fast)):
             bar = fast.iloc[j]
             low, high, opn, close = float(bar.low), float(bar.high), float(bar.open), float(bar.close)
             # Excursions are measured from entry using only bars observed while the
             # simulated position is open. They are descriptive, not execution rules.
-            mfe_price = max(mfe_price, high - entry)
-            mae_price = max(mae_price, entry - low)
+            if high - entry > mfe_price:
+                mfe_price = high - entry
+                mfe_bars = j - (i + 1)
+                mfe_time = str(bar.time)
+            if entry - low > mae_price:
+                mae_price = entry - low
+                mae_bars = j - (i + 1)
+                mae_time = str(bar.time)
+
+            # Counterfactual fixed-target exits: initial stop remains active,
+            # stop has priority when both stop and target are touched in one OHLC bar.
+            for multiple, scenario in scenario_state.items():
+                if scenario["done"]:
+                    continue
+                scenario_stop = entry - initial_stop_distance
+                scenario_target = entry + multiple * initial_stop_distance
+                if low <= scenario_stop:
+                    fill = _sell_fill(min(scenario_stop, opn), slip)
+                    scenario["pnl"] = fill * (1 - FEE) - entry * (1 + FEE)
+                    scenario["reason"], scenario["bars"], scenario["done"] = "STOP", j - (i + 1), True
+                elif high >= scenario_target:
+                    fill = _sell_fill(max(scenario_target, opn), slip)
+                    scenario["pnl"] = fill * (1 - FEE) - entry * (1 + FEE)
+                    scenario["reason"], scenario["bars"], scenario["done"] = "TARGET", j - (i + 1), True
 
             # Match engine priority: stop first, then final target, before partial management.
             if low <= stop:
@@ -147,6 +175,11 @@ def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0, diagnostics=None
             if exit_price is None:
                 exit_price = _sell_fill(float(fast.iloc[-1].close), slip)
             realized += remaining * (exit_price * (1 - FEE) - entry * (1 + FEE))
+        for multiple, scenario in scenario_state.items():
+            if not scenario["done"]:
+                fill = _sell_fill(float(fast.iloc[exit_index].close), slip)
+                scenario["pnl"] = fill * (1 - FEE) - entry * (1 + FEE)
+                scenario["reason"], scenario["bars"], scenario["done"] = "END_OF_TRADE_WINDOW", exit_index - (i + 1), True
         pnl = realized
         pnl_pct = pnl / (entry * (1 + FEE)) * 100.0
         trades.append({
@@ -172,6 +205,12 @@ def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0, diagnostics=None
             "mae_pct": mae_price / entry * 100.0 if entry > 0 else float("nan"),
             "mfe_r": mfe_price / risk_unit if risk_unit > 0 else float("nan"),
             "mae_r": mae_price / risk_unit if risk_unit > 0 else float("nan"),
+            "bars_to_mfe": mfe_bars, "bars_to_mae": mae_bars,
+            "time_to_mfe": mfe_time, "time_to_mae": mae_time,
+            "profit_capture_pct_of_mfe": (pnl / mfe_price * 100.0) if mfe_price > 0 else float("nan"),
+            "counterfactual_fixed_targets": {
+                f"{multiple:g}R": scenario_state[multiple] for multiple in scenario_state
+            },
         })
         # One position at a time per asset/strategy; resume after exit.
         i = max(i + 1, exit_index + 1)
@@ -266,9 +305,83 @@ def trade_diagnostics(trades):
     }
 
 
+def _simulate_portfolio(asset_trades, initial_cash=600.0, initial_holdings=None,
+                        initial_prices=None, risk_fraction=0.10, allocation_fraction=0.15,
+                        aggregate_risk_fraction=0.05, max_positions=5):
+    """Chronological shared-cash portfolio replay over independently generated signals.
+
+    Initial inventory is marked to each asset's first available entry price. The
+    simulator uses trade-level entry/exit events and conservative capacity checks.
+    """
+    initial_holdings = initial_holdings or {"SOL": 5.0, "HYPE": 5.0, "BTC": 0.01}
+    prices = {asset: float(price) for asset, price in (initial_prices or {}).items()
+              if float(price) > 0}
+    for asset, trades in asset_trades.items():
+        for trade in trades:
+            if trade.get("entry", 0) > 0:
+                prices.setdefault(asset, float(trade["entry"]))
+    cash = float(initial_cash)
+    inventory_value = sum(float(qty) * prices.get(asset, 0.0)
+                          for asset, qty in initial_holdings.items())
+    starting_equity = cash + inventory_value
+    events = []
+    for asset, trades in asset_trades.items():
+        for index, trade in enumerate(trades):
+            events.append((pd.Timestamp(trade["entry_time"]), 1, asset, index, trade))
+            events.append((pd.Timestamp(trade["exit_time"]), 0, asset, index, trade))
+    events.sort(key=lambda item: (item[0], item[1]))
+    active, accepted = {}, {}
+    realized, rejected = 0.0, 0
+    peak, max_dd = starting_equity, 0.0
+    equity_curve = []
+    for stamp, kind, asset, index, trade in events:
+        key = (asset, index)
+        if kind == 0:
+            position = active.pop(key, None)
+            if position:
+                pnl = float(trade["pnl_per_unit"]) * position["qty"]
+                cash += position["notional"] + pnl
+                realized += pnl
+                equity = cash + sum(p["notional"] for p in active.values()) + inventory_value
+                peak = max(peak, equity)
+                max_dd = max(max_dd, peak - equity)
+                equity_curve.append({"time": str(stamp), "equity": equity})
+            continue
+        if len(active) >= int(max_positions) or asset in {k[0] for k in active}:
+            rejected += 1
+            continue
+        price = float(trade["entry"])
+        risk_unit = float(trade.get("initial_risk_per_unit", 0.0))
+        if price <= 0 or risk_unit <= 0:
+            rejected += 1
+            continue
+        equity = cash + sum(p["notional"] for p in active.values()) + inventory_value
+        open_risk = sum(p["risk_cash"] for p in active.values())
+        risk_budget = max(0.0, equity * aggregate_risk_fraction - open_risk)
+        risk_cash = min(equity * risk_fraction, risk_budget)
+        qty = min(risk_cash / risk_unit, equity * allocation_fraction / price)
+        notional = qty * price
+        if qty <= 0 or notional > cash:
+            rejected += 1
+            continue
+        cash -= notional
+        active[key] = {"qty": qty, "notional": notional,
+                       "risk_cash": qty * risk_unit}
+        accepted[key] = {"asset": asset, "qty": qty, "entry_time": str(stamp),
+                         "notional": notional, "risk_cash": qty * risk_unit}
+    ending_equity = cash + sum(p["notional"] for p in active.values()) + inventory_value
+    return {"starting_equity": starting_equity, "ending_equity": ending_equity,
+            "realized_pnl": realized, "return_pct": ((ending_equity - starting_equity) / starting_equity * 100.0) if starting_equity else 0.0,
+            "max_drawdown_cash": max_dd, "accepted_trades": len(accepted),
+            "rejected_trades": rejected, "open_at_end": len(active),
+            "initial_cash": initial_cash, "initial_holdings": initial_holdings,
+            "assumptions": "Inventário inicial marcado ao primeiro preço de entrada disponível; sem vendas discricionárias da carteira inicial; sem mark-to-market intraperíodo; sinais gerados independentemente por ativo/estratégia."}
+
+
 def walk_forward(frames_15m, frames_1h, frames_4h, frames_1d, slippage_bps=10.0):
     """Run independent DAY and SWING walk-forward simulations for each asset."""
     report = {}
+    portfolio_trades = {}
     for asset in sorted(set(frames_15m) & set(frames_1h) & set(frames_4h) & set(frames_1d)):
         day_diag, swing_diag = {}, {}
         day = _simulate_one(frames_15m[asset], frames_1h[asset], frames_4h[asset],
@@ -276,12 +389,31 @@ def walk_forward(frames_15m, frames_1h, frames_4h, frames_1d, slippage_bps=10.0)
         # SWING uses 4h as decision horizon and 1d as its sole independent confirmation.
         swing = _simulate_one(frames_4h[asset], frames_1d[asset], frames_4h[asset],
                               "SWING", slippage_bps, swing_diag)
+        portfolio_trades[asset] = sorted(day + swing, key=lambda trade: trade["entry_time"])
         report[asset] = {
             "DAY": _metrics(day), "SWING": _metrics(swing),
             "trade_diagnostics": {"DAY": trade_diagnostics(day), "SWING": trade_diagnostics(swing)},
             "diagnostics": {"DAY": day_diag, "SWING": swing_diag},
         }
+    initial_prices = {
+        asset: float(frame.iloc[0].close)
+        for asset, frame in frames_15m.items()
+        if frame is not None and len(frame) and float(frame.iloc[0].close) > 0
+    }
+    report["_PORTFOLIO"] = _simulate_portfolio(portfolio_trades, initial_prices=initial_prices)
     return report
+
+
+def _exit_scenario_summary(trades):
+    summary = {}
+    for multiple in ("1R", "1.5R", "2R"):
+        outcomes = [float(t.get("counterfactual_fixed_targets", {}).get(multiple, {}).get("pnl", 0.0))
+                    for t in trades]
+        wins = sum(x for x in outcomes if x > 0)
+        losses = abs(sum(x for x in outcomes if x < 0))
+        summary[multiple] = {"trades": len(outcomes), "net_pnl_per_unit": sum(outcomes),
+                             "profit_factor": wins / losses if losses else (math.inf if wins else 0.0)}
+    return summary
 
 
 def _metrics(trades):
@@ -308,6 +440,10 @@ def _metrics(trades):
             "avg_mfe_r": (sum(float(t.get("mfe_r", 0.0)) for t in trades) / len(trades)) if trades else 0.0,
             "avg_mae_r": (sum(float(t.get("mae_r", 0.0)) for t in trades) / len(trades)) if trades else 0.0,
             "avg_stop_distance_atr": (sum(float(t.get("stop_distance_atr", 0.0)) for t in trades) / len(trades)) if trades else 0.0,
+            "avg_bars_to_mfe": (sum(int(t.get("bars_to_mfe", 0)) for t in trades) / len(trades)) if trades else 0.0,
+            "avg_bars_to_mae": (sum(int(t.get("bars_to_mae", 0)) for t in trades) / len(trades)) if trades else 0.0,
+            "avg_profit_capture_pct_of_mfe": (sum(float(t.get("profit_capture_pct_of_mfe", 0.0)) for t in trades if math.isfinite(float(t.get("profit_capture_pct_of_mfe", 0.0)))) / max(1, sum(math.isfinite(float(t.get("profit_capture_pct_of_mfe", 0.0))) for t in trades))) if trades else 0.0,
+            "exit_scenarios": _exit_scenario_summary(trades),
             "partial_trades": sum(bool(t.get("partial_taken")) for t in trades),
             "trailing_updates": sum(int(t.get("trailing_updates", 0)) for t in trades),
             "trades_detail": trades}
