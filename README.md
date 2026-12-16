@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.11.5 — Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.11.6 — Swing & Position / PAPER ONLY
 
 ## Escopo operacional
 - **Swing Trade:** decisão em candles fechados de 4h, com confirmação diária (1d).
@@ -14,7 +14,7 @@
 - Quando Hyperliquid falhar, a série Binance validada pela Coinbase pode alimentar a análise; quando Binance falhar, Hyperliquid continua como série de análise, validada pela Coinbase. A contingência e a fonte que falhou são registradas em `/saude`.
 - Coinbase 4h é agregada a partir de quatro candles 1h completos; candles 1m são consultados nativamente; Position semanal continua derivada de candles diários completos.
 
-## Carteira inicial 2.11.0 (mantida na 2.11.5)
+## Carteira inicial 2.11.0 (preservada na 2.11.6)
 - Caixa: **US$ 500,00**.
 - HYPE: **19,08 unidades**, custo médio **US$ 37,89** (custo total US$ 722,9412).
 - SOL: **0**; BTC: **0**.
@@ -57,7 +57,7 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 - O ZIP não inclui banco de dados nem credenciais.
 
 ## Verificação após deploy
-1. `/saude`: confirmar 2.11.5, PAPER, monitor 1m e scanner de oportunidades ativos, seis snapshots por ciclo, Swing + Position e Day Trade desativado.
+1. `/saude`: confirmar 2.11.6, PAPER, monitor 1m e scanner de oportunidades ativos, seis snapshots por ciclo, Swing + Position e Day Trade desativado.
 2. `/mercado`: confirmar horário de leitura recente e preços 1m validados para SOL, HYPE e BTC.
 3. `/carteira`: confirmar US$ 500, 19,08 HYPE, SOL 0 e BTC 0.
 4. `/risco`: confirmar 10%, alocação 15%, risco agregado 5%, até 5 posições e RR 2:1.
@@ -74,3 +74,14 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 - `/diagnostico` apresenta os dois horizontes e identifica corretamente 1m/4h/1d no Swing e 1d/1w no Position; `/relatorio` corrige a rotulagem dos indicadores rápidos.
 - Lotes incompletos não são combinados com snapshots anteriores.
 - Regras de score, elegibilidade, risco, execução e modo PAPER não foram alteradas.
+
+
+## 2.11.6 — diagnóstico de execução e volume independente
+- O scanner de Swing continua usando 1m como alerta de momentum, mas agora grava uma prévia de execução separada em 4h/1d, reproduzindo os timeframes do ciclo que pode abrir posições.
+- `/diagnostico` e `/oportunidades` mostram score e bloqueios do alerta 1m e da prévia 4h/1d, evitando interpretar um score de momentum como autorização de entrada.
+- Coinbase passa a fornecer validação independente de volume para 1m, 4h e 1d. Os ratios são calculados por exchange, em candles sincronizados; volumes brutos nunca são somados.
+- Falha ou divergência de volume Coinbase é somente diagnóstica nesta versão: não reduz score, não libera entrada e não bloqueia uma entrada por si só.
+- A média de referência de volume agora usa os 20 candles anteriores, excluindo o candle avaliado.
+- A seleção interna avalia elegibilidade por estratégia e prefere uma alternativa que realmente cumpra todos os critérios e score mínimo, em vez de selecionar apenas a estratégia de maior score bruto. Os critérios de confirmação de tendência, RSI, volume, score 75 e gestão de risco permanecem.
+- Nenhuma alteração no perfil de risco, limites, estratégia Swing/Position, Day Trade desativado, carteira inicial ou modo PAPER.
+- Migração de banco: nenhuma alteração de esquema necessária.

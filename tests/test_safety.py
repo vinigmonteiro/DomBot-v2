@@ -383,3 +383,17 @@ class CycleHealthTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VolumeBaseline2116Tests(unittest.TestCase):
+    def test_latest_volume_is_compared_to_previous_twenty_not_inclusive_window(self):
+        count = 80
+        close = [100.0 + i * 0.1 for i in range(count)]
+        volume = [100.0] * (count - 1) + [1000.0]
+        frame = pd.DataFrame({
+            "open": close, "high": [v + 1 for v in close],
+            "low": [v - 1 for v in close], "close": close,
+            "volume": volume,
+        })
+        result = analysis.indicators(frame)
+        self.assertAlmostEqual(result["vol_ratio"], 10.0, places=6)
