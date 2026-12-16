@@ -149,24 +149,42 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="DAY"):
     momentum = _momentum_state(frame_15m, atr)
     bullish_divergence = _bullish_rsi_divergence(frame_15m)
 
-    # Trend score: volume contributes progressively; a quiet pullback is not auto-rejected.
-    trend_parts = {
-        'estrutura EMA': 25 if fast['ema9'] > fast['ema21'] else (10 if fast['ema9'] >= fast['ema21'] * 0.999 else 0),
-        'preço/SMA20': 15 if px > fast['sma20'] else (5 if px >= fast['sma20'] * 0.997 else 0),
-        'MACD': 10 if fast['macd'] > fast['signal'] else (4 if fast['macd'] > previous['macd'] else 0),
-        'aceleração momentum': 5 if momentum['accelerating'] else (2 if momentum['acceleration'] > 0 else 0),
-        'RSI': 10 if 50 <= fast['rsi'] <= 68 else (5 if 45 <= fast['rsi'] < 50 else 0),
-        'volume': _volume_points(fast['vol_ratio'], [(1.1, 10), (0.9, 7), (0.75, 4)]),
-        f'confirmação {confirm_fast_label}': 10 if trend_1h else (4 if not bearish_1h else 0),
-        f'confirmação {confirm_slow_label}': 15 if trend_4h else (7 if not bearish_4h else 0),
-    }
+    # Confirmation horizons are independent: DAY = 15m + 1h + 4h;
+    # SWING = 4h decision candles + 1d confirmation. Never score the
+    # 4h decision series again as its own confirmation.
+    if mode == "DAY":
+        trend_parts = {
+            'estrutura EMA': 25 if fast['ema9'] > fast['ema21'] else (10 if fast['ema9'] >= fast['ema21'] * 0.999 else 0),
+            'preço/SMA20': 15 if px > fast['sma20'] else (5 if px >= fast['sma20'] * 0.997 else 0),
+            'MACD': 10 if fast['macd'] > fast['signal'] else (4 if fast['macd'] > previous['macd'] else 0),
+            'aceleração momentum': 5 if momentum['accelerating'] else (2 if momentum['acceleration'] > 0 else 0),
+            'RSI': 10 if 50 <= fast['rsi'] <= 68 else (5 if 45 <= fast['rsi'] < 50 else 0),
+            'volume': _volume_points(fast['vol_ratio'], [(1.1, 10), (0.9, 7), (0.75, 4)]),
+            'confirmação 1h': 10 if trend_1h else (4 if not bearish_1h else 0),
+            'confirmação 4h': 15 if trend_4h else (7 if not bearish_4h else 0),
+        }
+        breakout_confirm = {'confirmação 1h': 15 if trend_1h else 0,
+                            'confirmação 4h': 10 if trend_4h else 0}
+        reversal_confirm = {'confirmação 1h': 5 if not bearish_1h else 0,
+                            'confirmação 4h': 5 if not bearish_4h else 0}
+    else:
+        trend_parts = {
+            'estrutura EMA': 25 if fast['ema9'] > fast['ema21'] else (10 if fast['ema9'] >= fast['ema21'] * 0.999 else 0),
+            'preço/SMA20': 15 if px > fast['sma20'] else (5 if px >= fast['sma20'] * 0.997 else 0),
+            'MACD': 10 if fast['macd'] > fast['signal'] else (4 if fast['macd'] > previous['macd'] else 0),
+            'aceleração momentum': 5 if momentum['accelerating'] else (2 if momentum['acceleration'] > 0 else 0),
+            'RSI': 10 if 50 <= fast['rsi'] <= 68 else (5 if 45 <= fast['rsi'] < 50 else 0),
+            'volume': _volume_points(fast['vol_ratio'], [(1.1, 10), (0.9, 7), (0.75, 4)]),
+            'confirmação 1d': 25 if trend_1h else (10 if not bearish_1h else 0),
+        }
+        breakout_confirm = {'confirmação 1d': 25 if trend_1h else 0}
+        reversal_confirm = {'confirmação 1d': 10 if not bearish_1h else 0}
 
     breakout_parts = {
         'rompimento': 30 if breakout else 0,
         'volume': _volume_points(fast['vol_ratio'], [(1.5, 25), (1.3, 20), (1.1, 12), (0.9, 5)]),
         'MACD': 10 if fast['macd'] > fast['signal'] else 0,
-        f'confirmação {confirm_fast_label}': 15 if trend_1h else 0,
-        f'confirmação {confirm_slow_label}': 10 if trend_4h else 0,
+        **breakout_confirm,
         'RSI': 10 if 52 <= fast['rsi'] <= 72 else (5 if 48 <= fast['rsi'] < 52 else 0),
     }
 
@@ -181,8 +199,7 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="DAY"):
         'aceleração momentum': 5 if momentum['accelerating'] else (2 if momentum['acceleration'] > 0 else 0),
         'divergência altista RSI': 10 if bullish_divergence else 0,
         'volume': _volume_points(fast['vol_ratio'], [(1.1, 10), (0.9, 7), (0.7, 4)]),
-        f'confirmação {confirm_fast_label}': 5 if not bearish_1h else 0,
-        f'confirmação {confirm_slow_label}': 5 if not bearish_4h else 0,
+        **reversal_confirm,
     }
 
     parts = {'TENDÊNCIA': trend_parts, 'ROMPIMENTO': breakout_parts, 'REVERSÃO': reversal_parts}
@@ -195,8 +212,10 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="DAY"):
     blockers = []
     if bearish_1h:
         blockers.append(f'tendência de {confirm_fast_label} contrária')
-    if bearish_4h:
-        blockers.append(f'tendência de {confirm_slow_label} contrária')
+    if mode == "DAY" and bearish_4h:
+        blockers.append("tendência de 4h contrária")
+    if mode == "SWING" and bearish_4h:
+        blockers.append("estrutura decisória de 4h contrária")
     if fast['rsi'] >= 75:
         blockers.append('RSI elevado: risco de entrada esticada')
     if strategy == 'TENDÊNCIA' and fast['vol_ratio'] < 0.75:
@@ -233,13 +252,17 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="DAY"):
             pre_entry_reasons.append('aguardando confirmação de recuperação')
         if not trend_1h:
             pre_entry_reasons.append(f'aguardando confirmação positiva em {confirm_fast_label}')
-        if not trend_4h:
-            pre_entry_reasons.append(f'aguardando confirmação positiva em {confirm_slow_label}')
+        if mode == "DAY" and not trend_4h:
+            pre_entry_reasons.append('aguardando confirmação positiva em 4h')
+        if mode == "SWING" and not trend_4h:
+            pre_entry_reasons.append('aguardando estrutura positiva no timeframe decisório 4h')
         if not pre_entry_reasons:
             pre_entry_reasons.append('score próximo do mínimo; aguardando novo candle fechado')
     reasons = [f"volume {fast['vol_ratio']:.4f}x: {'adequado' if fast['vol_ratio'] >= 0.75 else 'fraco'} para a estratégia"]
     if trend_1h: reasons.append(f'timeframe de {confirm_fast_label} confirma tendência positiva')
-    if trend_4h: reasons.append(f'timeframe de {confirm_slow_label} confirma tendência positiva')
+    if trend_4h:
+        reasons.append('estrutura decisória 4h positiva' if mode == "SWING"
+                       else 'timeframe de 4h confirma tendência positiva')
     if breakout: reasons.append('rompimento da máxima dos 20 candles anteriores')
     reasons.extend(blockers)
 

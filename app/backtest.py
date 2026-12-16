@@ -1,31 +1,59 @@
 """Leakage-aware walk-forward simulator for the adaptive PAPER strategies.
 
-Uses only candles available at each decision timestamp. Entries occur on the next
-bar open; stop wins when stop and target are both touched in one OHLC bar.
-Fees and configurable conservative slippage are charged on both sides.
+The simulator mirrors the PAPER trade-management lifecycle: next-bar entries,
+stop-first OHLC handling, 35% partial at +1R, break-even protection, ATR trailing
+after +1.5R, and mandatory Day Trade liquidation before the Brasília day boundary.
+Results remain per-unit research metrics, not portfolio returns.
 """
 from __future__ import annotations
 
 import math
 import pandas as pd
+from zoneinfo import ZoneInfo
 from .strategy import evaluate
 from .store import FEE
 from .config import RR
 
+BRASILIA = ZoneInfo("America/Sao_Paulo")
 
-def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0):
+
+def _as_utc(value):
+    stamp = pd.Timestamp(value)
+    return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+
+
+def _day_trade_close_due(bar_time):
+    """A 15m candle is actionable at its close; liquidate by 23:45 Brasília."""
+    close_time = _as_utc(bar_time) + pd.Timedelta(minutes=15)
+    local_close = close_time.tz_convert(BRASILIA)
+    return local_close.hour * 60 + local_close.minute >= 23 * 60 + 45
+
+
+def _sell_fill(reference, slippage):
+    return float(reference) * (1.0 - slippage)
+
+
+def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0, diagnostics=None):
     trades = []
     min_bars = 60
+    diagnostics = diagnostics if diagnostics is not None else {}
+    diagnostics.setdefault("evaluation_errors", 0)
+    diagnostics.setdefault("last_evaluation_error", "")
     if fast is None or slow is None or confirm is None:
+        diagnostics["data_unavailable"] = True
         return trades
-    fast = fast.sort_values("time").reset_index(drop=True)
-    slow = slow.sort_values("time").reset_index(drop=True)
-    confirm = confirm.sort_values("time").reset_index(drop=True)
+    fast = fast.sort_values("time").reset_index(drop=True).copy()
+    slow = slow.sort_values("time").reset_index(drop=True).copy()
+    confirm = confirm.sort_values("time").reset_index(drop=True).copy()
+    for frame in (fast, slow, confirm):
+        frame["time"] = pd.to_datetime(frame["time"], utc=True)
     if len(fast) <= min_bars + 1:
+        diagnostics["insufficient_fast_bars"] = len(fast)
         return trades
     i = min_bars
+    slip = max(0.0, float(slippage_bps)) / 10000.0
     while i < len(fast) - 1:
-        signal_time = pd.Timestamp(fast.iloc[i].time)
+        signal_time = fast.iloc[i].time
         slow_cut = slow.loc[slow.time <= signal_time]
         confirm_cut = confirm.loc[confirm.time <= signal_time]
         if len(slow_cut) < min_bars or len(confirm_cut) < min_bars:
@@ -33,44 +61,96 @@ def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0):
             continue
         try:
             result = evaluate("BACKTEST", fast.iloc[:i + 1], slow_cut, confirm_cut, mode=mode)
-        except Exception:
+        except Exception as exc:
+            diagnostics["evaluation_errors"] += 1
+            diagnostics["last_evaluation_error"] = f"{type(exc).__name__}: {exc}"
             i += 1
             continue
         if not result.get("eligible") or int(result.get("score", 0)) < 75:
             i += 1
             continue
+
         entry_bar = fast.iloc[i + 1]
-        raw_entry = float(entry_bar.open)
-        slip = max(0.0, float(slippage_bps)) / 10000.0
-        entry = raw_entry * (1 + slip)
+        entry = float(entry_bar.open) * (1 + slip)
         atr = float(result["fast"]["atr"])
         stop_multiple = 2.0 if mode == "DAY" else 2.8
         stop = entry - stop_multiple * atr
         if stop <= 0 or stop >= entry:
             i += 1
             continue
-        risk_unit = (entry - stop) + (entry + stop) * FEE
-        target = (entry * (1 + FEE) + RR * risk_unit) / (1 - FEE)
+        initial_stop_distance = entry - stop
+        risk_unit = initial_stop_distance
+        target_risk_unit = (entry * (1 + FEE) + RR * (initial_stop_distance + (entry + stop) * FEE)) / (1 - FEE) - entry
+        target = entry + target_risk_unit
+        one_r = max(initial_stop_distance, (target - entry) / RR)
+        partial_taken = False
+        remaining = 1.0
+        realized = 0.0
         exit_price, reason, exit_index = None, "FIM_DA_AMOSTRA", len(fast) - 1
+        partial_exit = None
+        trailing_updates = 0
+
         for j in range(i + 1, len(fast)):
             bar = fast.iloc[j]
-            low, high, opn = float(bar.low), float(bar.high), float(bar.open)
+            low, high, opn, close = float(bar.low), float(bar.high), float(bar.open), float(bar.close)
+
+            # Match engine priority: stop first, then final target, before partial management.
             if low <= stop:
-                exit_price = min(stop, opn) * (1 - slip)
-                reason, exit_index = "STOP", j
+                exit_price = _sell_fill(min(stop, opn), slip)
+                realized += remaining * (exit_price * (1 - FEE) - entry * (1 + FEE))
+                reason, exit_index = ("STOP_BE" if partial_taken and abs(stop-entry) < 1e-10 else "STOP"), j
+                remaining = 0.0
                 break
             if high >= target:
-                exit_price = max(target, opn) * (1 - slip)
+                exit_price = _sell_fill(max(target, opn), slip)
+                realized += remaining * (exit_price * (1 - FEE) - entry * (1 + FEE))
                 reason, exit_index = "TARGET", j
+                remaining = 0.0
                 break
-        if exit_price is None:
-            exit_price = float(fast.iloc[-1].close) * (1 - slip)
-        pnl = (exit_price * (1 - FEE)) - (entry * (1 + FEE))
+
+            if mode == "DAY" and _day_trade_close_due(bar.time):
+                exit_price = _sell_fill(close, slip)
+                realized += remaining * (exit_price * (1 - FEE) - entry * (1 + FEE))
+                reason, exit_index = "DAY_CLOSE_2345_BRT", j
+                remaining = 0.0
+                break
+
+            if not partial_taken and high >= entry + one_r:
+                partial_qty = 0.35
+                partial_fill = _sell_fill(max(entry + one_r, opn), slip)
+                realized += partial_qty * (partial_fill * (1 - FEE) - entry * (1 + FEE))
+                remaining -= partial_qty
+                partial_taken = True
+                partial_exit = partial_fill
+                stop = entry  # protect remaining 65% at break-even after partial
+                continue  # trailing only on a subsequent closed candle, like the engine
+
+            if partial_taken and high >= entry + 1.5 * one_r:
+                try:
+                    from .analysis import indicators
+                    atr_now = float(indicators(fast.iloc[:j + 1])["atr"])
+                    candidate = close - 1.8 * atr_now
+                    if candidate > stop:
+                        stop = candidate
+                        trailing_updates += 1
+                except Exception as exc:
+                    diagnostics["management_errors"] = diagnostics.get("management_errors", 0) + 1
+                    diagnostics["last_management_error"] = f"{type(exc).__name__}: {exc}"
+
+        if remaining > 0:
+            if exit_price is None:
+                exit_price = _sell_fill(float(fast.iloc[-1].close), slip)
+            realized += remaining * (exit_price * (1 - FEE) - entry * (1 + FEE))
+        pnl = realized
         pnl_pct = pnl / (entry * (1 + FEE)) * 100.0
-        trades.append({"entry_time": str(entry_bar.time), "exit_time": str(fast.iloc[exit_index].time),
-                       "entry": entry, "exit": exit_price, "pnl_per_unit": pnl,
-                       "pnl_pct": pnl_pct, "reason": reason, "score": int(result["score"])})
-        # One position at a time per asset/strategy; next decision occurs after exit.
+        trades.append({
+            "entry_time": str(entry_bar.time), "exit_time": str(fast.iloc[exit_index].time),
+            "entry": entry, "exit": exit_price, "pnl_per_unit": pnl,
+            "pnl_pct": pnl_pct, "reason": reason, "score": int(result["score"]),
+            "partial_taken": partial_taken, "partial_exit": partial_exit,
+            "trailing_updates": trailing_updates, "remaining_fraction": remaining,
+        })
+        # One position at a time per asset/strategy; resume after exit.
         i = max(i + 1, exit_index + 1)
     return trades
 
@@ -79,9 +159,16 @@ def walk_forward(frames_15m, frames_1h, frames_4h, frames_1d, slippage_bps=10.0)
     """Run independent DAY and SWING walk-forward simulations for each asset."""
     report = {}
     for asset in sorted(set(frames_15m) & set(frames_1h) & set(frames_4h) & set(frames_1d)):
-        day = _simulate_one(frames_15m[asset], frames_1h[asset], frames_4h[asset], "DAY", slippage_bps)
-        swing = _simulate_one(frames_4h[asset], frames_1d[asset], frames_4h[asset], "SWING", slippage_bps)
-        report[asset] = {"DAY": _metrics(day), "SWING": _metrics(swing)}
+        day_diag, swing_diag = {}, {}
+        day = _simulate_one(frames_15m[asset], frames_1h[asset], frames_4h[asset],
+                            "DAY", slippage_bps, day_diag)
+        # SWING uses 4h as decision horizon and 1d as its sole independent confirmation.
+        swing = _simulate_one(frames_4h[asset], frames_1d[asset], frames_4h[asset],
+                              "SWING", slippage_bps, swing_diag)
+        report[asset] = {
+            "DAY": _metrics(day), "SWING": _metrics(swing),
+            "diagnostics": {"DAY": day_diag, "SWING": swing_diag},
+        }
     return report
 
 
@@ -99,4 +186,6 @@ def _metrics(trades):
             "win_rate_pct": (len(wins) / len(values) * 100.0) if values else 0.0,
             "profit_factor": (gross_win / gross_loss) if gross_loss else (math.inf if gross_win else 0.0),
             "net_pnl_per_unit": sum(values), "max_drawdown_per_unit": max_dd,
+            "partial_trades": sum(bool(t.get("partial_taken")) for t in trades),
+            "trailing_updates": sum(int(t.get("trailing_updates", 0)) for t in trades),
             "trades_detail": trades}

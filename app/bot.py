@@ -564,11 +564,32 @@ async def backtest(u, c):
                 for item in repairs:
                     lines.append(f"  • {item['time']}: HL/Binance {item['hyperliquid_vs_binance_ohlc_pct']:.3f}% | Binance/Coinbase {item['binance_vs_coinbase_ohlc_pct']:.3f}%")
         for asset, modes in report.items():
-            lines.append(f"\n{asset}")
-            for mode, stats in modes.items():
+            lines.append(f"\\n{asset}")
+            for mode in ("DAY", "SWING"):
+                stats = modes[mode]
                 pf = "∞" if stats["profit_factor"] == float("inf") else f"{stats['profit_factor']:.2f}"
-                lines.append(f"{mode}: {stats['trades']} operações | acerto {stats['win_rate_pct']:.1f}% | PF {pf} | P&L/unidade ${stats['net_pnl_per_unit']:.4f} | DD máx./unidade ${stats['max_drawdown_per_unit']:.4f}")
-        lines.append("\n⚠️ Resultados históricos não garantem desempenho futuro. P&L por unidade não é retorno da carteira; não considera sizing histórico nem impacto além do slippage fixo.")
+                lines.append(
+                    f"{mode}: {stats['trades']} operações | acerto {stats['win_rate_pct']:.1f}% | "
+                    f"PF {pf} | P&L/unidade ${stats['net_pnl_per_unit']:.4f} | "
+                    f"DD máx./unidade ${stats['max_drawdown_per_unit']:.4f} | "
+                    f"parciais {stats['partial_trades']} | atualizações trailing {stats['trailing_updates']}"
+                )
+            for mode, diag in modes.get("diagnostics", {}).items():
+                if diag.get("evaluation_errors") or diag.get("management_errors"):
+                    lines.append(
+                        f"DIAGNÓSTICO {mode}: erros de avaliação {diag.get('evaluation_errors', 0)}; "
+                        f"erros de gestão {diag.get('management_errors', 0)}; "
+                        f"último erro: {diag.get('last_evaluation_error') or diag.get('last_management_error', 'não informado')}"
+                    )
+        lines.append(
+            "\\nGESTÃO SIMULADA: entrada no candle seguinte; stop prioritário; parcial 35% em +1R; "
+            "stop no breakeven após parcial; trailing ATR após +1,5R; Day Trade encerrado até 23h45 Brasília."
+        )
+        lines.append(
+            "⚠️ P&L e drawdown são por unidade, não retorno da carteira. Esta execução não simula "
+            "dimensionamento histórico, concorrência entre ativos, caixa compartilhado ou teto agregado "
+            "de risco; não deve ser interpretada como backtest de carteira nem como desempenho futuro."
+        )
         await send_report_chunks(u.message.reply_text, "\n".join(lines))
     except Exception as exc:
         logger.exception("Backtest walk-forward falhou")

@@ -32,7 +32,8 @@ class Hybrid282Tests(unittest.TestCase):
         self.assertIsNotNone(result["trend_daily"])
         parts = result["score_parts"][result["strategy"]]
         self.assertIn("confirmação 1d", parts)
-        self.assertIn("confirmação 4h", parts)
+        self.assertNotIn("confirmação 4h", parts)
+        self.assertIn("estrutura EMA", parts)
 
     def test_eligible_candidate_beats_higher_scoring_blocked_candidate(self):
         blocked = {"score": 94, "eligible": False}
