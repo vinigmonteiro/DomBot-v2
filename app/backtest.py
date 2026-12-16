@@ -89,10 +89,16 @@ def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0, diagnostics=None
         exit_price, reason, exit_index = None, "FIM_DA_AMOSTRA", len(fast) - 1
         partial_exit = None
         trailing_updates = 0
+        mfe_price = 0.0
+        mae_price = 0.0
 
         for j in range(i + 1, len(fast)):
             bar = fast.iloc[j]
             low, high, opn, close = float(bar.low), float(bar.high), float(bar.open), float(bar.close)
+            # Excursions are measured from entry using only bars observed while the
+            # simulated position is open. They are descriptive, not execution rules.
+            mfe_price = max(mfe_price, high - entry)
+            mae_price = max(mae_price, entry - low)
 
             # Match engine priority: stop first, then final target, before partial management.
             if low <= stop:
@@ -157,6 +163,15 @@ def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0, diagnostics=None
             "atr_pct": float(result.get("atr_pct", float("nan"))),
             "volume_ratio": float(result.get("fast", {}).get("vol_ratio", float("nan"))),
             "entry_hour_brt": int(_as_utc(entry_bar.time).tz_convert(BRASILIA).hour),
+            "initial_risk_per_unit": risk_unit,
+            "stop_distance_atr": initial_stop_distance / atr if atr > 0 else float("nan"),
+            "pnl_r": pnl / risk_unit if risk_unit > 0 else float("nan"),
+            "mfe_price": mfe_price,
+            "mae_price": mae_price,
+            "mfe_pct": mfe_price / entry * 100.0 if entry > 0 else float("nan"),
+            "mae_pct": mae_price / entry * 100.0 if entry > 0 else float("nan"),
+            "mfe_r": mfe_price / risk_unit if risk_unit > 0 else float("nan"),
+            "mae_r": mae_price / risk_unit if risk_unit > 0 else float("nan"),
         })
         # One position at a time per asset/strategy; resume after exit.
         i = max(i + 1, exit_index + 1)
@@ -193,8 +208,29 @@ def _group_diagnostics(trades, field, buckets):
     return sorted(result, key=lambda item: item["group"])
 
 
+def _counterfactual_rsi_filter(trades):
+    """Descriptive RSI>=70 exclusion test; never changes the strategy."""
+    kept = [t for t in trades if math.isfinite(float(t.get("rsi", float("nan"))))
+            and float(t.get("rsi", 0)) < 70]
+    excluded = [t for t in trades if math.isfinite(float(t.get("rsi", float("nan"))))
+                and float(t.get("rsi", 0)) >= 70]
+    def summarize(items):
+        pnl = [float(t.get("pnl_per_unit", 0.0)) for t in items]
+        wins = sum(x for x in pnl if x > 0)
+        losses = abs(sum(x for x in pnl if x < 0))
+        return {"trades": len(items), "net_pnl_per_unit": sum(pnl),
+                "profit_factor": wins / losses if losses else (math.inf if wins else 0.0),
+                "avg_r": (sum(float(t.get("pnl_r", 0.0)) for t in items) / len(items)) if items else 0.0}
+    return {"rule": "excluir RSI >= 70 (teste contrafactual, não aplicado)",
+            "retained": summarize(kept), "excluded": summarize(excluded)}
+
+
 def trade_diagnostics(trades):
     """Explain where simulated outcomes cluster; descriptive only, no parameter tuning."""
+    if not trades:
+        return {key: [] for key in ("score", "rsi", "regime", "setup", "exit_reason",
+                                    "atr_pct", "entry_hour_brt", "volume_ratio",
+                                    "stop_distance_atr", "mfe_r", "mae_r", "rsi_penalty_test")}
     return {
         "score": _group_diagnostics(trades, "score", [
             (0, 60, "<60"), (60, 70, "60-69"), (70, 75, "70-74"),
@@ -214,6 +250,19 @@ def trade_diagnostics(trades):
         "volume_ratio": _group_diagnostics(trades, "volume_ratio", [
             (0, 0.75, "<0,75x"), (0.75, 1, "0,75-0,99x"),
             (1, 1.5, "1-1,49x"), (1.5, 3, "1,5-2,99x"), (3, 1000000, "3x+")]),
+        "stop_distance_atr": _group_diagnostics(trades, "stop_distance_atr", [
+            (0, 1.5, "<1,5 ATR"), (1.5, 2.1, "1,5-2,09 ATR"),
+            (2.1, 2.5, "2,1-2,49 ATR"), (2.5, 3.1, "2,5-3,09 ATR"),
+            (3.1, 1000, "3,1 ATR+")]),
+        "mfe_r": _group_diagnostics(trades, "mfe_r", [
+            (0, 0.5, "<0,5R"), (0.5, 1, "0,5-0,99R"),
+            (1, 1.5, "1-1,49R"), (1.5, 2, "1,5-1,99R"), (2, 1000, "2R+")]),
+        "mae_r": _group_diagnostics(trades, "mae_r", [
+            (0, 0.5, "<0,5R"), (0.5, 1, "0,5-0,99R"),
+            (1, 1.5, "1-1,49R"), (1.5, 2, "1,5-1,99R"), (2, 1000, "2R+")]),
+        # Counterfactual only: compare the existing sample with RSI>=70 excluded.
+        # This does not alter evaluate(), entry eligibility, or live PAPER behavior.
+        "rsi_penalty_test": _counterfactual_rsi_filter(trades),
     }
 
 
@@ -241,14 +290,24 @@ def _metrics(trades):
     losses = [x for x in values if x < 0]
     gross_win, gross_loss = sum(wins), abs(sum(losses))
     equity, peak, max_dd = 0.0, 0.0, 0.0
-    for value in values:
+    equity_r, peak_r, max_dd_r = 0.0, 0.0, 0.0
+    r_values = [float(t.get("pnl_r", 0.0)) for t in trades]
+    for value, r_value in zip(values, r_values):
         equity += value
         peak = max(peak, equity)
         max_dd = max(max_dd, peak - equity)
+        equity_r += r_value
+        peak_r = max(peak_r, equity_r)
+        max_dd_r = max(max_dd_r, peak_r - equity_r)
     return {"trades": len(values), "wins": len(wins), "losses": len(losses),
             "win_rate_pct": (len(wins) / len(values) * 100.0) if values else 0.0,
             "profit_factor": (gross_win / gross_loss) if gross_loss else (math.inf if gross_win else 0.0),
             "net_pnl_per_unit": sum(values), "max_drawdown_per_unit": max_dd,
+            "net_r": sum(r_values), "avg_r": (sum(r_values) / len(r_values)) if r_values else 0.0,
+            "max_drawdown_r": max_dd_r,
+            "avg_mfe_r": (sum(float(t.get("mfe_r", 0.0)) for t in trades) / len(trades)) if trades else 0.0,
+            "avg_mae_r": (sum(float(t.get("mae_r", 0.0)) for t in trades) / len(trades)) if trades else 0.0,
+            "avg_stop_distance_atr": (sum(float(t.get("stop_distance_atr", 0.0)) for t in trades) / len(trades)) if trades else 0.0,
             "partial_trades": sum(bool(t.get("partial_taken")) for t in trades),
             "trailing_updates": sum(int(t.get("trailing_updates", 0)) for t in trades),
             "trades_detail": trades}

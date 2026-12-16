@@ -624,6 +624,14 @@ async def backtest(u, c):
                         f"DD máx./unidade: ${stats['max_drawdown_per_unit']:.4f}"
                     )
                     lines.append(
+                        f"   Resultado normalizado: {stats['net_r']:.2f}R | "
+                        f"média {stats['avg_r']:.2f}R/op. | DD máx. {stats['max_drawdown_r']:.2f}R"
+                    )
+                    lines.append(
+                        f"   Excursões médias: MFE {stats['avg_mfe_r']:.2f}R | "
+                        f"MAE {stats['avg_mae_r']:.2f}R | stop inicial {stats['avg_stop_distance_atr']:.2f} ATR"
+                    )
+                    lines.append(
                         f"   Parciais: {stats['partial_trades']} | "
                         f"atualizações trailing: {stats['trailing_updates']}"
                     )
@@ -638,6 +646,20 @@ async def backtest(u, c):
                     append_group_section(lines, "Horário BRT", diagnostics.get("entry_hour_brt", []))
                     append_group_section(lines, "ATR %", diagnostics.get("atr_pct", []))
                     append_group_section(lines, "Volume", diagnostics.get("volume_ratio", []))
+                    append_group_section(lines, "Distância inicial do stop", diagnostics.get("stop_distance_atr", []))
+                    append_group_section(lines, "MFE — excursão favorável", diagnostics.get("mfe_r", []))
+                    append_group_section(lines, "MAE — excursão adversa", diagnostics.get("mae_r", []))
+                    rsi_test = diagnostics.get("rsi_penalty_test", {})
+                    if rsi_test:
+                        kept, excluded = rsi_test.get("retained", {}), rsi_test.get("excluded", {})
+                        lines.append(
+                            "   🧪 TESTE CONTRAFACTUAL RSI >= 70 (não aplicado): "
+                            f"mantidas {kept.get('trades', 0)} op. | "
+                            f"P&L/un. ${kept.get('net_pnl_per_unit', 0.0):.4f} | "
+                            f"PF {pf_text(kept.get('profit_factor', 0.0))} | "
+                            f"excluídas {excluded.get('trades', 0)} op. | "
+                            f"P&L/un. ${excluded.get('net_pnl_per_unit', 0.0):.4f}"
+                        )
                 diag = modes.get("diagnostics", {}).get(mode, {})
                 if diag.get("evaluation_errors") or diag.get("management_errors"):
                     lines.append(
@@ -649,13 +671,22 @@ async def backtest(u, c):
         lines += [
             "",
             "━━━━━━━━━━━━━━━━━━━━",
-            "3. REGRAS DA SIMULAÇÃO",
+            "3. MÉTRICAS DE EXCURSÃO E RISCO",
+            "━━━━━━━━━━━━━━━━━━━━",
+            "• MFE/MAE medidos em preço, percentual e múltiplos do risco inicial (R).",
+            "• Resultado em R usa P&L líquido por unidade dividido pelo risco inicial por unidade.",
+            "• Distância do stop expressa em ATR no momento da entrada.",
+            "• Teste RSI >= 70 é contrafactual e não altera sinais nem operações.",
+            "",
+            "━━━━━━━━━━━━━━━━━━━━",
+            "4. REGRAS DA SIMULAÇÃO",
             "━━━━━━━━━━━━━━━━━━━━",
             "• Parcial: 35% em +1R; stop no breakeven após parcial.",
             "• Trailing ATR após +1,5R; stop tem prioridade no candle.",
             "• Day Trade encerrado até 23h45 (Brasília).",
             "",
-            "⚠️ P&L e drawdown são por unidade, não retorno da carteira.",
+            "⚠️ Métricas em R são normalizadas por operação, não retorno da carteira.",
+            "P&L/unidade permanece informativo e não deve ser comparado diretamente entre ativos.",
             "Não inclui sizing histórico, caixa compartilhado, concorrência entre ativos "
             "ou teto agregado de risco. Amostras pequenas não permitem conclusões estatísticas.",
         ]
