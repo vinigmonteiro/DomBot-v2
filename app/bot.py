@@ -7,8 +7,7 @@ from .config import TOKEN,ALLOWED,DAILY_HOUR,RISK,MAX_POS,RR,MAX_ALLOCATION
 from .store import (init,balances,paused,set_paused,history,open_positions,performance,
                     equity,FEE,get,score_history,score_statistics,opportunity_status,opportunity_events,strategy_performance,wallet_liquidation_summary,wallet_realized_pnl_summary)
 from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map, binance_market_map, source_health, COINBASE_PRODUCTS
-from .engine import cycle
-from .analysis import inspect
+from .engine import cycle, minute_monitor
 from .strategy import evaluate, resample_4h, resample_1w, select_strategy_candidate
 from .version import APP_VERSION, BUILD_COMMIT, PROCESS_ID
 
@@ -762,11 +761,31 @@ async def carteira(u,c):
     if await guard(u): await u.message.reply_text("💼 CARTEIRA — DOMBOT\n"+portfolio())
 async def mercado(u,c):
     if not await guard(u): return
-    lines=["📈 MERCADO — CANDLES DE 4 HORAS (SWING)"]
-    for a in ("SOL","HYPE","BTC"):
+    import json
+    from .store import get
+    lines = ["📈 MERCADO — ÚLTIMA LEITURA VALIDADA (INTERVALO DE 1 MINUTO)"]
+    last_read = get("minute_monitor_last_at", "")
+    lines.append(f"🕒 Última consulta do monitor: {_format_brasilia(last_read)}" if last_read else "🕒 Monitor de 1 minuto ainda não realizou a primeira leitura.")
+    for asset in ("SOL", "HYPE", "BTC"):
         try:
-            s=inspect(a); lines.append(f"{'🟢' if s['ema9']>s['ema21'] else '🔴'} {a}: US$ {s['close']:.4f} | RSI {s['rsi']:.1f} | EMA9/21 {'alta' if s['ema9']>s['ema21'] else 'baixa'} | volume {s['vol_ratio']:.4f}x")
-        except Exception as e: lines.append(f"{a}: dados indisponíveis ({e})")
+            data = json.loads(get(f"minute_market_{asset}", "{}"))
+            if data.get("status") == "FAIL" or not data.get("price"):
+                lines.append(f"🔴 {asset}: leitura indisponível — {data.get('error', 'aguardando próxima consulta')}.")
+                continue
+            change = float(data.get("change_1m_pct", 0.0))
+            icon = "🟢" if change > 0 else ("🔴" if change < 0 else "⚪")
+            source = f"{data.get('analysis_source', 'fonte?')} + {data.get('validation_source', 'validação?')}"
+            if data.get("failed_source"):
+                source += f" | contingência: {data.get('fallback_source') or 'não informada'} (falha {data.get('failed_source')})"
+            lines.append(
+                f"{icon} {asset}: US$ {float(data['price']):,.6f} | variação 1m {change:+.3f}%\n"
+                f"   Máx./mín. candle: US$ {float(data.get('high', data['price'])):,.6f} / US$ {float(data.get('low', data['price'])):,.6f}\n"
+                f"   Candle fechado: {_format_brasilia(data.get('candle_at'))} | leitura: {_format_brasilia(data.get('read_at'))}\n"
+                f"   Fontes: {source} | status: {data.get('status', 'OK')}"
+            )
+        except Exception as exc:
+            lines.append(f"🔴 {asset}: leitura indisponível ({type(exc).__name__}: {exc}).")
+    lines.append("ℹ️ Preços baseados no último candle de 1 minuto fechado e validado. Estratégias e novas entradas continuam condicionadas aos candles Swing/Position fechados; PAPER somente.")
     await u.message.reply_text("\n".join(lines))
 async def operacoes(u,c):
     if not await guard(u): return
@@ -904,7 +923,7 @@ async def saude(u, c):
     health = source_health()
     for asset in ("SOL", "HYPE", "BTC"):
         checks = []
-        for interval in ("4h", "1d"):
+        for interval in ("1m", "4h", "1d"):
             item = health.get(f"{asset}_{interval}", {})
             if item.get("status") in {"OK", "OK_WITH_FALLBACK"}:
                 source_label = (f" | contingência: {item.get('analysis_source')} + {item.get('validation_source')} "
@@ -989,6 +1008,8 @@ async def saude(u, c):
             lines.append(f"⚠️ Último detalhe de falha macro persistido: {macro_error}")
     latest_snapshot = score_history(None, 1)
     snapshot_stamp = _format_brasilia(latest_snapshot[0]["ts"]) if latest_snapshot else "nenhum"
+    minute_stamp = get("minute_monitor_last_at")
+    minute_errors = get("minute_monitor_errors")
     last_cycle_raw = get("last_cycle_at")
     last_cycle = _format_brasilia(last_cycle_raw) if last_cycle_raw else "nenhum ciclo registrado"
     cycle_status = get("last_cycle_status") or "ainda não executado nesta versão"
@@ -998,6 +1019,8 @@ async def saude(u, c):
         f"⚙️ Último ciclo automático: {last_cycle} (Brasília) | resultado: {cycle_status}",
         f"⏱️ Duração do último ciclo: {get('last_cycle_duration_seconds') or 'indisponível'}s | snapshots novos: {get('last_cycle_snapshot_count') or '0'}",
         f"📈 Último snapshot de score: {snapshot_stamp} (Brasília)",
+        f"⏱️ Monitor 1m de preços/stops: {_format_brasilia(minute_stamp) if minute_stamp else 'ainda não executado'} | status: {get('minute_monitor_status', 'PENDENTE')}",
+        *( [f"⚠️ Falhas recentes no monitor 1m: {minute_errors}"] if minute_errors else [] ),
         f"📨 Chat Telegram registrado: {'sim' if get('chat_id') else 'não'} | {'notificações habilitadas' if get('chat_id') else 'ciclo continua rodando; notificações desabilitadas'}",
         "ℹ️ O motor PAPER executa independentemente do registro do chat. O chat é necessário apenas para receber notificações e relatórios agendados."
     ]
@@ -1020,6 +1043,22 @@ async def relatorio(u, c):
     except Exception as e:
         logger.exception("Falha ao gerar/enviar relatório sob demanda.")
         await u.message.reply_text(f"Não foi possível gerar o relatório: {type(e).__name__}: {e}")
+
+
+async def minute_market_monitor(c):
+    """Refresh 1m validated quotes and monitor open PAPER stops/targets."""
+    try:
+        notes = minute_monitor()
+        events = [note for note in notes if note.startswith(("FECHAMENTO PAPER", "REALIZAÇÃO PARCIAL PAPER"))]
+        if events:
+            from .store import get
+            chat = get("chat_id")
+            if chat:
+                await c.bot.send_message(chat_id=int(chat), text="\n".join(events))
+        if notes and len(events) != len(notes):
+            logger.info("Monitor 1m: %s", " | ".join(note for note in notes if note not in events))
+    except Exception:
+        logger.exception("Falha no monitor de mercado/stops de 1 minuto.")
 
 
 async def hourly(c):
@@ -1065,7 +1104,7 @@ async def comandos(u, c):
         ("/status", "Mostra se o motor está ativo ou pausado e resume a carteira."),
         ("/saude", "Verifica fontes de mercado, candles, ciclos automáticos, snapshots e Telegram; horários em Brasília."),
         ("/carteira", "Mostra patrimônio estimado, caixa e distribuição dos ativos da carteira PAPER."),
-        ("/mercado", "Mostra cotações e indicadores de mercado dos ativos acompanhados."),
+        ("/mercado", "Mostra a última leitura validada de preços, com atualização a cada minuto."),
         ("/oportunidades", "Mostra scores, estratégias dominantes, filtros e bloqueios de entrada para SOL, HYPE e BTC."),
         ("/diagnostico", "Detalha os critérios técnicos aprovados, pendentes e os motivos que impedem uma entrada."),
         ("/estrategia", "Explica as regras, indicadores e gestão da estratégia adaptativa."),
@@ -1109,8 +1148,10 @@ def build():
         raise RuntimeError(f"TIMEZONE inválido: {timezone_name}") from exc
     if app.job_queue is None:
         raise RuntimeError("JobQueue indisponível. Verifique a dependência python-telegram-bot[job-queue].")
-    app.job_queue.run_repeating(monitor, interval=900, first=10, name="paper_stop_monitor")
-    logger.info("Monitor PAPER agendado: primeira execução em 10s; repetição a cada 900s.")
+    app.job_queue.run_repeating(minute_market_monitor, interval=60, first=5, name="minute_market_stop_monitor")
+    logger.info("Monitor de mercado/stops PAPER agendado: primeira execução em 5s; repetição a cada 60s.")
+    app.job_queue.run_repeating(monitor, interval=900, first=10, name="paper_strategy_cycle")
+    logger.info("Ciclo estratégico Swing/Position agendado: primeira execução em 10s; repetição a cada 900s.")
     now = datetime.now(timezone)
     next_hour = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
     seconds_until_next_hour = max(1.0, (next_hour - now).total_seconds())

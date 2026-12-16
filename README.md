@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.11.2 — Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.11.3 — Swing & Position / PAPER ONLY
 
 ## Escopo operacional
 - **Swing Trade:** decisão em candles fechados de 4h, com confirmação diária (1d).
@@ -12,9 +12,9 @@
 - Se exatamente uma dessas consultas falhar, Coinbase é acionada automaticamente como terceira fonte. A fonte principal remanescente e Coinbase precisam apresentar candles sincronizados e divergência de até 1,00%.
 - Se ambas as fontes principais falharem, se Coinbase não retornar dados válidos/frescos ou se as duas fontes sobreviventes divergirem acima de 1,00%, a análise/entrada permanece bloqueada. Coinbase sozinha nunca gera sinal.
 - Quando Hyperliquid falhar, a série Binance validada pela Coinbase pode alimentar a análise; quando Binance falhar, Hyperliquid continua como série de análise, validada pela Coinbase. A contingência e a fonte que falhou são registradas em `/saude`.
-- Coinbase 4h é agregada a partir de quatro candles 1h completos; Position semanal continua derivada de candles diários completos.
+- Coinbase 4h é agregada a partir de quatro candles 1h completos; candles 1m são consultados nativamente; Position semanal continua derivada de candles diários completos.
 
-## Carteira inicial 2.11.0 (mantida na 2.11.2)
+## Carteira inicial 2.11.0 (mantida na 2.11.3)
 - Caixa: **US$ 500,00**.
 - HYPE: **19,08 unidades**, custo médio **US$ 37,89** (custo total US$ 722,9412).
 - SOL: **0**; BTC: **0**.
@@ -31,10 +31,19 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 - Até cinco posições simultâneas; spot, sem alavancagem; RR mínimo 2:1.
 - Parcial de 35% em +1R, proteção no preço de entrada e trailing após +1,5R.
 
-## Gestão de posições e recuperação
-- Posições Swing são monitoradas em candles fechados de 4h; Position em candles fechados de 1d.
-- Cada posição mantém checkpoint `last_managed_candle_at`; após reinício ou atraso, o motor percorre cronologicamente candles fechados ainda não processados.
-- Em candle que toca stop e alvo, o stop tem prioridade.
+## Monitoramento de um minuto e gestão de posições
+- O monitor de mercado roda a cada 60 segundos e consulta candles fechados de 1m validados por Hyperliquid + Binance, com Coinbase como contingência quando uma das fontes principais falha.
+- `/mercado` exibe a última leitura validada de 1m, horário da consulta, horário do candle, preço, variação, máxima/mínima e fontes usadas.
+- Stops, alvo final e realização parcial de 35% em +1R são verificados a cada candle fechado de 1m. Se stop e alvo forem tocados no mesmo candle, stop tem prioridade (tratamento conservador).
+- O monitor de 1m não abre posições nem recalcula sinais estratégicos. Swing continua decidido em 4h com confirmação 1d; Position em 1d com confirmação 1w. Day Trade continua desativado.
+- A atualização do trailing stop permanece ligada aos candles decisórios fechados de cada estratégia.
+- Cada posição mantém checkpoint de monitoramento 1m independente do checkpoint estratégico `last_managed_candle_at`; após atraso/reinício, o monitor percorre candles fechados disponíveis na janela de recuperação (até 100 minutos).
+- Se não houver duas fontes válidas e sincronizadas, a leitura do ativo é marcada como indisponível e o monitor não usa preço antigo para executar stop/alvo.
+
+## Agendamentos
+- Monitor de preços e stops/alvos: a cada 60 segundos.
+- Ciclo estratégico Swing/Position: a cada 900 segundos, sem alterar os horizontes de decisão por candle.
+- Relatórios: horário e diário conforme configuração existente.
 
 ## Deploy no Render
 - Preserve o Persistent Disk montado em `/data` e `DB_PATH=/data/dombot.sqlite3`.
@@ -44,11 +53,12 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 - O ZIP não inclui banco de dados nem credenciais.
 
 ## Verificação após deploy
-1. `/saude`: confirmar 2.11.2, PAPER, Swing + Position e Day Trade desativado.
-2. `/carteira`: confirmar US$ 500, 19,08 HYPE, SOL 0 e BTC 0.
-3. `/risco`: confirmar 10%, alocação 15%, risco agregado 5%, até 5 posições e RR 2:1.
-4. `/operacoes`: confirmar que o histórico persistido foi preservado e não houve reset adicional.
-5. `/desempenho`: confirmar P&L inicial zerado e custo médio HYPE US$ 37,89.
-6. Após as verificações, iniciar o teste de 7 dias sem atualizações.
+1. `/saude`: confirmar 2.11.3, PAPER, monitor 1m ativo, Swing + Position e Day Trade desativado.
+2. `/mercado`: confirmar horário de leitura recente e preços 1m validados para SOL, HYPE e BTC.
+3. `/carteira`: confirmar US$ 500, 19,08 HYPE, SOL 0 e BTC 0.
+4. `/risco`: confirmar 10%, alocação 15%, risco agregado 5%, até 5 posições e RR 2:1.
+5. `/operacoes`: confirmar que o histórico persistido foi preservado e não houve reset adicional.
+6. `/desempenho`: confirmar P&L inicial zerado e custo médio HYPE US$ 37,89.
+7. Após as verificações, iniciar o teste de 7 dias sem atualizações.
 
 **PAPER ONLY. Não habilite execução real.**

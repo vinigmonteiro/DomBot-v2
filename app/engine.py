@@ -1,11 +1,12 @@
 """Adaptive PAPER-only execution engine. No exchange order endpoints are used."""
 import logging
 import time
+import json
 from datetime import datetime, timezone
 from .config import RISK, MAX_POS, RR, MAX_ALLOCATION, MAX_AGGREGATE_RISK
 from .store import (balances, equity, open_position, close_position, open_positions,
                     paused, FEE, update_position_management, record_score_snapshot, put, get, sell_wallet_inventory)
-from .market import market_snapshot, ASSETS, execution_quality
+from .market import market_snapshot, ASSETS, execution_quality, source_health
 from .news import severe_news_alerts
 from .macro import collect as collect_macro
 from .strategy import evaluate, resample_4h, resample_1w, correlation_risk, select_strategy_candidate
@@ -46,6 +47,109 @@ def _day_trade_close_due(opened_at, now=None):
     opened = opened.astimezone(tz)
     return current.date() > opened.date() or (current.date() == opened.date() and current.hour * 60 + current.minute >= 1425)
 
+
+
+def minute_monitor():
+    """Refresh validated 1m market readings and manage PAPER stops/targets.
+
+    This monitor never evaluates or opens a strategy position. Swing/Position
+    decisions remain on their configured 4h/1d/1w closed-candle horizons.
+    """
+    import pandas as pd
+    from datetime import datetime, timezone
+
+    read_at = datetime.now(timezone.utc)
+    frames, errors = market_snapshot(interval="1m", limit=100)
+    statuses = source_health()
+    notes = []
+
+    # Persist the last validated one-minute reading for /mercado and /saude.
+    for asset in ASSETS:
+        frame = frames.get(asset)
+        if frame is None or frame.empty:
+            error = errors.get(asset, "sem candle validado")
+            put(f"minute_market_{asset}", json.dumps({
+                "status": "FAIL", "error": str(error), "read_at": read_at.isoformat()
+            }))
+            notes.append(f"{asset}: leitura de 1m indisponível ({error}).")
+            continue
+        latest = frame.iloc[-1]
+        previous = frame.iloc[-2] if len(frame) > 1 else None
+        price = float(latest.close)
+        change_pct = ((price / float(previous.close)) - 1.0) * 100.0 if previous is not None and float(previous.close) > 0 else 0.0
+        source = statuses.get(f"{asset}_1m", {})
+        payload = {
+            "status": source.get("status", "OK"),
+            "price": price, "change_1m_pct": change_pct,
+            "high": float(latest.high), "low": float(latest.low),
+            "candle_at": pd.Timestamp(latest.time).tz_convert("UTC").isoformat(),
+            "read_at": read_at.isoformat(),
+            "analysis_source": source.get("analysis_source", "desconhecida"),
+            "validation_source": source.get("validation_source", "desconhecida"),
+            "failed_source": source.get("failed_source", ""),
+            "fallback_source": source.get("fallback_source", ""),
+        }
+        put(f"minute_market_{asset}", json.dumps(payload, ensure_ascii=False))
+
+    # Backfill up to the last 100 closed 1m candles after each position's own
+    # checkpoint, so a delayed scheduler/restart does not silently skip touches.
+    for original in list(open_positions()):
+        pos = dict(original)
+        asset = str(pos["symbol"]).upper()
+        frame = frames.get(asset)
+        if frame is None or frame.empty:
+            continue
+        position_id = int(pos["id"])
+        checkpoint_key = f"minute_stop_checkpoint_{position_id}"
+        checkpoint = pd.to_datetime(get(checkpoint_key, ""), utc=True, errors="coerce")
+        candle_times = pd.to_datetime(frame["time"], utc=True, errors="coerce")
+        if pd.isna(checkpoint):
+            opened = pd.to_datetime(pos.get("opened_at", ""), utc=True, errors="coerce")
+            if pd.notna(opened):
+                # Only use full minute candles that start at/after the first
+                # minute boundary following entry; avoid pre-entry OHLC ranges.
+                first_full_minute = opened.ceil("min")
+                pending = frame.loc[candle_times >= first_full_minute].copy()
+            else:
+                pending = frame.tail(1).copy()
+        else:
+            pending = frame.loc[candle_times > checkpoint].copy()
+        if pending.empty:
+            continue
+
+        for _, candle in pending.iterrows():
+            stop, target = float(pos["stop"]), float(pos["target"])
+            low, high, opn = float(candle.low), float(candle.high), float(candle.open)
+            candle_ts = pd.Timestamp(candle.time).tz_convert("UTC").isoformat()
+            stop_hit, target_hit = low <= stop, high >= target
+            if stop_hit or target_hit:
+                if stop_hit:  # conservative priority if both levels trade in one minute
+                    execution, reason = min(stop, opn), "stop-loss tocado no candle de 1m"
+                else:
+                    execution, reason = max(target, opn), "alvo final tocado no candle de 1m"
+                if close_position(position_id, float(pos["qty"]), execution, "Saída PAPER: " + reason):
+                    notes.append(f"FECHAMENTO PAPER #{position_id} {asset} @ ${execution:.4f}: {reason}.")
+                put(checkpoint_key, candle_ts)
+                break
+
+            entry, qty = float(pos["entry_price"]), float(pos["qty"])
+            original_risk = max(0.0, (target - entry) / RR)
+            if original_risk > 0 and high >= entry + original_risk and not int(pos.get("partial_taken", 0)):
+                partial_qty = qty * 0.35
+                partial_price = max(entry + original_risk, opn)
+                if close_position(position_id, partial_qty, partial_price,
+                                  "Realização parcial PAPER de 35% em +1R (monitor 1m)"):
+                    pos["qty"] = qty - partial_qty
+                    pos["stop"] = entry
+                    pos["partial_taken"] = 1
+                    update_position_management(position_id, stop=entry, partial_taken=1)
+                    notes.append(f"REALIZAÇÃO PARCIAL PAPER #{position_id} {asset}: 35% em +1R; stop protegido no preço de entrada.")
+            put(checkpoint_key, candle_ts)
+
+    put("minute_monitor_last_at", read_at.isoformat())
+    put("minute_monitor_status", "OK" if not errors else "DEGRADADO")
+    put("minute_monitor_errors", " | ".join(f"{a}: {e}" for a, e in errors.items())[:1500])
+    return notes
 
 def cycle():
     """Run independently per asset: one bad feed must not abort healthy assets."""
