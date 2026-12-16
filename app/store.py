@@ -4,7 +4,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from .config import DB
 
-INITIAL = {"SOL": 5.0, "HYPE": 5.0, "BTC": 0.01, "USD": 200.0}
+INITIAL = {"SOL": 5.0, "HYPE": 5.0, "BTC": 0.01, "USD": 600.0}
 FEE = 0.001  # 0.10% por execução
 
 
@@ -79,13 +79,35 @@ def init():
             c.execute("ALTER TABLE positions ADD COLUMN realized_pnl REAL NOT NULL DEFAULT 0")
         if "partial_taken" not in position_columns:
             c.execute("ALTER TABLE positions ADD COLUMN partial_taken INTEGER NOT NULL DEFAULT 0")
-    # A carteira-base é semeada uma única vez e nunca é convertida em posições
-    # controladas pelo robô. Ela permanece no saldo patrimonial de referência.
-    if get("seeded", "0") != "1":
-        for key, value in INITIAL.items():
-            put("bal_" + key, value)
-        put("seeded", "1")
-        put("paused", "0")
+        if "strategy_mode" not in position_columns:
+            c.execute("ALTER TABLE positions ADD COLUMN strategy_mode TEXT NOT NULL DEFAULT 'SWING'")
+        if "timeframe" not in position_columns:
+            c.execute("ALTER TABLE positions ADD COLUMN timeframe TEXT NOT NULL DEFAULT '4h'")
+    # Migração única 2.8.0: arquiva posições antigas, preserva trades e reinicia
+    # o PAPER com US$600 + saldos de referência. Backup SQLite ocorre antes.
+    if get("portfolio_reset_280", "0") != "1":
+        db_path = Path(DB)
+        if db_path.exists():
+            backup = db_path.with_name(db_path.stem + ".pre280-backup" + db_path.suffix)
+            if not backup.exists():
+                source = sqlite3.connect(str(db_path), timeout=30)
+                target = sqlite3.connect(str(backup), timeout=30)
+                try:
+                    source.backup(target)
+                finally:
+                    target.close(); source.close()
+        with db() as c:
+            c.execute("UPDATE positions SET status='ARCHIVED', qty=0 WHERE status='OPEN'")
+            c.execute("UPDATE trades SET status='ARCHIVED' WHERE status IN ('OPEN','PARTIAL')")
+            for key, value in INITIAL.items():
+                c.execute("INSERT INTO state(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", ("bal_"+key, str(value)))
+            c.execute("INSERT INTO state(k,v) VALUES('seeded','1') ON CONFLICT(k) DO UPDATE SET v='1'")
+            c.execute("INSERT INTO state(k,v) VALUES('portfolio_reset_280','1') ON CONFLICT(k) DO UPDATE SET v='1'")
+            c.execute("INSERT INTO state(k,v) VALUES('paused','0') ON CONFLICT(k) DO UPDATE SET v='0'")
+            c.execute("INSERT INTO state(k,v) VALUES('portfolio_reset_at',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (datetime.now(timezone.utc).isoformat(),))
+    elif get("seeded", "0") != "1":
+        for key, value in INITIAL.items(): put("bal_" + key, value)
+        put("seeded", "1"); put("paused", "0")
 
 
 def get(key, default=""):
@@ -127,7 +149,7 @@ def open_positions():
         ).fetchall()
 
 
-def open_position(symbol, qty, price, stop, target, rationale):
+def open_position(symbol, qty, price, stop, target, rationale, strategy_mode="SWING", timeframe="4h"):
     """Open a bot-owned PAPER position; initial wallet holdings are untouched."""
     symbol = symbol.upper()
     if symbol not in ("SOL", "HYPE", "BTC") or qty <= 0 or price <= 0:
@@ -147,9 +169,9 @@ def open_position(symbol, qty, price, stop, target, rationale):
             ("bal_" + symbol, str(qty)),
         )
         cur = c.execute(
-            "INSERT INTO positions(symbol,qty,entry_price,stop,target,entry_fee_remaining,rationale,opened_at,status) "
-            "VALUES(?,?,?,?,?,?,?,?, 'OPEN')",
-            (symbol, qty, price, stop, target, fee, rationale, now),
+            "INSERT INTO positions(symbol,qty,entry_price,stop,target,entry_fee_remaining,rationale,opened_at,status,strategy_mode,timeframe) "
+            "VALUES(?,?,?,?,?,?,?,?, 'OPEN',?,?)",
+            (symbol, qty, price, stop, target, fee, rationale, now, strategy_mode, timeframe),
         )
         position_id = int(cur.lastrowid)
         c.execute(
@@ -206,6 +228,29 @@ def close_position(position_id, qty, price, rationale):
         return True
 
 
+def sell_wallet_inventory(symbol, qty, price, rationale):
+    """Sell unreserved PAPER wallet inventory; never consumes quantity reserved by open positions."""
+    symbol = str(symbol).upper()
+    if symbol not in ("SOL", "HYPE", "BTC") or qty <= 0 or price <= 0:
+        return False
+    now = datetime.now(timezone.utc).isoformat()
+    with db() as c:
+        bal = c.execute("SELECT v FROM state WHERE k=?", ("bal_" + symbol,)).fetchone()
+        cash = c.execute("SELECT v FROM state WHERE k='bal_USD'").fetchone()
+        reserved = c.execute("SELECT COALESCE(SUM(qty),0) AS q FROM positions WHERE symbol=? AND status='OPEN'", (symbol,)).fetchone()["q"]
+        total_balance = float(bal["v"]) if bal else 0.0
+        available = max(0.0, total_balance - float(reserved or 0.0))
+        qty = float(qty)
+        if qty <= 1e-10 or qty > available + 1e-10:
+            return False
+        fee = qty * price * FEE
+        c.execute("UPDATE state SET v=? WHERE k=?", (str(total_balance - qty), "bal_" + symbol))
+        current_cash = float(cash["v"]) if cash else 0.0
+        c.execute("UPDATE state SET v=? WHERE k='bal_USD'", (str(current_cash + qty * price - fee),))
+        c.execute("INSERT INTO trades(ts,symbol,side,qty,price,fee,stop,target,rationale,status,position_id) VALUES(?,?,?,?,?,?,0,0,?,'WALLET_SELL',NULL)",
+                  (now, symbol, "SELL", qty, price, fee, rationale))
+        return True
+
 def history(n=15):
     with db() as c:
         return c.execute("SELECT * FROM trades ORDER BY id DESC LIMIT ?", (n,)).fetchall()
@@ -219,7 +264,11 @@ def trade_count():
 def performance(prices):
     """Return realized and estimated unrealized P&L for bot-owned positions only."""
     with db() as c:
-        realized = float(c.execute("SELECT COALESCE(SUM(realized_pnl),0) AS v FROM positions").fetchone()["v"])
+        reset_at = c.execute("SELECT v FROM state WHERE k='portfolio_reset_at'").fetchone()
+        if reset_at:
+            realized = float(c.execute("SELECT COALESCE(SUM(realized_pnl),0) AS v FROM positions WHERE opened_at>=?", (reset_at["v"],)).fetchone()["v"])
+        else:
+            realized = float(c.execute("SELECT COALESCE(SUM(realized_pnl),0) AS v FROM positions").fetchone()["v"])
         rows = c.execute("SELECT * FROM positions WHERE status='OPEN'").fetchall()
     unrealized = 0.0
     for pos in rows:

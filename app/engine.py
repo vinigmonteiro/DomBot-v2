@@ -2,9 +2,9 @@
 import logging
 import time
 from datetime import datetime, timezone
-from .config import RISK, MAX_POS, RR
+from .config import RISK, MAX_POS, RR, MAX_ALLOCATION
 from .store import (balances, equity, open_position, close_position, open_positions,
-                    paused, FEE, update_position_management, record_score_snapshot, put, get)
+                    paused, FEE, update_position_management, record_score_snapshot, put, get, sell_wallet_inventory)
 from .market import market_snapshot, ASSETS
 from .news import severe_news_alerts
 from .macro import collect as collect_macro
@@ -32,16 +32,30 @@ def cycle():
             frames_4h[asset] = resample_4h(frame)
         except Exception as exc:
             errors_4h[asset] = f"{type(exc).__name__}: {exc}"
-
     notes = [f"{a}: dados 15m indisponíveis ({e})." for a, e in errors.items()]
     notes += [f"{a}: dados 1h indisponíveis ({e})." for a, e in errors_1h.items()]
     notes += [f"{a}: confirmação 4h indisponível ({e})." for a, e in errors_4h.items()]
     marks = {a: float(f.iloc[-1].close) for a, f in frames.items()}
 
-    # Manage existing positions whenever their own validated 15m feed is healthy.
+    # Manage positions on their own horizon: 15m for day trades, 4h for swing.
     for pos in list(open_positions()):
         symbol = pos["symbol"]
-        frame = frames.get(symbol)
+        mode = str(pos.get("strategy_mode", "DAY") or "SWING").upper()
+        frame = frames.get(symbol) if mode == "DAY" else frames_4h.get(symbol)
+        # Day trades are closed at the first observed new Brasília calendar day.
+        if mode == "DAY" and pos.get("opened_at"):
+            try:
+                from zoneinfo import ZoneInfo
+                opened = datetime.fromisoformat(str(pos["opened_at"]).replace("Z", "+00:00")).astimezone(ZoneInfo("America/Sao_Paulo"))
+                current = datetime.now(ZoneInfo("America/Sao_Paulo"))
+                if current.date() > opened.date() and frame is not None:
+                    px_exit = float(frame.iloc[-1].close)
+                    if close_position(int(pos["id"]), float(pos["qty"]), px_exit, "Encerramento obrigatório Day Trade na virada do dia"):
+                        notes.append(f"DAY TRADE #{pos['id']} {symbol}: encerrado na virada do dia.")
+                    continue
+            except Exception as exc:
+                notes.append(f"Posição Day Trade #{pos['id']}: validação de virada indisponível ({exc}); sem nova entrada até revisão.")
+                continue
         if frame is None:
             notes.append(f"Posição #{pos['id']} {symbol}: gestão de stop/alvo aguardando feed 15m validado.")
             continue
@@ -75,6 +89,12 @@ def cycle():
                     notes.append(f"TRAILING STOP PAPER #{pos['id']} {symbol}: stop elevado para ${candidate:.4f}.")
             except Exception as exc:
                 logger.warning("Trailing stop indisponível para posição %s: %s", pos["id"], exc)
+
+    if paused():
+        return notes + ["Bot pausado: posições existentes monitoradas; novas entradas bloqueadas."]
+
+    frames_1d, errors_1d = market_snapshot(interval="1d", limit=250)
+    notes += [f"{a}: confirmação diária indisponível ({e})." for a, e in errors_1d.items()]
 
     # Macro context is collected once per cycle and remains a conservative veto.
     try:
@@ -114,14 +134,20 @@ def cycle():
     # Evaluate each asset independently. A failed SOL timeframe cannot suppress HYPE/BTC snapshots.
     evaluations = {}
     for asset in ASSETS:
-        if asset not in frames or asset not in frames_1h or asset not in frames_4h:
+        if asset not in frames or asset not in frames_1h or asset not in frames_4h or asset not in frames_1d:
             continue
         try:
-            result = evaluate(asset, frames[asset], frames_1h[asset], frames_4h[asset])
+            day_result = evaluate(asset, frames[asset], frames_1h[asset], frames_4h[asset])
+            # Swing evaluation uses closed 4h candles and daily trend confirmation.
+            swing_result = evaluate(asset, frames_4h[asset], frames_1d[asset], frames_1d[asset])
+            candidates = [("DAY", day_result), ("SWING", swing_result)]
+            mode, result = max(candidates, key=lambda item: (int(item[1]["score"]), bool(item[1]["eligible"])))
+            result["strategy_mode"] = mode
+            result["timeframe"] = "15m/1h" if mode == "DAY" else "4h/1d"
             record_score_snapshot(result)
             evaluations[asset] = result
         except Exception as exc:
-            notes.append(f"{asset}: avaliação adaptativa indisponível ({type(exc).__name__}: {exc}).")
+            notes.append(f"{asset}: avaliação híbrida indisponível ({type(exc).__name__}: {exc}).")
 
     if len(evaluations) < len(ASSETS):
         notes.append(f"Ciclo parcial: {len(evaluations)}/{len(ASSETS)} ativos com análise 15m+1h+4h validada.")
@@ -163,6 +189,25 @@ def cycle():
     except Exception as exc:
         news_alerts = {a: [] for a in ASSETS}
         logger.warning("Contexto interno de notícias indisponível: %s", exc)
+    # Wallet holdings are tradable, but quantities reserved by open positions are protected.
+    for asset in ASSETS:
+        daily_frame = frames_1d.get(asset)
+        result = evaluations.get(asset)
+        if daily_frame is None or result is None or asset not in marks:
+            continue
+        try:
+            daily_ind = indicators(daily_frame)
+            daily_bearish = daily_ind["ema9"] < daily_ind["ema21"] and daily_ind["close"] < daily_ind["sma20"]
+            if daily_bearish and int(result.get("score", 100)) < 35:
+                wallet = balances()
+                open_qty = sum(float(pos["qty"]) for pos in open_positions() if pos["symbol"] == asset)
+                free_qty = max(0.0, wallet[asset] - open_qty)
+                if free_qty > 1e-10 and sell_wallet_inventory(asset, free_qty, marks[asset],
+                    "Venda discricionária PAPER: tendência diária baixista e score inferior a 35"):
+                    notes.append(f"VENDA CARTEIRA PAPER: {free_qty:.6f} {asset} por deterioração da tendência diária.")
+        except Exception as exc:
+            notes.append(f"{asset}: avaliação de venda da carteira indisponível ({type(exc).__name__}: {exc}).")
+
     active = list(open_positions())
     active_symbols = {p["symbol"] for p in active}
     if len(active) >= MAX_POS:
@@ -179,8 +224,10 @@ def cycle():
         if news_alerts.get(asset) or not result["eligible"] or result["score"] < MIN_SCORE:
             continue
         sig = result["fast"]
+        mode = result.get("strategy_mode", "SWING")
         px, atr = sig["close"], sig["atr"]
-        stop = px - 2.0 * atr
+        stop_multiple = 2.0 if mode == "DAY" else 2.8
+        stop = px - stop_multiple * atr
         if not _positive(stop) or stop >= px:
             continue
         risk_per_unit = (px - stop) + (px + stop) * FEE
@@ -195,15 +242,16 @@ def cycle():
         risk_cash = eq * RISK * correlation_multiplier * macro_multiplier
         qty_risk = risk_cash / risk_per_unit
         qty_cash = max(0.0, b["USD"] / ((1 + FEE) * px))
-        qty = min(qty_risk, qty_cash)
+        qty_allocation = max(0.0, (eq * MAX_ALLOCATION) / ((1 + FEE) * px))
+        qty = min(qty_risk, qty_cash, qty_allocation)
         if not _positive(qty) or qty * px < 10:
             continue
-        rationale = (f"PAPER adaptativo: {result['strategy']} | regime {result['regime']} | score {result['score']}/100 | 15m confirmado por 1h/4h. "
+        rationale = (f"PAPER híbrido {mode}: {result['strategy']} | horizonte {result.get('timeframe')} | regime {result['regime']} | score {result['score']}/100. "
                      f"Motivos: {'; '.join(result['reasons'])}. Risco-base {RISK:.1%}; ajuste macro {macro_multiplier:.2f}x; "
                      f"ajuste por correlação {correlation_multiplier:.2f}x (pares: {correlation_values}); stop ${stop:.6f}; alvo ${target:.6f}; RR mínimo {RR:.2f}:1.")
-        pid = open_position(asset, qty, px, stop, target, rationale)
+        pid = open_position(asset, qty, px, stop, target, rationale, strategy_mode=mode, timeframe=result.get("timeframe", "4h"))
         if pid:
-            notes.append(f"COMPRA PAPER #{pid}: {qty:.6f} {asset} @ ${px:.4f}; score {result['score']}/100; {result['strategy']}; risco ajustado por correlação {correlation_multiplier:.2f}x; stop ${stop:.4f}; alvo ${target:.4f}.")
+            notes.append(f"COMPRA PAPER #{pid}: {qty:.6f} {asset} @ ${px:.4f}; {mode}; score {result['score']}/100; {result['strategy']}; alocação máxima {MAX_ALLOCATION:.0%}; risco ajustado por correlação {correlation_multiplier:.2f}x; stop ${stop:.4f}; alvo ${target:.4f}.")
             b = balances(); active = list(open_positions()); active_symbols = {p["symbol"] for p in active}
         else:
             notes.append(f"{asset}: sinal aprovado, mas execução PAPER não realizada por caixa insuficiente.")

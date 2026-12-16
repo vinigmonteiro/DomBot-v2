@@ -1,11 +1,18 @@
-DomBot Intelligence 2.7.1 — PAPER ONLY
+# DomBot Intelligence 2.8.0 — PAPER ONLY
 
-## Versão 2.7.1 — Resiliência GDELT e segurança de logs
+Versão híbrida com seleção automática entre Day Trade e Swing Trade.
 
-Implementa circuit breaker persistente para HTTP 429 e falhas HTTP 5xx/transporte do GDELT, cache de notícias primárias persistido na tabela `state` do SQLite existente, e diagnóstico do estado/tempo restante do cooldown em `/macro`. HTTP 429 não provoca retry nem probe imediato. Cache antigo é apresentado apenas como contexto e nunca conta como fonte primária disponível.
+- Day Trade: 15m + confirmação 1h; encerramento no primeiro ciclo após a virada do dia em Brasília.
+- Swing Trade: 4h + confirmação diária; stop ATR mais amplo.
+- Alocação máxima: 15% do patrimônio por operação.
+- Risco planejado máximo: 7% do patrimônio até o stop.
+- Até 5 posições simultâneas; RR mínimo 2:1; spot sem alavancagem.
+- Carteira PAPER resetada uma única vez: US$600 + 5 SOL + 5 HYPE + 0,01 BTC. Os ativos iniciais podem ser vendidos pela estratégia.
 
-Reduz logs de transporte HTTPX/HTTPCore e aplica mascaramento de tokens Telegram nos registros formatados. Não altera `/comandos`, estratégia, risco-base, limite de posições, RR, carteira-base, stops, dados das posições nem execução PAPER. Consulte `RELEASE_NOTES_2.7.1.md`.
+## Deploy
+1. Faça backup do serviço/banco persistente do Render antes de atualizar.
+2. Atualize o código mantendo as variáveis e o Persistent Disk atuais.
+3. Na primeira inicialização 2.8.0, o sistema cria `dombot.pre280-backup.sqlite3` e reinicializa o saldo PAPER uma única vez. Não apague o arquivo de backup.
+4. Confira `/saude`, `/carteira`, `/risco`, `/desempenho` e `/operacoes` após a inicialização.
 
-## Versão anterior 2.7.0
-
-Ajusta o timeout mínimo de conexão GDELT para permitir a negociação TLS (o handshake ocorre na fase de conexão), amplia o probe independente e registra ALPN/SNI quando disponíveis. Isola as consultas BEA de PCE e PIB para que uma falha HTTP 503 em T10101 não descarte observações válidas de PCE; erros parciais são expostos como BEA PARTIAL. Consulte `RELEASE_NOTES_2.7.0.md`.
+A versão continua exclusivamente PAPER. Não conecta endpoints de envio de ordens reais. Leia `RELEASE_NOTES_2.8.0.md` para regras e limitações.

@@ -17,7 +17,7 @@ class EngineIsolationTests(unittest.TestCase):
     def test_failed_sol_does_not_prevent_healthy_asset_snapshots(self):
         healthy = {"HYPE": self._frame(), "BTC": self._frame()}
         errors = {"SOL": "divergência 5.1%"}
-        with patch.object(engine, "market_snapshot", side_effect=[(healthy, errors), (healthy, errors)]), \
+        with patch.object(engine, "market_snapshot", side_effect=[(healthy, errors), (healthy, errors), (healthy, errors)]), \
              patch.object(engine, "resample_4h", side_effect=lambda f: f), \
              patch.object(engine, "collect_macro", return_value={"items": [], "risk_multiplier": 0.75,
                    "checked_at": "2026-12-15T15:00:00+00:00", "sources_ok": 4, "sources_total": 5,
@@ -44,7 +44,7 @@ class EngineIsolationTests(unittest.TestCase):
             return {"asset": asset, "score": 90, "regime": "ALTA", "strategy": "TENDÊNCIA",
                     "reasons": ["setup confirmado"], "eligible": True,
                     "fast": {"close": 100.0, "atr": 1.0}}
-        with patch.object(engine, "market_snapshot", side_effect=[(healthy, errors), (healthy, errors)]), \
+        with patch.object(engine, "market_snapshot", side_effect=[(healthy, errors), (healthy, errors), (healthy, errors)]), \
              patch.object(engine, "resample_4h", side_effect=lambda f: f), \
              patch.object(engine, "collect_macro", return_value=macro), \
              patch("app.store.record_macro_events"), patch.object(engine, "put"), \

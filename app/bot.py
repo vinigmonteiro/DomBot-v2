@@ -3,7 +3,7 @@ from telegram.ext import Application,CommandHandler,ContextTypes
 from datetime import time, datetime, timedelta
 import logging
 from zoneinfo import ZoneInfo
-from .config import TOKEN,ALLOWED,DAILY_HOUR,RISK,MAX_POS,RR
+from .config import TOKEN,ALLOWED,DAILY_HOUR,RISK,MAX_POS,RR,MAX_ALLOCATION
 from .store import (init,balances,paused,set_paused,history,open_positions,performance,
                     equity,FEE,get,score_history,score_statistics,opportunity_status,opportunity_events)
 from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map, binance_market_map, source_health
@@ -152,7 +152,8 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
         f"⚖️ Relação risco/retorno mínima: {RR:.2f}:1",
         f"📌 Posições simultâneas: {len(positions)}/{MAX_POS}",
         "♾️ Tetos fixos de concentração por ativo e exposição total: removidos.",
-        "🔒 Carteira inicial: patrimônio de referência, sem stops automáticos.",
+        f"💼 Alocação máxima por operação: {MAX_ALLOCATION:.0%} do patrimônio.",
+        "🔓 Carteira inicial negociável: SOL, HYPE e BTC podem ser vendidos pela estratégia.",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
 
@@ -318,10 +319,12 @@ async def estrategia(u, c):
         "• Divergência: procura fundos descendentes no preço acompanhados por fundos ascendentes no RSI; é um alerta, não um sinal isolado.\n"
         "• Pré-entrada: identifica scores de 60 a 74 e lista as confirmações pendentes; não autoriza ordem.\n"
         "• Correlação: reduz o risco dimensionado quando uma nova posição tem alta correlação com posições abertas.\n"
-        "• Confirmação: candles fechados de 15m, 1h e 4h; 4h é agregado de candles horários fechados.\n"
-        "• Entrada: score mínimo 75/100, com filtros específicos por estratégia e confirmação de contexto 1h/4h.\n"
+        "• Day Trade: avaliação em 15m/1h; encerramento na virada do dia em Brasília.\n"
+        "• Swing Trade: avaliação em 4h com confirmação diária; stop ATR mais amplo.\n"
+        "• Seleção automática entre Day Trade e Swing Trade conforme score e elegibilidade.\n"
+        "• Entrada: score mínimo 75/100, filtros específicos e confirmação dos respectivos horizontes.\n"
         "• Gestão: parcial de 35% em +1R; stop protegido no preço de entrada; trailing ATR após +1,5R.\n"
-        "• Stop nunca é alargado. Carteira-base permanece protegida.\n"
+        "• Stop nunca é alargado. Carteira inicial é negociável; quantidades reservadas em posições abertas são protegidas.\n"
         "• PAPER exclusivo; sem short, alavancagem ou ordens reais."
     )
 
@@ -544,13 +547,13 @@ async def resultado(u,c):
     )
 async def risco(u,c):
     if not await guard(u): return
-    from .config import RISK, MAX_POS, RR
+    from .config import RISK, MAX_POS, RR, MAX_ALLOCATION
     positions = open_positions()
     await u.message.reply_text(
         f"🛡️ PERFIL DE RISCO — MODERADO-AGRESSIVO\n🎯 Risco planejado máximo: {RISK:.1%} por operação | "
-        f"sem tetos fixos de exposição por ativo ou total | até {MAX_POS} posições | "
-        f"RR mínimo {RR:.1f}:1 | spot sem alavancagem; compras limitadas ao caixa disponível.\n"
-        f"\n📌 Posições do bot abertas: {len(positions)}.\n🔒 Carteira inicial: referência patrimonial, sem stops automáticos."
+        f"alocação máxima {MAX_ALLOCATION:.0%} do patrimônio por operação | até {MAX_POS} posições | "
+        f"RR mínimo {RR:.1f}:1 | spot sem alavancagem; PAPER híbrido Day Trade + Swing Trade.\n"
+        f"\n📌 Posições abertas: {len(positions)}.\n💵 Caixa inicial da carteira 2.8.0: US$ 600 + 5 SOL + 5 HYPE + 0,01 BTC.\n🔓 Saldos iniciais podem ser vendidos pela estratégia."
     )
 async def pausar(u,c):
     if await guard(u): set_paused(True); await u.message.reply_text("⏸️ Novas entradas pausadas. O monitoramento de stops permanece ativo.")
@@ -621,6 +624,7 @@ async def saude(u, c):
         return
     frames, errors = market_snapshot(interval="15m", limit=3)
     hourly, hourly_errors = market_snapshot(interval="1h", limit=250)
+    daily, daily_errors = market_snapshot(interval="1d", limit=250)
     lines = ["🩺 SAÚDE OPERACIONAL — DOMBOT", f"🧩 Versão: {APP_VERSION} | build: {BUILD_COMMIT[:12] if BUILD_COMMIT != 'unknown' else 'não informado'} | processo: {PROCESS_ID}", "🧪 Ambiente: PAPER | Somente leitura de mercado", f"📡 Fontes paralelas: {MARKET_PROVIDER}"]
     try:
         hl_pairs = spot_market_map()
@@ -643,8 +647,9 @@ async def saude(u, c):
         except Exception as exc:
             h4_status = f"4h FALHA ({type(exc).__name__}: {exc})"
         icon = "🟢" if "FALHA" not in h4_status else "🟠"
+        d1_status = f"1d OK ({len(daily[asset])} candles)" if asset in daily else f"1d FALHA ({daily_errors.get(asset, 'sem informação')})"
         lines.append(
-            f"{icon} {asset}: 15m OK | 1h OK | {h4_status} | "
+            f"{icon} {asset}: 15m OK | 1h OK | {h4_status} | {d1_status} | "
             f"último candle 15m: {_format_brasilia(stamp, '%d/%m %H:%M Brasília')} | "
             f"US$ {float(frames[asset].iloc[-1].close):,.4f}"
         )
