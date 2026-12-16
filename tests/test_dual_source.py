@@ -191,3 +191,42 @@ class CoinbaseAuditTests(unittest.TestCase):
             note = market._coinbase_audit_text(hl, bn, "SOL", "15m", RuntimeError("divergence"))
         self.assertIn("Auditoria Coinbase indisponível", note)
         self.assertIn("HTTP 429", note)
+    def test_backtest_consensus_repairs_hl_anomalies_using_binance_confirmed_by_coinbase(self):
+        hl = self._frame([100, 100, 108.7, 105.1, 100, 100])
+        bn = self._frame([100, 100, 100, 100, 100, 100])
+        cb = self._frame([100.02, 100.02, 100.03, 100.02, 100.02, 100.02])
+        original = hl.copy(deep=True)
+        with patch.object(market, "_coinbase_candles_window", return_value=(cb, "SOL-USD")), \
+             patch.object(market, "spot_market_map", return_value={"SOL": "SOL/USDC"}):
+            repaired, status = market._backtest_consensus_repair(
+                hl, bn, "SOL", "15m", RuntimeError("divergência")
+            )
+        self.assertEqual(status["status"], "OK_WITH_THIRD_SOURCE_REPAIR")
+        self.assertEqual(status["repaired_count"], 2)
+        self.assertAlmostEqual(float(repaired.loc[2, "close"]), 100.0)
+        self.assertAlmostEqual(float(repaired.loc[3, "close"]), 100.0)
+        self.assertAlmostEqual(float(hl.loc[2, "close"]), 108.7)
+        pd.testing.assert_frame_equal(hl, original)
+
+    def test_backtest_consensus_refuses_binance_coinbase_ohlc_disagreement(self):
+        hl = self._frame([100, 100, 108.7, 100, 100, 100])
+        bn = self._frame([100, 100, 100, 100, 100, 100])
+        cb = self._frame([100, 100, 103, 100, 100, 100])
+        with patch.object(market, "_coinbase_candles_window", return_value=(cb, "SOL-USD")), \
+             patch.object(market, "spot_market_map", return_value={"SOL": "SOL/USDC"}):
+            with self.assertRaisesRegex(RuntimeError, "Consenso recusado.*Binance/Coinbase divergem"):
+                market._backtest_consensus_repair(
+                    hl, bn, "SOL", "15m", RuntimeError("divergência")
+                )
+
+    def test_backtest_consensus_refuses_missing_coinbase_timestamp(self):
+        hl = self._frame([100, 100, 108.7, 100, 100, 100])
+        bn = self._frame([100, 100, 100, 100, 100, 100])
+        cb = self._frame([100, 100, 100, 100, 100, 100]).drop(index=2).reset_index(drop=True)
+        with patch.object(market, "_coinbase_candles_window", return_value=(cb, "SOL-USD")), \
+             patch.object(market, "spot_market_map", return_value={"SOL": "SOL/USDC"}):
+            with self.assertRaisesRegex(RuntimeError, "candle ausente"):
+                market._backtest_consensus_repair(
+                    hl, bn, "SOL", "15m", RuntimeError("divergência")
+                )
+

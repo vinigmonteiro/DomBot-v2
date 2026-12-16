@@ -306,6 +306,92 @@ def _coinbase_audit_text(primary, secondary, asset, interval, error):
         return f" | Auditoria Coinbase indisponível: {type(audit_exc).__name__}: {audit_exc}."
 
 
+
+def _ohlc_consensus_pct(left_row, right_row):
+    """Return maximum relative OHLC difference; volume is venue-specific."""
+    values = []
+    for field in ("open", "high", "low", "close"):
+        a, b = float(left_row[field]), float(right_row[field])
+        if a <= 0 or b <= 0:
+            raise RuntimeError(f"OHLC inválido em {field} durante consenso de fontes.")
+        values.append(abs(a / b - 1.0) * 100.0)
+    return max(values)
+
+
+def _backtest_consensus_repair(primary, secondary, asset, interval, original_error):
+    """For BACKTEST ONLY, replace anomalous HL candles with Binance candles
+    only when Coinbase independently confirms Binance OHLC at the same timestamps.
+
+    Original input frames are not mutated. No live-market caller should use this.
+    """
+    left = primary.copy().reset_index(drop=True)
+    right = secondary.copy().reset_index(drop=True)
+    if left.time.duplicated().any() or right.time.duplicated().any():
+        raise RuntimeError("Consenso de backtest recusado: timestamps duplicados.") from original_error
+    common = left[["time", "open", "high", "low", "close"]].merge(
+        right[["time", "open", "high", "low", "close"]], on="time", how="inner",
+        suffixes=("_hl", "_bn")).sort_values("time").reset_index(drop=True)
+    if len(common) < MIN_COMMON_CANDLES:
+        raise RuntimeError("Consenso de backtest recusado: candles sincronizados insuficientes.") from original_error
+    bad = []
+    for idx, row in common.iterrows():
+        hl = {f: row[f"{f}_hl"] for f in ("open", "high", "low", "close")}
+        bn = {f: row[f"{f}_bn"] for f in ("open", "high", "low", "close")}
+        if _ohlc_consensus_pct(hl, bn) > MAX_CROSS_SOURCE_DIVERGENCE_PCT:
+            bad.append(idx)
+    if not bad:
+        raise RuntimeError(f"Divergência original sem candles OHLC divergentes identificáveis: {original_error}") from original_error
+    # A disagreement in the newest closed candle is never repaired for backtest.
+    if bad[-1] == len(common) - 1:
+        raise RuntimeError("Consenso recusado: candle mais recente apresenta divergência.") from original_error
+    step = GRANULARITY[interval]
+    start = common.iloc[bad[0]].time - pd.Timedelta(seconds=step)
+    end = common.iloc[bad[-1]].time + pd.Timedelta(seconds=step * 2)
+    coinbase, product = _coinbase_candles_window(asset, interval, start, end)
+    cb_index = coinbase.set_index("time", drop=False)
+    bn_index = right.set_index("time", drop=False)
+    repaired = left.set_index("time", drop=False).copy()
+    audit_rows = []
+    for idx in bad:
+        stamp = common.iloc[idx].time
+        if stamp not in cb_index.index or stamp not in bn_index.index:
+            raise RuntimeError(f"Consenso recusado: candle ausente em Binance/Coinbase em {stamp.isoformat()}.") from original_error
+        bn_row, cb_row = bn_index.loc[stamp], cb_index.loc[stamp]
+        if isinstance(bn_row, pd.DataFrame) or isinstance(cb_row, pd.DataFrame):
+            raise RuntimeError(f"Consenso recusado: timestamp duplicado em fonte de referência {stamp.isoformat()}.") from original_error
+        diff = _ohlc_consensus_pct(bn_row, cb_row)
+        if diff > MAX_CROSS_SOURCE_DIVERGENCE_PCT:
+            raise RuntimeError(
+                f"Consenso recusado em {stamp.isoformat()}: Binance/Coinbase divergem "
+                f"{diff:.3f}% no OHLC (limite {MAX_CROSS_SOURCE_DIVERGENCE_PCT:.2f}%)."
+            ) from original_error
+        # Use Binance OHLCV as the backtest candle, because Coinbase confirms its OHLC.
+        for field in ("open", "high", "low", "close", "volume"):
+            repaired.at[stamp, field] = float(bn_row[field])
+        hl_row = left.loc[left.time == stamp].iloc[0]
+        audit_rows.append({
+            "time": stamp.isoformat(),
+            "hyperliquid_vs_binance_ohlc_pct": _ohlc_consensus_pct(
+                {f: hl_row[f] for f in ("open", "high", "low", "close")},
+                {f: bn_row[f] for f in ("open", "high", "low", "close")}
+            ),
+            "binance_vs_coinbase_ohlc_pct": diff,
+            "backtest_reference": "Binance OHLCV; OHLC corroborado pela Coinbase",
+        })
+    output = repaired.reset_index(drop=True).sort_values("time").reset_index(drop=True)
+    status = {
+        "status": "OK_WITH_THIRD_SOURCE_REPAIR",
+        "hyperliquid_pair": spot_market_map().get(asset),
+        "binance_pair": BINANCE_SYMBOLS.get(asset),
+        "coinbase_pair": product,
+        "backtest_reference": "Binance OHLCV confirmado pela Coinbase nos candles divergentes",
+        "repaired_candles": audit_rows,
+        "repaired_count": len(audit_rows),
+        "original_divergence_preserved": True,
+        "operational_series_modified": False,
+    }
+    return output, status
+
 def _validate_cross_source(primary, secondary, asset, interval):
     """Validate synchronized closes and quarantine only sparse, isolated historical anomalies.
 
@@ -393,7 +479,7 @@ def source_health():
                 for (asset, interval), value in _last_source_status.items()}
 
 
-def candles(asset, interval="15m", limit=250):
+def candles(asset, interval="15m", limit=250, backtest_consensus=False):
     asset = str(asset).upper()
     if asset not in ASSETS:
         raise ValueError(f"Ativo não suportado: {asset}")
@@ -412,8 +498,15 @@ def candles(asset, interval="15m", limit=250):
             except RuntimeError as exc:
                 message = str(exc)
                 if "Divergência entre Hyperliquid e Binance" in message:
-                    message += _coinbase_audit_text(primary, secondary, asset, interval, exc)
-                raise RuntimeError(message) from exc
+                    if backtest_consensus:
+                        primary, validation = _backtest_consensus_repair(
+                            primary, secondary, asset, interval, exc
+                        )
+                    else:
+                        message += _coinbase_audit_text(primary, secondary, asset, interval, exc)
+                        raise RuntimeError(message) from exc
+                else:
+                    raise
         except Exception as exc:
             _set_status(asset, interval, {"status": "FAIL", "error": f"{type(exc).__name__}: {exc}"})
             raise

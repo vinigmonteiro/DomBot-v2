@@ -545,9 +545,9 @@ async def backtest(u, c):
         def run():
             f15, f1h, f1d, f4h = {}, {}, {}, {}
             for asset in ASSETS:
-                f15[asset] = candles(asset, "15m", 1200)
-                f1h[asset] = candles(asset, "1h", 1200)
-                f1d[asset] = candles(asset, "1d", 300)
+                f15[asset] = candles(asset, "15m", 1200, backtest_consensus=True)
+                f1h[asset] = candles(asset, "1h", 1200, backtest_consensus=True)
+                f1d[asset] = candles(asset, "1d", 300, backtest_consensus=True)
                 f4h[asset] = resample_4h(f1h[asset])
             return walk_forward(f15, f1h, f4h, f1d), source_health()
         report, validation_health = await asyncio.to_thread(run)
@@ -558,6 +558,11 @@ async def backtest(u, c):
             if state.get("status") == "OK":
                 coverage_text = f"{float(coverage):.2f}%" if coverage is not None else "não informado"
                 lines.append(f"{key}: OK | cobertura {coverage_text} | candles em quarentena {quarantined} | divergência atual {float(state.get('latest_divergence_pct', 0)):.3f}%")
+            elif state.get("status") == "OK_WITH_THIRD_SOURCE_REPAIR":
+                repairs = state.get("repaired_candles", [])
+                lines.append(f"{key}: OK COM CONSENSO 3 FONTES | {len(repairs)} candle(s) históricos substituídos no backtest por Binance OHLCV, confirmado pela Coinbase | série operacional Hyperliquid preservada")
+                for item in repairs:
+                    lines.append(f"  • {item['time']}: HL/Binance {item['hyperliquid_vs_binance_ohlc_pct']:.3f}% | Binance/Coinbase {item['binance_vs_coinbase_ohlc_pct']:.3f}%")
         for asset, modes in report.items():
             lines.append(f"\n{asset}")
             for mode, stats in modes.items():
