@@ -5,7 +5,7 @@ import logging
 from zoneinfo import ZoneInfo
 from .config import TOKEN,ALLOWED,DAILY_HOUR,RISK,MAX_POS,RR,MAX_ALLOCATION
 from .store import (init,balances,paused,set_paused,history,open_positions,performance,
-                    equity,FEE,get,score_history,score_statistics,opportunity_status,opportunity_events,strategy_performance)
+                    equity,FEE,get,score_history,score_statistics,opportunity_status,opportunity_events,strategy_performance,wallet_liquidation_summary)
 from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map, binance_market_map, source_health
 from .engine import cycle
 from .analysis import inspect
@@ -145,7 +145,8 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
         f"🟢 P&L não realizado estimado: US$ {unrealized:,.2f}" if unrealized >= 0 else f"🔴 P&L não realizado estimado: US$ {unrealized:,.2f}",
         f"{pnl_icon} Resultado combinado estimado: US$ {pnl_total:,.2f}",
         f"🧾 Taxa simulada por execução: {FEE:.2%}",
-        "━━━━━━━━━━━━━━━━━━━━",
+        f"ℹ️ Liquidações da carteira inicial (fora do P&L): US$ {wallet_liquidation_summary()[0]:,.2f} líquidos.",
+        "━━━━━━━━━━━━━━━━━━━━━━━━",
         "🛡️ 3. RISCO E ESTADO OPERACIONAL",
         f"🤖 Estado: {state}",
         f"🎯 Risco planejado por operação: {RISK:.1%} do patrimônio até o stop (não é o valor investido).",

@@ -276,8 +276,20 @@ def trade_count():
         return int(c.execute("SELECT COUNT(*) AS n FROM trades").fetchone()["n"])
 
 
+def wallet_liquidation_summary(since=None):
+    """Return net proceeds and fees from initial-wallet liquidations; never trading P&L."""
+    with db() as c:
+        sql = "SELECT COALESCE(SUM(qty*price-fee),0) AS proceeds, COALESCE(SUM(fee),0) AS fees FROM trades WHERE status='WALLET_SELL'"
+        params = ()
+        if since:
+            sql += " AND ts>=?"
+            params = (since,)
+        row = c.execute(sql, params).fetchone()
+    return float(row["proceeds"] or 0.0), float(row["fees"] or 0.0)
+
+
 def performance(prices):
-    """Return realized PAPER P&L, including zero-basis initial-wallet sales."""
+    """Return PAPER trading P&L from bot-managed positions only; wallet liquidations are excluded."""
     with db() as c:
         reset_at = c.execute("SELECT v FROM state WHERE k='portfolio_reset_at'").fetchone()
         if reset_at:
@@ -285,19 +297,10 @@ def performance(prices):
             position_realized = float(c.execute(
                 "SELECT COALESCE(SUM(realized_pnl),0) AS v FROM positions WHERE opened_at>=?", (cutoff,)
             ).fetchone()["v"])
-            # Initial inventory has zero acquisition basis by explicit portfolio policy.
-            wallet_realized = float(c.execute(
-                "SELECT COALESCE(SUM(qty*price-fee),0) AS v FROM trades "
-                "WHERE status='WALLET_SELL' AND ts>=?", (cutoff,)
-            ).fetchone()["v"])
         else:
             position_realized = float(c.execute(
                 "SELECT COALESCE(SUM(realized_pnl),0) AS v FROM positions"
             ).fetchone()["v"])
-            wallet_realized = float(c.execute(
-                "SELECT COALESCE(SUM(qty*price-fee),0) AS v FROM trades WHERE status='WALLET_SELL'"
-            ).fetchone()["v"])
-        realized = position_realized + wallet_realized
         rows = c.execute("SELECT * FROM positions WHERE status='OPEN'").fetchall()
     unrealized = 0.0
     for pos in rows:
@@ -305,11 +308,10 @@ def performance(prices):
         price = float(prices[pos["symbol"]])
         unrealized += (price - float(pos["entry_price"])) * qty
         unrealized -= float(pos["entry_fee_remaining"]) + qty * price * FEE
-    return realized, unrealized
-
+    return position_realized, unrealized
 
 def strategy_performance(prices):
-    """Return realized/unrealized P&L separated by DAY, SWING and initial wallet."""
+    """Return trading P&L by DAY/SWING; initial-wallet liquidations are excluded."""
     result = {"DAY": {"realized": 0.0, "unrealized": 0.0},
               "SWING": {"realized": 0.0, "unrealized": 0.0},
               "WALLET": {"realized": 0.0, "unrealized": 0.0}}
@@ -318,13 +320,11 @@ def strategy_performance(prices):
         cutoff = reset_at["v"] if reset_at else ""
         rows = c.execute("SELECT strategy_mode, realized_pnl FROM positions WHERE status<>'ARCHIVED' AND opened_at>=?", (cutoff,)).fetchall() if cutoff else c.execute("SELECT strategy_mode, realized_pnl FROM positions WHERE status<>'ARCHIVED'").fetchall()
         open_rows = c.execute("SELECT * FROM positions WHERE status='OPEN'").fetchall()
-        wallet_sql = "SELECT COALESCE(SUM(qty*price-fee),0) AS v FROM trades WHERE status='WALLET_SELL'"
-        wallet = c.execute(wallet_sql + (" AND ts>=?" if cutoff else ""), (cutoff,) if cutoff else ()).fetchone()["v"]
     for row in rows:
         mode = str(row["strategy_mode"] or "SWING").upper()
         if mode in result:
             result[mode]["realized"] += float(row["realized_pnl"] or 0.0)
-    result["WALLET"]["realized"] = float(wallet or 0.0)
+    result["WALLET"]["realized"] = 0.0
     for pos in open_rows:
         mode = str(pos["strategy_mode"] or "SWING").upper()
         if mode not in result:
