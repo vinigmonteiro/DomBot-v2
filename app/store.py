@@ -2,7 +2,7 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
-from .config import DB
+from .config import DB, MAX_AGGREGATE_RISK, MAX_POS
 
 INITIAL = {"SOL": 5.0, "HYPE": 5.0, "BTC": 0.01, "USD": 600.0}
 FEE = 0.001  # 0.10% por execução
@@ -148,7 +148,7 @@ def open_positions():
         ).fetchall()
 
 
-def open_position(symbol, qty, price, stop, target, rationale, strategy_mode="SWING", timeframe="4h"):
+def open_position(symbol, qty, price, stop, target, rationale, strategy_mode="SWING", timeframe="4h", equity_value=None, risk_per_unit=None):
     """Open a bot-owned PAPER position; initial wallet holdings are untouched."""
     symbol = symbol.upper()
     if symbol not in ("SOL", "HYPE", "BTC") or qty <= 0 or price <= 0:
@@ -157,10 +157,26 @@ def open_position(symbol, qty, price, stop, target, rationale, strategy_mode="SW
     fee = notional * FEE
     now = datetime.now(timezone.utc).isoformat()
     with db() as c:
+        # Serialize entry validation and ledger mutation. The engine's sizing check is
+        # repeated here so concurrent/manual cycles cannot overrun portfolio limits.
+        c.execute("BEGIN IMMEDIATE")
         row = c.execute("SELECT v FROM state WHERE k='bal_USD'").fetchone()
         cash = float(row["v"]) if row else INITIAL["USD"]
         if notional + fee > cash:
             return False
+        active = c.execute("SELECT COUNT(*) AS n FROM positions WHERE status='OPEN' AND qty>0").fetchone()["n"]
+        if int(active) >= MAX_POS:
+            return False
+        if equity_value is not None and risk_per_unit is not None:
+            equity_value = float(equity_value)
+            proposed_risk = float(qty) * float(risk_per_unit)
+            if equity_value <= 0 or proposed_risk <= 0:
+                return False
+            rows = c.execute("SELECT qty,entry_price,stop,entry_fee_remaining FROM positions WHERE status='OPEN'").fetchall()
+            committed = sum(max(0.0, (float(r['entry_price'])-float(r['stop']))*float(r['qty']) +
+                                float(r['entry_fee_remaining']) + float(r['qty'])*float(r['stop'])*FEE) for r in rows)
+            if committed + proposed_risk > equity_value * MAX_AGGREGATE_RISK + 1e-8:
+                return False
         c.execute("UPDATE state SET v=? WHERE k='bal_USD'", (str(cash - notional - fee),))
         c.execute(
             "INSERT INTO state(k,v) VALUES(?,?) "

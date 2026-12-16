@@ -44,6 +44,9 @@ GDELT_CACHE_MAX_AGE_SECONDS = 1800
 GDELT_429_COOLDOWN_SECONDS = max(900, int(os.getenv("GDELT_429_COOLDOWN_SECONDS", "1800")))
 GDELT_ERROR_COOLDOWN_SECONDS = max(300, int(os.getenv("GDELT_ERROR_COOLDOWN_SECONDS", "600")))
 GDELT_CACHE_STATE_KEY = "macro.gdelt_state.v1"
+BLS_CACHE_STATE_KEY = "macro.bls_state.v1"
+BLS_CACHE_TTL_SECONDS = max(3600, int(os.getenv("BLS_CACHE_TTL_SECONDS", "21600")))
+BLS_STALE_MAX_AGE_SECONDS = max(BLS_CACHE_TTL_SECONDS, int(os.getenv("BLS_STALE_MAX_AGE_SECONDS", "172800")))
 # TLS negotiation occurs inside urllib3's connect phase. A 5s connect timeout
 # was expiring during TLS before the 20s response-read timeout could apply.
 # Enforce a 15s floor even if an older Render variable still says 5.
@@ -173,7 +176,7 @@ def _period_key(point):
     return (int(point.get("year", 0)), int(str(point.get("period", "M00"))[1:] or 0))
 
 
-def _bls_latest():
+def _fetch_bls_latest():
     """Fetch public BLS observations and calculate CPI monthly/annual changes."""
     year = datetime.now(timezone.utc).year
     payload = {"seriesid": list(BLS_SERIES), "startyear": str(year - 1), "endyear": str(year)}
@@ -248,6 +251,51 @@ def _bls_latest():
     if not out:
         raise RuntimeError("BLS API não retornou observações mensais utilizáveis.")
     return out
+
+
+def _bls_latest():
+    """Use a persistent success cache to avoid burning the BLS daily request quota."""
+    cache = None
+    try:
+        from .store import db
+        with db() as conn:
+            row = conn.execute("SELECT v FROM state WHERE k=?", (BLS_CACHE_STATE_KEY,)).fetchone()
+        if row:
+            cache = json.loads(row[0])
+    except Exception as exc:
+        log.warning("Cache BLS indisponível: %s", type(exc).__name__)
+    now = time.time()
+    if cache and isinstance(cache.get("items"), list):
+        age = max(0.0, now - float(cache.get("cached_at", 0) or 0))
+        if age <= BLS_CACHE_TTL_SECONDS:
+            return [dict(item) for item in cache["items"] if isinstance(item, dict)]
+    try:
+        items = _fetch_bls_latest()
+        payload = {"cached_at": now, "items": items}
+        try:
+            from .store import db
+            with db() as conn:
+                conn.execute("INSERT INTO state(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                             (BLS_CACHE_STATE_KEY, json.dumps(payload, ensure_ascii=False)))
+        except Exception as exc:
+            log.warning("Não foi possível persistir cache BLS: %s", type(exc).__name__)
+        return items
+    except Exception:
+        if cache and isinstance(cache.get("items"), list):
+            age = max(0.0, now - float(cache.get("cached_at", 0) or 0))
+            if age <= BLS_STALE_MAX_AGE_SECONDS:
+                stale = []
+                for raw in cache["items"]:
+                    if not isinstance(raw, dict):
+                        continue
+                    item = dict(raw)
+                    item["stale"] = True
+                    item["cache_age_seconds"] = int(age)
+                    item["summary"] = (item.get("summary", "") + f" | Cache BLS de {int(age)}s; dado de contexto desatualizado, não conta como fonte atual disponível.").strip(" |")
+                    stale.append(item)
+                if stale:
+                    return stale
+        raise
 
 
 def _bea_api_request(dataset_name, table_name, frequency, years):

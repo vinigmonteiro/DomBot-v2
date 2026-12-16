@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from .config import RISK, MAX_POS, RR, MAX_ALLOCATION, MAX_AGGREGATE_RISK
 from .store import (balances, equity, open_position, close_position, open_positions,
                     paused, FEE, update_position_management, record_score_snapshot, put, get, sell_wallet_inventory)
-from .market import market_snapshot, ASSETS
+from .market import market_snapshot, ASSETS, execution_quality
 from .news import severe_news_alerts
 from .macro import collect as collect_macro
 from .strategy import evaluate, resample_4h, correlation_risk, select_strategy_candidate
@@ -34,6 +34,23 @@ def _aggregate_stop_risk(positions):
     return total
 
 
+
+def _day_trade_close_due(opened_at, now=None):
+    """Close Day Trades at/after 23:45 Brasilia, or immediately after a missed day boundary."""
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo("America/Sao_Paulo")
+    current = now or datetime.now(tz)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc).astimezone(tz)
+    else:
+        current = current.astimezone(tz)
+    opened = datetime.fromisoformat(str(opened_at).replace("Z", "+00:00"))
+    if opened.tzinfo is None:
+        opened = opened.replace(tzinfo=timezone.utc)
+    opened = opened.astimezone(tz)
+    return current.date() > opened.date() or (current.date() == opened.date() and current.hour * 60 + current.minute >= 23 * 60 + 45)
+
+
 def cycle():
     """Run independently per asset: one bad feed must not abort healthy assets."""
     frames, errors = market_snapshot(interval="15m", limit=250)
@@ -59,10 +76,7 @@ def cycle():
         # Day trades are closed at the first observed new Brasília calendar day.
         if mode == "DAY" and opened_at:
             try:
-                from zoneinfo import ZoneInfo
-                opened = datetime.fromisoformat(str(opened_at).replace("Z", "+00:00")).astimezone(ZoneInfo("America/Sao_Paulo"))
-                current = datetime.now(ZoneInfo("America/Sao_Paulo"))
-                if current.date() > opened.date():
+                if _day_trade_close_due(opened_at):
                     if frame is None:
                         notes.append(f"Posição Day Trade #{pos['id']} {symbol}: virada do dia detectada, mas sem candle validado para precificar o encerramento; posição mantida em segurança e novas entradas do ativo bloqueadas.")
                         continue
@@ -281,10 +295,30 @@ def cycle():
         qty = min(qty_risk, qty_cash, qty_allocation)
         if not _positive(qty) or qty * px < 10:
             continue
+        try:
+            quality = execution_quality(asset, qty * px)
+        except Exception as exc:
+            notes.append(f"{asset}: entrada PAPER bloqueada por qualidade de execução não validada (spread/profundidade/divergência): {type(exc).__name__}: {exc}.")
+            continue
+        # Simulated buy uses a conservative top-of-book adjusted price, never candle mid.
+        px = float(quality["paper_buy_price"])
+        stop = px - stop_multiple * atr
+        risk_per_unit = (px - stop) + (px + stop) * FEE
+        target = (px * (1 + FEE) + RR * risk_per_unit) / (1 - FEE)
+        if not _positive(risk_per_unit):
+            continue
+        qty_risk = risk_cash / risk_per_unit
+        qty_cash = max(0.0, b["USD"] / ((1 + FEE) * px))
+        qty_allocation = max(0.0, (eq * MAX_ALLOCATION) / ((1 + FEE) * px))
+        qty = min(qty, qty_risk, qty_cash, qty_allocation)
+        if not _positive(qty) or qty * px < 10:
+            continue
         rationale = (f"PAPER híbrido {mode}: {result['strategy']} | horizonte {result.get('timeframe')} | regime {result['regime']} | score {result['score']}/100. "
                      f"Motivos: {'; '.join(result['reasons'])}. Risco-base {RISK:.1%}; ajuste macro {macro_multiplier:.2f}x; "
-                     f"ajuste por correlação {correlation_multiplier:.2f}x (pares: {correlation_values}); stop ${stop:.6f}; alvo ${target:.6f}; RR mínimo {RR:.2f}:1.")
-        pid = open_position(asset, qty, px, stop, target, rationale, strategy_mode=mode, timeframe=result.get("timeframe", "4h"))
+                     f"ajuste por correlação {correlation_multiplier:.2f}x (pares: {correlation_values}); spread {quality['spread_bps']:.1f} bps; slippage estimado {quality['estimated_slippage_bps']:.1f} bps; profundidade topo US$ {quality['top_level_depth_usd']:.2f}; stop ${stop:.6f}; alvo ${target:.6f}; RR mínimo {RR:.2f}:1.")
+        pid = open_position(asset, qty, px, stop, target, rationale,
+                            strategy_mode=mode, timeframe=result.get("timeframe", "4h"),
+                            equity_value=eq, risk_per_unit=risk_per_unit)
         if pid:
             notes.append(f"COMPRA PAPER #{pid}: {qty:.6f} {asset} @ ${px:.4f}; {mode}; score {result['score']}/100; {result['strategy']}; alocação máxima {MAX_ALLOCATION:.0%}; risco ajustado por correlação {correlation_multiplier:.2f}x; stop ${stop:.4f}; alvo ${target:.4f}.")
             b = balances(); active = list(open_positions()); active_symbols = {p["symbol"] for p in active}

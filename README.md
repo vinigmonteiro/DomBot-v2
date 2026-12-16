@@ -1,8 +1,8 @@
-# DomBot Intelligence 2.8.2 — PAPER ONLY
+# DomBot Intelligence 2.9.1 — PAPER ONLY
 
 Versão híbrida com seleção automática entre Day Trade e Swing Trade.
 
-- Day Trade: 15m + confirmação 1h; encerramento no primeiro ciclo após a virada do dia em Brasília.
+- Day Trade: 15m + confirmação 1h/4h; encerramento a partir de 23h45 em Brasília, com recuperação após reinicialização.
 - Swing Trade: 4h + confirmação diária; stop ATR mais amplo.
 - Alocação máxima: 15% do patrimônio por operação.
 - Risco planejado máximo: 10% do patrimônio até o stop, antes dos redutores macro/correlação.
@@ -21,6 +21,35 @@ Versão híbrida com seleção automática entre Day Trade e Swing Trade.
 A versão continua exclusivamente PAPER. Não conecta endpoints de envio de ordens reais. Consulte `RELEASE_NOTES_2.8.2.md` para detalhes.
 
 
-### Controle de risco agregado (2.9.0)
+### Controle de risco agregado (2.9.1)
 
 `MAX_AGGREGATE_RISK` limita o risco financeiro estimado combinado das posições abertas. Padrão: `0.05` (5% do patrimônio). O limite é um bloqueio de novas entradas; não força liquidação de posições existentes.
+
+
+## Segurança de execução e validação (2.9.1)
+
+- O risco agregado padrão é 5% do patrimônio; a validação final ocorre dentro da transação SQLite antes de gravar uma nova posição.
+- O limite de até cinco posições também é revalidado atomicamente no banco.
+- Entradas PAPER exigem leitura do livro Hyperliquid Spot e do bookTicker Binance Spot. Spread máximo padrão: 30 bps; divergência máxima de mid: 1%; profundidade do melhor nível deve cobrir 1,25x o notional simulado.
+- O preço simulado de compra incorpora meia largura do maior spread observado. Nenhuma ordem real é enviada.
+- BLS API usa cache persistente de 6 horas e fallback contextual de até 48 horas, sempre marcado como desatualizado e sem contar como fonte atual.
+- Diagnósticos de volume exibem quatro casas decimais.
+- `/backtest` executa walk-forward sem look-ahead: sinal em candle fechado, entrada no candle seguinte, stop prioritário em colisão intrabar, taxas e slippage conservador de 10 bps por lado. O P&L é reportado por unidade, não como retorno da carteira.
+
+## Variáveis opcionais 2.9.1
+
+- `MAX_AGGREGATE_RISK=0.05` — teto de risco agregado (máximo permitido pelo código: 10%).
+- `MAX_EXECUTION_SPREAD_BPS=30` — spread máximo por fonte, em basis points.
+- `MAX_BOOK_DIVERGENCE_PCT=1.0` — divergência máxima entre preços médios dos livros.
+- `MIN_TOP_BOOK_DEPTH_MULTIPLE=1.25` — profundidade mínima do melhor nível como múltiplo do notional.
+- `BLS_CACHE_TTL_SECONDS=21600` — validade do cache BLS (6 horas).
+- `BLS_STALE_MAX_AGE_SECONDS=172800` — idade máxima para fallback BLS (48 horas).
+
+## Implantação segura
+
+1. Faça backup do Persistent Disk/SQLite no Render antes do deploy.
+2. Atualize o código sem remover o disco montado em `/data`.
+3. Preserve `DB_PATH=/data/dombot.sqlite3`, o token Telegram (rotacionado após exposição) e a chave BEA (também rotacionada após exposição).
+4. Não envie bancos SQLite locais no repositório ou pacote de deploy. O ZIP desta versão não contém banco de dados.
+5. Após deploy, confira `/saude`, `/carteira`, `/operacoes`, `/risco`, `/desempenho` e execute `/backtest`.
+6. Mantenha PAPER ONLY. A leitura de livros é somente leitura; nenhuma API de envio de ordens foi adicionada.

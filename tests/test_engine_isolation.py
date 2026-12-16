@@ -56,6 +56,7 @@ class EngineIsolationTests(unittest.TestCase):
              patch.object(engine, "balances", return_value={"USD": 200, "SOL": 5, "HYPE": 5, "BTC": .01}), \
              patch.object(engine, "open_positions", return_value=[]), \
              patch.object(engine, "open_position", return_value=123) as open_pos, \
+             patch.object(engine, "execution_quality", return_value={"paper_buy_price": 100.1, "spread_bps": 5.0, "estimated_slippage_bps": 2.5, "top_level_depth_usd": 1000.0}), \
              patch.object(engine, "correlation_risk", return_value=(1.0, {})), \
              patch.object(engine, "severe_news_alerts", return_value={"SOL": [], "HYPE": [], "BTC": []}), \
              patch.object(engine, "paused", return_value=False):

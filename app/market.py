@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
 import time
+import os
 
 import pandas as pd
 import requests
@@ -32,6 +33,9 @@ BINANCE_INFO_TTL_SECONDS = 6 * 60 * 60
 MAX_CROSS_SOURCE_DIVERGENCE_PCT = 1.0
 MIN_COMMON_CANDLES = 3
 ISOLATED_OUTLIER_NEIGHBOR_TOLERANCE_PCT = 1.0
+MAX_EXECUTION_SPREAD_BPS = max(5.0, min(100.0, float(os.getenv("MAX_EXECUTION_SPREAD_BPS", "30"))))
+MAX_BOOK_DIVERGENCE_PCT = max(0.1, min(2.0, float(os.getenv("MAX_BOOK_DIVERGENCE_PCT", "1.0"))))
+MIN_TOP_BOOK_DEPTH_MULTIPLE = max(1.0, min(3.0, float(os.getenv("MIN_TOP_BOOK_DEPTH_MULTIPLE", "1.25"))))
 _spot_market_cache = {}
 _spot_meta_loaded_at = 0.0
 _binance_market_cache = {}
@@ -310,6 +314,72 @@ def candles(asset, interval="15m", limit=250):
     # Hyperliquid remains the primary indicator/volume series; Binance validates it.
     return primary.tail(limit).reset_index(drop=True)
 
+
+
+def _book_levels(levels):
+    """Normalize exchange level arrays into (price, base quantity) tuples."""
+    out = []
+    for level in levels or []:
+        try:
+            if isinstance(level, dict):
+                price, size = float(level["px"]), float(level["sz"])
+            else:
+                price, size = float(level[0]), float(level[1])
+            if price > 0 and size > 0:
+                out.append((price, size))
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+    return out
+
+
+def execution_quality(asset, notional_usd, max_spread_bps=None, max_divergence_pct=None):
+    """Read-only top-of-book validation for PAPER fills; never submits orders."""
+    asset = str(asset).upper()
+    max_spread_bps = MAX_EXECUTION_SPREAD_BPS if max_spread_bps is None else float(max_spread_bps)
+    max_divergence_pct = MAX_BOOK_DIVERGENCE_PCT if max_divergence_pct is None else float(max_divergence_pct)
+    if asset not in ASSETS or float(notional_usd) <= 0:
+        raise ValueError("Ativo ou notional inválido para validação de execução.")
+    pair = _load_spot_markets()[asset]
+    hl_payload = _post_info({"type": "l2Book", "coin": pair})
+    levels = hl_payload.get("levels", []) if isinstance(hl_payload, dict) else []
+    if len(levels) < 2:
+        raise RuntimeError(f"Livro Hyperliquid inválido para {asset}.")
+    hl_bids, hl_asks = _book_levels(levels[0]), _book_levels(levels[1])
+    if not hl_bids or not hl_asks:
+        raise RuntimeError(f"Livro Hyperliquid sem bid/ask válido para {asset}.")
+    symbol = _load_binance_markets()[asset]
+    response = requests.get(f"{BINANCE_DATA_URL}/api/v3/ticker/bookTicker",
+                            params={"symbol": symbol}, timeout=(4, 10), headers=HEADERS)
+    response.raise_for_status()
+    book = response.json()
+    bn_bid, bn_ask = float(book["bidPrice"]), float(book["askPrice"])
+    if min(bn_bid, bn_ask) <= 0 or bn_bid >= bn_ask:
+        raise RuntimeError(f"BookTicker Binance inválido para {asset}.")
+    hl_bid, hl_ask = hl_bids[0][0], hl_asks[0][0]
+    if hl_bid >= hl_ask:
+        raise RuntimeError(f"Livro Hyperliquid cruzado/inválido para {asset}.")
+    hl_mid, bn_mid = (hl_bid + hl_ask) / 2, (bn_bid + bn_ask) / 2
+    divergence = abs(hl_mid / bn_mid - 1.0) * 100.0
+    hl_spread = (hl_ask - hl_bid) / hl_mid * 10000.0
+    bn_midpoint = (bn_bid + bn_ask) / 2
+    bn_spread = (bn_ask - bn_bid) / bn_midpoint * 10000.0
+    # Conservative executable depth: only visible best-level liquidity is credited.
+    buy_depth_usd = hl_asks[0][0] * hl_asks[0][1]
+    sell_depth_usd = hl_bids[0][0] * hl_bids[0][1]
+    depth = min(buy_depth_usd, sell_depth_usd)
+    if divergence > max_divergence_pct:
+        raise RuntimeError(f"Divergência de preço no livro {asset}: {divergence:.3f}% > {max_divergence_pct:.2f}%.")
+    if max(hl_spread, bn_spread) > max_spread_bps:
+        raise RuntimeError(f"Spread excessivo {asset}: Hyperliquid {hl_spread:.1f} bps; Binance {bn_spread:.1f} bps; limite {max_spread_bps:.1f} bps.")
+    if depth < float(notional_usd) * MIN_TOP_BOOK_DEPTH_MULTIPLE:
+        raise RuntimeError(f"Profundidade insuficiente {asset}: melhor nível US$ {depth:.2f} para ordem simulada US$ {float(notional_usd):.2f}.")
+    # Paper execution is deliberately conservative: mid plus half the larger spread.
+    estimated_slippage_bps = max(hl_spread, bn_spread) / 2.0
+    return {"mid": hl_mid, "bid": hl_bid, "ask": hl_ask, "spread_bps": max(hl_spread, bn_spread),
+            "cross_source_divergence_pct": divergence, "top_level_depth_usd": depth,
+            "estimated_slippage_bps": estimated_slippage_bps,
+            "paper_buy_price": hl_mid * (1 + estimated_slippage_bps / 10000.0),
+            "paper_sell_price": hl_mid * (1 - estimated_slippage_bps / 10000.0)}
 
 def market_snapshot(interval="15m", limit=250):
     frames, errors = {}, {}

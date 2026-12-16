@@ -213,7 +213,7 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
             *([f"⛔ Bloqueios: {'; '.join(result.get('blockers', []))}"] if result['score'] >= 75 and not result['eligible'] else []),
             f"{decision_tf} — RSI: {sig['rsi']:.1f} | EMA9: US$ {sig['ema9']:,.4f} | EMA21: US$ {sig['ema21']:,.4f}",
             f"{decision_tf} — SMA20: US$ {sig['sma20']:,.4f} | SMA50: US$ {sig['sma50']:,.4f} | MACD: {macd_state}",
-            f"{decision_tf} — ATR: US$ {sig['atr']:,.4f} ({result['atr_pct']:.2f}%) | Volume: {sig['vol_ratio']:.2f}x média",
+            f"{decision_tf} — ATR: US$ {sig['atr']:,.4f} ({result['atr_pct']:.2f}%) | Volume: {sig['vol_ratio']:.4f}x média",
             f"{confirm_tf} — EMA9 {'acima' if slow['ema9'] > slow['ema21'] else 'abaixo'} da EMA21 | preço {'acima' if slow['close'] > slow['sma20'] else 'abaixo'} da SMA20",
             f"4h — confirmação: {'POSITIVA' if result['trend_4h'] else ('NEGATIVA' if result['four']['ema9'] < result['four']['ema21'] and result['four']['close'] < result['four']['sma20'] else 'NEUTRA')}",
             "🔎 Diagnóstico: " + "; ".join(result["reasons"]),
@@ -303,14 +303,14 @@ async def oportunidades(u, c):
         h4 = "ALTA" if r["trend_4h"] else ("BAIXA" if r["four"]["ema9"] < r["four"]["ema21"] and r["four"]["close"] < r["four"]["sma20"] else "NEUTRA")
         score_gap_label = "mínimo atingido" if r["score"] >= 75 else f"faltam {r['score_gap']} pontos"
         lines += [f"\n{state} {asset} | Score {r['score']}/100 | {score_gap_label} | Regime: {r['regime']}",
-                  f"Horizonte: {r['strategy_mode']} ({r['timeframe']}) | Estratégia: {r['strategy']} | RSI: {r['fast']['rsi']:.1f} | Volume: {r['fast']['vol_ratio']:.2f}x",
+                  f"Horizonte: {r['strategy_mode']} ({r['timeframe']}) | Estratégia: {r['strategy']} | RSI: {r['fast']['rsi']:.1f} | Volume: {r['fast']['vol_ratio']:.4f}x",
                   f"Confirmações: {'1h' if r['strategy_mode']=='DAY' else '1d'} {'ALTA' if (r['trend_1h'] if r['strategy_mode']=='DAY' else r.get('trend_daily')) else 'BAIXA/NEUTRA'} | 4h {h4}",
                   "Motivos: " + "; ".join(r["reasons"]),
                   "Scores: " + " | ".join(f"{k} {v:.0f}" for k,v in r["scores"].items()),
                   "Detalhamento: " + " | ".join(f"{name} {value:.0f}" for name,value in r["score_parts"][r["strategy"]].items()),
                   f"Momentum: {_momentum_description(r['momentum'])} | aceleração normalizada: {r['momentum']['acceleration']:+.3f} ATR",
                   f"MACD: {'acima' if r['fast']['macd'] > r['fast']['signal'] else 'abaixo'} da linha de sinal | histograma: {'positivo' if r['momentum'].get('histogram', 0) > 0 else 'negativo'}",
-                  f"Volume exigido: {'0,75x' if r['strategy'] == 'TENDÊNCIA' else ('1,20x' if r['strategy'] == 'ROMPIMENTO' else 'ponderado; reversão não usa corte fixo de elegibilidade')} | atual: {r['fast']['vol_ratio']:.2f}x",
+                  f"Volume exigido: {'0,75x' if r['strategy'] == 'TENDÊNCIA' else ('1,20x' if r['strategy'] == 'ROMPIMENTO' else 'ponderado; reversão não usa corte fixo de elegibilidade')} | atual: {r['fast']['vol_ratio']:.4f}x",
                   f"Divergência altista RSI: {'SIM' if r['bullish_divergence'] else 'não detectada'}"]
         lifecycle = opportunity_status(asset)
         if lifecycle:
@@ -336,7 +336,7 @@ async def estrategia(u, c):
         "• Divergência: procura fundos descendentes no preço acompanhados por fundos ascendentes no RSI; é um alerta, não um sinal isolado.\n"
         "• Pré-entrada: identifica scores de 60 a 74 e lista as confirmações pendentes; não autoriza ordem.\n"
         "• Correlação: reduz o risco dimensionado quando uma nova posição tem alta correlação com posições abertas.\n"
-        "• Day Trade: avaliação em 15m/1h; encerramento na virada do dia em Brasília.\n"
+        "• Day Trade: avaliação em 15m/1h/4h; encerramento a partir de 23h45 em Brasília, com recuperação após reinicialização.\n"
         "• Swing Trade: avaliação em 4h com confirmação diária; stop ATR mais amplo.\n"
         "• Seleção automática entre Day Trade e Swing Trade conforme score e elegibilidade.\n"
         "• Entrada: score mínimo 75/100, filtros específicos e confirmação dos respectivos horizontes.\n"
@@ -366,7 +366,7 @@ async def diagnostico(u, c):
         ]
         lines.append(f"\n{asset} | {mode} ({r.get('timeframe')}) | {r['score']}/100 | {r['regime']} | {r['strategy']}")
         lines.extend(("🟢 " if ok else "🟡 ") + label for label, ok in checks)
-        lines.append(f"Volume relativo: {f['vol_ratio']:.2f}x | mínimo de elegibilidade: {'0,75x' if r['strategy'] == 'TENDÊNCIA' else ('1,20x' if r['strategy'] == 'ROMPIMENTO' else 'condição técnica de reversão')}")
+        lines.append(f"Volume relativo: {f['vol_ratio']:.4f}x | mínimo de elegibilidade: {'0,75x' if r['strategy'] == 'TENDÊNCIA' else ('1,20x' if r['strategy'] == 'ROMPIMENTO' else 'condição técnica de reversão')}")
         lines.append(f"MACD: {'acima' if f['macd'] > f['signal'] else 'abaixo'} da linha de sinal | histograma: {'positivo' if r['momentum'].get('histogram', 0) > 0 else 'negativo'}")
         lines.append("Pontuação por fator: " + " | ".join(f"{k} {v}" for k,v in r["score_parts"][r["strategy"]].items()))
         lines.append("Estado da entrada: " + _entry_state(r))
@@ -535,11 +535,32 @@ async def correlacao(u, c):
 
 async def backtest(u, c):
     if not await guard(u): return
-    await u.message.reply_text(
-        "🧪 BACKTEST — STATUS\nAinda não há um backtest walk-forward validado nesta versão. "
-        "Não vou apresentar win rate, profit factor ou drawdown sem simular entradas, saídas, taxas e candles históricos sem look-ahead. "
-        "O motor adaptativo está registrando os motivos das decisões; a próxima etapa é implementar e validar o simulador histórico antes de usar métricas para ajustar a estratégia."
-    )
+    await u.message.reply_text("🧪 BACKTEST WALK-FORWARD iniciado. Buscando candles fechados e validados; isso pode levar alguns minutos.")
+    try:
+        import asyncio
+        from .market import candles, ASSETS
+        from .strategy import resample_4h
+        from .backtest import walk_forward
+        def run():
+            f15, f1h, f1d, f4h = {}, {}, {}, {}
+            for asset in ASSETS:
+                f15[asset] = candles(asset, "15m", 1200)
+                f1h[asset] = candles(asset, "1h", 1200)
+                f1d[asset] = candles(asset, "1d", 300)
+                f4h[asset] = resample_4h(f1h[asset])
+            return walk_forward(f15, f1h, f4h, f1d)
+        report = await asyncio.to_thread(run)
+        lines = ["🧪 BACKTEST WALK-FORWARD — PAPER | sem look-ahead", "Entradas no próximo candle; stop tem prioridade se stop e alvo ocorrerem no mesmo candle; taxas e slippage conservador de 10 bps por lado."]
+        for asset, modes in report.items():
+            lines.append(f"\n{asset}")
+            for mode, stats in modes.items():
+                pf = "∞" if stats["profit_factor"] == float("inf") else f"{stats['profit_factor']:.2f}"
+                lines.append(f"{mode}: {stats['trades']} operações | acerto {stats['win_rate_pct']:.1f}% | PF {pf} | P&L/unidade ${stats['net_pnl_per_unit']:.4f} | DD máx./unidade ${stats['max_drawdown_per_unit']:.4f}")
+        lines.append("\n⚠️ Resultados históricos não garantem desempenho futuro. P&L por unidade não é retorno da carteira; não considera sizing histórico nem impacto além do slippage fixo.")
+        await send_report_chunks(u.message.reply_text, "\n".join(lines))
+    except Exception as exc:
+        logger.exception("Backtest walk-forward falhou")
+        await u.message.reply_text(f"⚠️ Backtest não concluído: {type(exc).__name__}: {str(exc)[:500]}. Nenhuma métrica foi inventada.")
 
 
 async def send_report_chunks(send, text):
@@ -560,7 +581,7 @@ async def mercado(u,c):
     lines=["📈 MERCADO — CANDLES DE 15 MINUTOS"]
     for a in ("SOL","HYPE","BTC"):
         try:
-            s=inspect(a); lines.append(f"{'🟢' if s['ema9']>s['ema21'] else '🔴'} {a}: US$ {s['close']:.4f} | RSI {s['rsi']:.1f} | EMA9/21 {'alta' if s['ema9']>s['ema21'] else 'baixa'} | volume {s['vol_ratio']:.2f}x")
+            s=inspect(a); lines.append(f"{'🟢' if s['ema9']>s['ema21'] else '🔴'} {a}: US$ {s['close']:.4f} | RSI {s['rsi']:.1f} | EMA9/21 {'alta' if s['ema9']>s['ema21'] else 'baixa'} | volume {s['vol_ratio']:.4f}x")
         except Exception as e: lines.append(f"{a}: dados indisponíveis ({e})")
     await u.message.reply_text("\n".join(lines))
 async def operacoes(u,c):
@@ -577,7 +598,7 @@ async def resultado(u,c):
     )
 async def risco(u,c):
     if not await guard(u): return
-    from .config import RISK, MAX_POS, RR, MAX_ALLOCATION
+    from .config import RISK, MAX_POS, RR, MAX_ALLOCATION, MAX_AGGREGATE_RISK
     positions = open_positions()
     marks = prices()
     total_equity = equity(marks)
@@ -593,7 +614,7 @@ async def risco(u,c):
         f"🛡️ PERFIL DE RISCO — MODERADO-AGRESSIVO\n🎯 Risco planejado máximo: {RISK:.1%} por operação | "
         f"alocação máxima {MAX_ALLOCATION:.0%} do patrimônio por operação | até {MAX_POS} posições | "
         f"RR mínimo {RR:.1f}:1 | spot sem alavancagem; PAPER híbrido Day Trade + Swing Trade.\n"
-        f"\n📌 Posições abertas: {len(positions)}.\n📉 Risco agregado estimado até os stops: US$ {aggregate_stop_risk:,.2f} ({aggregate_pct:.2f}% do patrimônio).\n"
+        f"\n📌 Posições abertas: {len(positions)}.\n📉 Risco agregado estimado até os stops: US$ {aggregate_stop_risk:,.2f} ({aggregate_pct:.2f}% do patrimônio). Teto para novas entradas: {MAX_AGGREGATE_RISK:.1%}.\n"
         f"💵 Caixa inicial da carteira 2.8.0: US$ 600 + 5 SOL + 5 HYPE + 0,01 BTC.\n🔓 Saldos iniciais podem ser vendidos pela estratégia."
     )
 async def pausar(u,c):
