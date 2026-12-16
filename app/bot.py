@@ -567,7 +567,10 @@ async def backtest(u, c):
         await send_report_chunks(u.message.reply_text, "\n".join(lines))
     except Exception as exc:
         logger.exception("Backtest walk-forward falhou")
-        await u.message.reply_text(f"⚠️ Backtest não concluído: {type(exc).__name__}: {str(exc)[:500]}. Nenhuma métrica foi inventada.")
+        # Preserve the full forensic diagnostic (including Coinbase audit details).
+        # Telegram messages are split safely instead of truncating the exception.
+        diagnostic = f"⚠️ Backtest não concluído: {type(exc).__name__}: {exc}\n\nNenhuma métrica foi inventada."
+        await send_report_chunks(u.message.reply_text, diagnostic)
 
 
 async def send_report_chunks(send, text):
