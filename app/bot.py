@@ -877,7 +877,7 @@ async def saude(u, c):
         bn_pairs = binance_market_map()
         lines.append("🔎 Hyperliquid: " + " | ".join(f"{a}: {hl_pairs[a]}" for a in ("SOL", "HYPE", "BTC")))
         lines.append("🔎 Binance: " + " | ".join(f"{a}: {bn_pairs[a]}" for a in ("SOL", "HYPE", "BTC")))
-        lines.append("🔎 Coinbase (auditoria histórica sob divergência): " + " | ".join(
+        lines.append("🔎 Coinbase (contingência automática): " + " | ".join(
             f"{a}: {COINBASE_PRODUCTS[a]}" for a in ("SOL", "HYPE", "BTC")))
     except Exception as exc:
         lines.append(f"⚠️ Metadata de uma das fontes indisponível: {type(exc).__name__}: {exc}")
@@ -906,8 +906,11 @@ async def saude(u, c):
         checks = []
         for interval in ("4h", "1d"):
             item = health.get(f"{asset}_{interval}", {})
-            if item.get("status") == "OK":
-                detail = f"{interval}: máx. {item.get('max_divergence_pct', 0):.3f}% | último {item.get('latest_divergence_pct', 0):.3f}%"
+            if item.get("status") in {"OK", "OK_WITH_FALLBACK"}:
+                source_label = (f" | contingência: {item.get('analysis_source')} + {item.get('validation_source')} "
+                                f"(falha em {item.get('failed_source')}: {item.get('failed_source_error', 'erro não detalhado')})"
+                                if item.get("status") == "OK_WITH_FALLBACK" else "")
+                detail = f"{interval}: máx. {item.get('max_divergence_pct', 0):.3f}% | último {item.get('latest_divergence_pct', 0):.3f}%{source_label}"
                 quarantined = item.get("quarantined_candles", [])
                 if quarantined:
                     anomaly = quarantined[0]
@@ -918,7 +921,7 @@ async def saude(u, c):
                 checks.append(f"{interval}: FALHA ({item.get('error', 'sem detalhe')})")
         if checks:
             lines.append(f"🔁 {asset} validação cruzada: " + " | ".join(checks))
-    lines.append("ℹ️ Indicadores e volume calculados sobre Hyperliquid; Binance valida a série operacional. Coinbase é consultada somente como terceira referência de auditoria quando HL/Binance divergem. Coinbase não gera sinais nem substitui fontes. Divergência acima de 1,00% bloqueia entradas/backtest; auditoria de três fontes é diagnóstica e não libera dados automaticamente.")
+    lines.append("ℹ️ Hyperliquid é a fonte primária e Binance valida a série operacional. Se uma delas falhar na consulta, Coinbase é acionada automaticamente; a fonte remanescente e Coinbase precisam concordar dentro de 1,00%. Se ambas as fontes principais falharem, a análise é bloqueada. Toda contingência fica registrada por ativo e intervalo.")
     try:
         from .macro import last_snapshot
         macro_snapshot = last_snapshot()

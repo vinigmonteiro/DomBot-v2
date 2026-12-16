@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.11.1 — Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.11.2 — Swing & Position / PAPER ONLY
 
 ## Escopo operacional
 - **Swing Trade:** decisão em candles fechados de 4h, com confirmação diária (1d).
@@ -7,7 +7,14 @@
 - **PAPER exclusivo:** nenhuma ordem real é enviada.
 - Ativos operacionais: SOL, HYPE e BTC; os três podem ser comprados e vendidos pelo motor PAPER.
 
-## Carteira inicial 2.11.0 (mantida na 2.11.1)
+## Fontes de mercado e contingência automática
+- Hyperliquid Spot é a fonte primária; Binance Spot faz a validação cruzada normal.
+- Se exatamente uma dessas consultas falhar, Coinbase é acionada automaticamente como terceira fonte. A fonte principal remanescente e Coinbase precisam apresentar candles sincronizados e divergência de até 1,00%.
+- Se ambas as fontes principais falharem, se Coinbase não retornar dados válidos/frescos ou se as duas fontes sobreviventes divergirem acima de 1,00%, a análise/entrada permanece bloqueada. Coinbase sozinha nunca gera sinal.
+- Quando Hyperliquid falhar, a série Binance validada pela Coinbase pode alimentar a análise; quando Binance falhar, Hyperliquid continua como série de análise, validada pela Coinbase. A contingência e a fonte que falhou são registradas em `/saude`.
+- Coinbase 4h é agregada a partir de quatro candles 1h completos; Position semanal continua derivada de candles diários completos.
+
+## Carteira inicial 2.11.0 (mantida na 2.11.2)
 - Caixa: **US$ 500,00**.
 - HYPE: **19,08 unidades**, custo médio **US$ 37,89** (custo total US$ 722,9412).
 - SOL: **0**; BTC: **0**.
@@ -37,10 +44,10 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 - O ZIP não inclui banco de dados nem credenciais.
 
 ## Verificação após deploy
-1. `/saude`: confirmar 2.11.1, PAPER, Swing + Position e Day Trade desativado.
+1. `/saude`: confirmar 2.11.2, PAPER, Swing + Position e Day Trade desativado.
 2. `/carteira`: confirmar US$ 500, 19,08 HYPE, SOL 0 e BTC 0.
 3. `/risco`: confirmar 10%, alocação 15%, risco agregado 5%, até 5 posições e RR 2:1.
-4. `/operacoes`: confirmar histórico anterior zerado.
+4. `/operacoes`: confirmar que o histórico persistido foi preservado e não houve reset adicional.
 5. `/desempenho`: confirmar P&L inicial zerado e custo médio HYPE US$ 37,89.
 6. Após as verificações, iniciar o teste de 7 dias sem atualizações.
 

@@ -1,8 +1,8 @@
-"""Read-only market adapter: Hyperliquid primary, Binance cross-check, Coinbase audit.
+"""Read-only market adapter with three-source failover.
 
-Hyperliquid remains the primary analysis series. Binance validates the live
-series. Coinbase is queried only when Hyperliquid/Binance history materially
-diverges; it is an independent audit reference and never supplies signals.
+Hyperliquid is primary and Binance cross-checks it. If either query fails,
+Coinbase is fetched as a contingency source and the two surviving venues must
+agree before analysis can continue. A lone source never authorizes signals.
 """
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -17,7 +17,7 @@ HEADERS = {"User-Agent": "DomBot-Intelligence/2.6.2-paper", "Content-Type": "app
 HYPERLIQUID_URL = "https://api.hyperliquid.xyz/info"
 BINANCE_DATA_URL = "https://data-api.binance.vision"
 COINBASE_DATA_URL = "https://api.exchange.coinbase.com"
-MARKET_PROVIDER = "Hyperliquid Spot + Binance Spot (validação cruzada) + Coinbase (auditoria sob divergência)"
+MARKET_PROVIDER = "Hyperliquid Spot + Binance Spot (validação cruzada) + Coinbase (contingência automática)"
 GRANULARITY = {"1m": 60, "3m": 180, "5m": 300, "15m": 900,
                "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400,
                "8h": 28800, "12h": 43200, "1d": 86400}
@@ -214,29 +214,32 @@ def _binance_candles(asset, interval, limit):
 
 
 def _coinbase_candles_window(asset, interval, start, end):
-    """Fetch a small, bounded Coinbase Exchange OHLCV window for forensic audit only."""
-    if interval not in {"1m", "5m", "15m", "1h", "1d"}:
-        raise RuntimeError(f"Coinbase não oferece granularidade direta para {interval}.")
+    """Fetch a bounded Coinbase OHLCV window; derive 4h bars from complete 1h bars."""
+    if interval not in {"1m", "5m", "15m", "1h", "4h", "1d"}:
+        raise RuntimeError(f"Coinbase não oferece granularidade para {interval}.")
     product = COINBASE_PRODUCTS.get(str(asset).upper())
     if not product:
         raise RuntimeError(f"Produto Coinbase não configurado para {asset}.")
-    seconds = GRANULARITY[interval]
+    source_interval = "1h" if interval == "4h" else interval
+    source_seconds = GRANULARITY[source_interval]
+    target_seconds = GRANULARITY[interval]
     start_ts = int(pd.Timestamp(start).timestamp())
     end_ts = int(pd.Timestamp(end).timestamp())
     if end_ts <= start_ts:
         raise RuntimeError("Janela histórica Coinbase inválida.")
+    cursor = (start_ts // source_seconds) * source_seconds
+    end_bound = ((end_ts + source_seconds - 1) // source_seconds) * source_seconds
     rows = []
     # Coinbase returns [time, low, high, open, close, volume], newest first,
     # with a hard limit of 300 buckets per request.
-    cursor = start_ts
-    while cursor < end_ts:
-        chunk_end = min(end_ts, cursor + 299 * seconds)
+    while cursor < end_bound:
+        chunk_end = min(end_bound, cursor + 299 * source_seconds)
         response = requests.get(
             f"{COINBASE_DATA_URL}/products/{product}/candles",
-            params={"granularity": seconds,
+            params={"granularity": source_seconds,
                     "start": pd.to_datetime(cursor, unit="s", utc=True).isoformat(),
                     "end": pd.to_datetime(chunk_end, unit="s", utc=True).isoformat()},
-            headers={"User-Agent": "DomBot-Intelligence/2.9.4-paper", "Accept": "application/json"},
+            headers={"User-Agent": "DomBot-Intelligence/2.11.2-paper", "Accept": "application/json"},
             timeout=(5, 15),
         )
         response.raise_for_status()
@@ -255,7 +258,28 @@ def _coinbase_candles_window(asset, interval, start, end):
     frame = _to_frame(rows)
     frame = frame.loc[(frame.time >= pd.to_datetime(start_ts, unit="s", utc=True)) &
                       (frame.time <= pd.to_datetime(end_ts, unit="s", utc=True))].copy()
+    if interval == "4h":
+        frame = frame.set_index("time").sort_index()
+        grouped = frame.resample("4h", label="left", closed="left", origin="epoch")
+        frame = grouped.agg({"open": "first", "high": "max", "low": "min",
+                             "close": "last", "volume": "sum"})
+        counts = grouped["close"].count()
+        frame = frame.loc[counts == 4].reset_index()
+        frame = frame.loc[(frame.time >= pd.to_datetime(start_ts, unit="s", utc=True)) &
+                          (frame.time <= pd.to_datetime(end_ts, unit="s", utc=True))]
     return frame.sort_values("time").drop_duplicates("time").reset_index(drop=True), product
+
+
+def _coinbase_candles(asset, interval, limit):
+    """Fetch fresh, closed Coinbase candles for contingency validation."""
+    step = GRANULARITY[interval]
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    end_ts = (now_ts // step) * step
+    start_ts = end_ts - (int(limit) + 3) * step
+    frame, product = _coinbase_candles_window(
+        asset, interval, pd.to_datetime(start_ts, unit="s", utc=True),
+        pd.to_datetime(end_ts, unit="s", utc=True))
+    return _closed_and_fresh(frame, interval).tail(limit).reset_index(drop=True), product
 
 
 def _coinbase_audit_text(primary, secondary, asset, interval, error):
@@ -392,7 +416,7 @@ def _backtest_consensus_repair(primary, secondary, asset, interval, original_err
     }
     return output, status
 
-def _validate_cross_source(primary, secondary, asset, interval):
+def _validate_cross_source(primary, secondary, asset, interval, primary_name="Hyperliquid", secondary_name="Binance"):
     """Validate synchronized closes and quarantine only sparse, isolated historical anomalies.
 
     A mismatch is never silently assigned to either exchange. A candle is excluded
@@ -429,13 +453,13 @@ def _validate_cross_source(primary, secondary, asset, interval):
                 for idx in bad_indices[:5]
             )
             raise RuntimeError(
-                f"Divergência entre Hyperliquid e Binance em {asset} {interval}: "
+                f"Divergência entre {primary_name} e {secondary_name} em {asset} {interval}: "
                 f"{len(bad_indices)} candle(s) acima de {MAX_CROSS_SOURCE_DIVERGENCE_PCT:.2f}% "
                 f"({preview}); máxima {float(worst['divergence_pct']):.3f}% em {worst['time'].isoformat()} "
-                f"(HL {float(worst['hl_close']):.8f}; Binance {float(worst['bn_close']):.8f}); "
+                f"({primary_name} {float(worst['hl_close']):.8f}; {secondary_name} {float(worst['bn_close']):.8f}); "
                 f"último candle {common.iloc[-1]['time'].isoformat()} = "
                 f"{float(latest['divergence_pct']):.3f}% "
-                f"(HL {float(latest['hl_close']):.8f}; Binance {float(latest['bn_close']):.8f}); "
+                f"({primary_name} {float(latest['hl_close']):.8f}; {secondary_name} {float(latest['bn_close']):.8f}); "
                 f"limite {MAX_CROSS_SOURCE_DIVERGENCE_PCT:.2f}%. "
                 "Histórico ambíguo: backtest/entradas bloqueados; nenhuma fonte foi presumida correta."
             )
@@ -446,6 +470,8 @@ def _validate_cross_source(primary, secondary, asset, interval):
                 "divergence_pct": float(bad["divergence_pct"]),
                 "hyperliquid_close": float(bad["hl_close"]),
                 "binance_close": float(bad["bn_close"]),
+                "primary_source": primary_name,
+                "secondary_source": secondary_name,
                 "reason": "anomalia histórica isolada; candles vizinhos sincronizados dentro do limite; excluída sem atribuir fonte correta",
             })
         common = common.drop(index=bad_indices).reset_index(drop=True)
@@ -462,6 +488,10 @@ def _validate_cross_source(primary, secondary, asset, interval):
         "latest_divergence_pct": float(latest["divergence_pct"]),
         "hyperliquid_latest": latest_left.isoformat(),
         "binance_latest": latest_right.isoformat(),
+        "primary_source": primary_name,
+        "secondary_source": secondary_name,
+        "primary_latest": latest_left.isoformat(),
+        "secondary_latest": latest_right.isoformat(),
         "quarantined_candles": quarantined,
         "quarantined_count": len(quarantined),
         "historical_coverage_pct": len(common) / len(left.merge(right, on="time", how="inner")) * 100.0,
@@ -486,43 +516,96 @@ def candles(asset, interval="15m", limit=250, backtest_consensus=False):
     if interval not in GRANULARITY:
         raise ValueError(f"Intervalo não suportado: {interval}")
     limit = max(1, min(int(limit), 5000))
-    # Fetch both exchanges concurrently. Either source failing blocks the asset.
+
+    # Query the two normal venues concurrently. Coinbase is requested only when
+    # exactly one of them fails; the remaining venue and Coinbase must validate.
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix="source") as pool:
         hl_future = pool.submit(_hyperliquid_candles, asset, interval, limit)
         bn_future = pool.submit(_binance_candles, asset, interval, limit)
         try:
-            primary, hl_pair = hl_future.result()
-            secondary, bn_pair = bn_future.result()
+            hl_result, bn_result = None, None
+            hl_error, bn_error = None, None
             try:
-                validation = _validate_cross_source(primary, secondary, asset, interval)
-            except RuntimeError as exc:
-                message = str(exc)
-                if "Divergência entre Hyperliquid e Binance" in message:
-                    if backtest_consensus:
-                        primary, validation = _backtest_consensus_repair(
-                            primary, secondary, asset, interval, exc
-                        )
+                hl_result = hl_future.result()
+            except Exception as exc:
+                hl_error = exc
+            try:
+                bn_result = bn_future.result()
+            except Exception as exc:
+                bn_error = exc
+
+            if hl_error is None and bn_error is None:
+                primary, hl_pair = hl_result
+                secondary, bn_pair = bn_result
+                analysis_source, validation_source = "Hyperliquid", "Binance"
+                try:
+                    validation = _validate_cross_source(primary, secondary, asset, interval)
+                    selected = primary
+                except RuntimeError as exc:
+                    if "Divergência entre Hyperliquid e Binance" in str(exc):
+                        if backtest_consensus:
+                            selected, validation = _backtest_consensus_repair(
+                                primary, secondary, asset, interval, exc)
+                        else:
+                            detail = _coinbase_audit_text(primary, secondary, asset, interval, exc)
+                            raise RuntimeError(f"{exc}{detail}") from exc
                     else:
-                        message += _coinbase_audit_text(primary, secondary, asset, interval, exc)
-                        raise RuntimeError(message) from exc
+                        raise
+                fallback_status = None
+            elif (hl_error is None) != (bn_error is None):
+                coinbase, cb_product = _coinbase_candles(asset, interval, limit)
+                if hl_error is None:
+                    primary, hl_pair = hl_result
+                    secondary = coinbase
+                    analysis_source, validation_source = "Hyperliquid", "Coinbase"
+                    failed_source, failed_error = "Binance", bn_error
+                    selected = primary
                 else:
-                    raise
+                    primary, bn_pair = bn_result
+                    secondary = coinbase
+                    analysis_source, validation_source = "Binance", "Coinbase"
+                    failed_source, failed_error = "Hyperliquid", hl_error
+                    selected = primary
+                validation = _validate_cross_source(
+                    primary, secondary, asset, interval,
+                    primary_name=analysis_source, secondary_name=validation_source)
+                fallback_status = {
+                    "status": "OK_WITH_FALLBACK",
+                    "failed_source": failed_source,
+                    "failed_source_error": f"{type(failed_error).__name__}: {failed_error}",
+                    "fallback_source": "Coinbase",
+                    "coinbase_pair": cb_product,
+                }
+            else:
+                raise RuntimeError(
+                    f"Hyperliquid indisponível ({type(hl_error).__name__}: {hl_error}); "
+                    f"Binance indisponível ({type(bn_error).__name__}: {bn_error}); "
+                    "contingência Coinbase não pode validar uma fonte isolada."
+                )
         except Exception as exc:
             _set_status(asset, interval, {"status": "FAIL", "error": f"{type(exc).__name__}: {exc}"})
             raise
-    _set_status(asset, interval, {
-        "status": "OK", "hyperliquid_pair": hl_pair, "binance_pair": bn_pair,
+
+    status = {
+        "status": "OK" if fallback_status is None else "OK_WITH_FALLBACK",
+        "analysis_source": analysis_source,
+        "validation_source": validation_source,
+        "hyperliquid_pair": locals().get("hl_pair"),
+        "binance_pair": locals().get("bn_pair"),
         **validation,
-    })
-    # Remove any explicitly quarantined isolated historical outlier from the primary
-    # analysis series too; never feed a known suspect candle into indicators.
+    }
+    if fallback_status:
+        status.update({k: v for k, v in fallback_status.items() if k != "status"})
+    _set_status(asset, interval, status)
+
+    # Remove any explicitly quarantined isolated historical outlier from the
+    # selected analysis series too; never feed a known suspect candle to indicators.
     quarantined_times = {item["time"] for item in validation.get("quarantined_candles", [])}
     if quarantined_times:
-        primary = primary.loc[~primary["time"].map(lambda value: value.isoformat()).isin(quarantined_times)].copy()
-        if len(primary) < MIN_COMMON_CANDLES:
+        selected = selected.loc[~selected["time"].map(lambda value: value.isoformat()).isin(quarantined_times)].copy()
+        if len(selected) < MIN_COMMON_CANDLES:
             raise RuntimeError(f"Após quarentena de candle anômalo, dados insuficientes para {asset} {interval}.")
-    # Hyperliquid remains the primary indicator/volume series; Binance validates it.
-    return primary.tail(limit).reset_index(drop=True)
+    return selected.tail(limit).reset_index(drop=True)
 
 
 

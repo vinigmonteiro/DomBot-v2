@@ -63,10 +63,39 @@ class DualSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "máxima .* último candle"):
             market._validate_cross_source(a, b, "SOL", "15m")
 
-    def test_any_source_failure_blocks_asset(self):
+    def test_coinbase_fallback_is_used_when_binance_query_fails(self):
+        hl = self._frame(100)
+        cb = self._frame(100.2)
+        with patch.object(market, "_hyperliquid_candles", return_value=(hl, "SOL/USDC")), \
+             patch.object(market, "_binance_candles", side_effect=RuntimeError("Binance HTTP 500")), \
+             patch.object(market, "_coinbase_candles", return_value=(cb, "SOL-USD")):
+            result = market.candles("SOL", "15m", 5)
+        self.assertEqual(len(result), 5)
+        status = market.source_health()["SOL_15m"]
+        self.assertEqual(status["status"], "OK_WITH_FALLBACK")
+        self.assertEqual(status["analysis_source"], "Hyperliquid")
+        self.assertEqual(status["validation_source"], "Coinbase")
+        self.assertEqual(status["failed_source"], "Binance")
+
+    def test_coinbase_fallback_is_used_when_hyperliquid_query_fails(self):
+        bn = self._frame(100)
+        cb = self._frame(100.2)
         with patch.object(market, "_hyperliquid_candles", side_effect=RuntimeError("HL indisponível")), \
-             patch.object(market, "_binance_candles", return_value=(self._frame(), "SOLUSDT")):
-            with self.assertRaisesRegex(RuntimeError, "HL indisponível"):
+             patch.object(market, "_binance_candles", return_value=(bn, "SOLUSDT")), \
+             patch.object(market, "_coinbase_candles", return_value=(cb, "SOL-USD")):
+            result = market.candles("SOL", "15m", 5)
+        self.assertEqual(len(result), 5)
+        status = market.source_health()["SOL_15m"]
+        self.assertEqual(status["status"], "OK_WITH_FALLBACK")
+        self.assertEqual(status["analysis_source"], "Binance")
+        self.assertEqual(status["validation_source"], "Coinbase")
+        self.assertEqual(status["failed_source"], "Hyperliquid")
+
+    def test_two_primary_source_failures_do_not_allow_coinbase_alone(self):
+        with patch.object(market, "_hyperliquid_candles", side_effect=RuntimeError("HL indisponível")), \
+             patch.object(market, "_binance_candles", side_effect=RuntimeError("Binance HTTP 500")), \
+             patch.object(market, "_coinbase_candles", return_value=(self._frame(), "SOL-USD")):
+            with self.assertRaisesRegex(RuntimeError, "contingência Coinbase não pode validar uma fonte isolada"):
                 market.candles("SOL", "15m", 5)
         self.assertEqual(market.source_health()["SOL_15m"]["status"], "FAIL")
 
@@ -166,6 +195,26 @@ class CoinbaseAuditTests(unittest.TestCase):
         self.assertEqual(float(frame.iloc[0].high), 102.0)
         self.assertEqual(float(frame.iloc[0].low), 99.0)
         self.assertEqual(float(frame.iloc[0].close), 101.0)
+
+    def test_coinbase_four_hour_candles_are_built_from_four_complete_hourly_candles(self):
+        base = int(datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc).timestamp())
+        payload = [
+            [base + i * 3600, 99 + i, 102 + i, 100 + i, 101 + i, 10]
+            for i in range(4)
+        ]
+        response = type("Response", (), {"raise_for_status": lambda self: None,
+                                         "json": lambda self: payload})()
+        with patch.object(market.requests, "get", return_value=response):
+            frame, product = market._coinbase_candles_window(
+                "SOL", "4h", pd.Timestamp("2026-12-09T12:00:00Z"),
+                pd.Timestamp("2026-12-09T16:00:00Z"))
+        self.assertEqual(product, "SOL-USD")
+        self.assertEqual(len(frame), 1)
+        self.assertEqual(float(frame.iloc[0].open), 100.0)
+        self.assertEqual(float(frame.iloc[0].high), 105.0)
+        self.assertEqual(float(frame.iloc[0].low), 99.0)
+        self.assertEqual(float(frame.iloc[0].close), 104.0)
+        self.assertEqual(float(frame.iloc[0].volume), 40.0)
 
     def test_coinbase_audit_identifies_binance_as_outlier_clue_without_unblocking(self):
         hl = self._frame([67.385])
