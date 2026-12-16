@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.8.1 — PAPER ONLY
+# DomBot Intelligence 2.8.2 — PAPER ONLY
 
 Versão híbrida com seleção automática entre Day Trade e Swing Trade.
 
@@ -15,7 +15,7 @@ Versão híbrida com seleção automática entre Day Trade e Swing Trade.
 1. Faça backup do serviço/banco persistente do Render antes de atualizar.
 2. Atualize o código mantendo as variáveis e o Persistent Disk atuais.
 3. Confirme no Render a variável `RISK_PER_TRADE=0.10`. Ela prevalece sobre o valor padrão do código.
-4. Não apague o backup `dombot.pre280-backup.sqlite3` criado na migração 2.8.0. A versão 2.8.1 não executa um segundo reset de carteira.
+4. Não apague o backup `dombot.pre280-backup.sqlite3` criado na migração 2.8.0. A versão 2.8.2 não executa reset de carteira.
 5. Confira `/saude`, `/carteira`, `/risco`, `/desempenho` e `/operacoes` após a inicialização.
 
-A versão continua exclusivamente PAPER. Não conecta endpoints de envio de ordens reais. Consulte `RELEASE_NOTES_2.8.1.md` para detalhes.
+A versão continua exclusivamente PAPER. Não conecta endpoints de envio de ordens reais. Consulte `RELEASE_NOTES_2.8.2.md` para detalhes.

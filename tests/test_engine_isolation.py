@@ -23,14 +23,16 @@ class EngineIsolationTests(unittest.TestCase):
                    "checked_at": "2026-12-15T15:00:00+00:00", "sources_ok": 4, "sources_total": 5,
                    "risk_state": "CAUTELA", "status": "PARCIAL", "errors": ["GDELT timeout"]}), \
              patch("app.store.record_macro_events"), \
-             patch.object(engine, "evaluate", side_effect=lambda a, *_: self._result(a)), \
+             patch.object(engine, "evaluate", side_effect=lambda a, *_, **__: self._result(a)), \
              patch.object(engine, "record_score_snapshot") as snapshot, \
              patch.object(engine, "open_positions", return_value=[]), \
              patch.object(engine, "paused", return_value=False):
             notes = engine.cycle()
-        self.assertEqual(snapshot.call_count, 2)
-        saved_assets = {snapshot.call_args_list[i].args[0]["asset"] for i in range(2)}
+        self.assertEqual(snapshot.call_count, 4)
+        saved_assets = {snapshot.call_args_list[i].args[0]["asset"] for i in range(4)}
         self.assertEqual(saved_assets, {"HYPE", "BTC"})
+        saved_modes = {snapshot.call_args_list[i].args[0]["strategy_mode"] for i in range(4)}
+        self.assertEqual(saved_modes, {"DAY", "SWING"})
         self.assertTrue(any("Ciclo parcial: 2/3" in n for n in notes))
         self.assertTrue(any("Novas entradas bloqueadas" in n for n in notes))
 
@@ -40,7 +42,7 @@ class EngineIsolationTests(unittest.TestCase):
         errors = {"SOL": "divergência 5.1%"}
         macro = {"items": [], "risk_multiplier": 0.75, "checked_at": "2026-12-15T15:00:00+00:00",
                  "sources_ok": 4, "sources_total": 5, "risk_state": "CAUTELA", "status": "PARCIAL", "errors": ["GDELT timeout"]}
-        def eligible(asset, *_):
+        def eligible(asset, *_, **__):
             return {"asset": asset, "score": 90, "regime": "ALTA", "strategy": "TENDÊNCIA",
                     "reasons": ["setup confirmado"], "eligible": True,
                     "fast": {"close": 100.0, "atr": 1.0}}

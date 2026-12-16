@@ -9,7 +9,7 @@ from .store import (init,balances,paused,set_paused,history,open_positions,perfo
 from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map, binance_market_map, source_health
 from .engine import cycle
 from .analysis import inspect
-from .strategy import evaluate, resample_4h
+from .strategy import evaluate, resample_4h, select_strategy_candidate
 from .version import APP_VERSION, BUILD_COMMIT, PROCESS_ID
 
 logger = logging.getLogger(__name__)
@@ -193,7 +193,7 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
     else:
         lines += ["📂 4. POSIÇÕES ABERTAS PELO BOT", "ℹ️ Nenhuma posição aberta pelo robô neste momento."]
 
-    lines += ["━━━━━━━━━━━━━━━━━━━━", "📈 5. ANÁLISE TÉCNICA ADAPTATIVA — 15m + 1h + 4h"]
+    lines += ["━━━━━━━━━━━━━━━━━━━━", "📈 5. ANÁLISE TÉCNICA ADAPTATIVA — DAY TRADE + SWING TRADE"]
     adaptive = _adaptive_snapshot()
     for asset in ("SOL", "HYPE", "BTC"):
         result = adaptive.get(asset, {"error": "sem resultado"})
@@ -202,15 +202,19 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
             continue
         sig, slow = result["fast"], result["slow"]
         trend = result["regime"]
+        mode = result.get("strategy_mode", "DAY")
+        decision_tf = "15m" if mode == "DAY" else "4h"
+        confirm_tf = "1h" if mode == "DAY" else "1d"
+        confirm_positive = result["trend_1h"] if mode == "DAY" else result.get("trend_daily", False)
         macd_state = "🟢 positivo" if sig["macd"] > sig["signal"] else "🔴 negativo"
         lines += [
             f"\n🔸 {asset} | Cotação: US$ {sig['close']:,.4f} | Regime: {trend}",
-            f"🎯 Score: {result['score']}/100 | Estratégia dominante: {result['strategy']} | Entrada: {_entry_state(result)}",
+            f"🎯 Horizonte: {mode} ({result.get('timeframe')}) | Score: {result['score']}/100 | Estratégia: {result['strategy']} | Entrada: {_entry_state(result)}",
             *([f"⛔ Bloqueios: {'; '.join(result.get('blockers', []))}"] if result['score'] >= 75 and not result['eligible'] else []),
-            f"15m — RSI: {sig['rsi']:.1f} | EMA9: US$ {sig['ema9']:,.4f} | EMA21: US$ {sig['ema21']:,.4f}",
-            f"15m — SMA20: US$ {sig['sma20']:,.4f} | SMA50: US$ {sig['sma50']:,.4f} | MACD: {macd_state}",
-            f"15m — ATR: US$ {sig['atr']:,.4f} ({result['atr_pct']:.2f}%) | Volume: {sig['vol_ratio']:.2f}x média",
-            f"1h — EMA9 {'acima' if slow['ema9'] > slow['ema21'] else 'abaixo'} da EMA21 | preço {'acima' if slow['close'] > slow['sma20'] else 'abaixo'} da SMA20",
+            f"{decision_tf} — RSI: {sig['rsi']:.1f} | EMA9: US$ {sig['ema9']:,.4f} | EMA21: US$ {sig['ema21']:,.4f}",
+            f"{decision_tf} — SMA20: US$ {sig['sma20']:,.4f} | SMA50: US$ {sig['sma50']:,.4f} | MACD: {macd_state}",
+            f"{decision_tf} — ATR: US$ {sig['atr']:,.4f} ({result['atr_pct']:.2f}%) | Volume: {sig['vol_ratio']:.2f}x média",
+            f"{confirm_tf} — EMA9 {'acima' if slow['ema9'] > slow['ema21'] else 'abaixo'} da EMA21 | preço {'acima' if slow['close'] > slow['sma20'] else 'abaixo'} da SMA20",
             f"4h — confirmação: {'POSITIVA' if result['trend_4h'] else ('NEGATIVA' if result['four']['ema9'] < result['four']['ema21'] and result['four']['close'] < result['four']['sma20'] else 'NEUTRA')}",
             "🔎 Diagnóstico: " + "; ".join(result["reasons"]),
             "📊 Scores: " + " | ".join(f"{name} {value:.0f}" for name, value in result["scores"].items()),
@@ -249,20 +253,33 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
 
 
 def _adaptive_snapshot():
+    """Return the best eligible setup across independent DAY and SWING evaluations."""
     frames15, errors15 = market_snapshot(interval="15m", limit=250)
     frames1h, errors1h = market_snapshot(interval="1h", limit=250)
+    frames1d, errors1d = market_snapshot(interval="1d", limit=250)
     results = {}
     for asset in ("SOL", "HYPE", "BTC"):
         if asset not in frames15 or asset not in frames1h:
-            results[asset] = {"error": errors15.get(asset) or errors1h.get(asset) or "dados indisponíveis"}
+            results[asset] = {"error": errors15.get(asset) or errors1h.get(asset) or "dados 15m/1h indisponíveis"}
             continue
         try:
             frame4h = resample_4h(frames1h[asset])
-            results[asset] = evaluate(asset, frames15[asset], frames1h[asset], frame4h)
+            day = evaluate(asset, frames15[asset], frames1h[asset], frame4h, mode="DAY")
+            day["strategy_mode"] = "DAY"; day["timeframe"] = "15m/1h/4h"
+            candidates = [("DAY", day)]
+            alternatives = {"DAY": day}
+            if asset in frames1d:
+                swing = evaluate(asset, frame4h, frames1d[asset], frame4h, mode="SWING")
+                swing["strategy_mode"] = "SWING"; swing["timeframe"] = "4h/1d"
+                candidates.append(("SWING", swing)); alternatives["SWING"] = swing
+            mode, selected = select_strategy_candidate(candidates)
+            selected["strategy_mode"] = mode
+            selected["timeframe"] = "15m/1h/4h" if mode == "DAY" else "4h/1d"
+            selected["alternatives"] = alternatives
+            results[asset] = selected
         except Exception as exc:
             results[asset] = {"error": f"{type(exc).__name__}: {exc}"}
     return results
-
 
 def _opportunity_age(state):
     if not state: return "sem histórico"
@@ -278,7 +295,7 @@ def _opportunity_age(state):
 async def oportunidades(u, c):
     if not await guard(u): return
     results = _adaptive_snapshot()
-    lines = ["🎯 OPORTUNIDADES — DOMBOT ADAPTATIVO", "🧪 PAPER | Score mínimo para entrada: 75/100 | Confirmação: 15m + 1h + 4h"]
+    lines = ["🎯 OPORTUNIDADES — DOMBOT HÍBRIDO", "🧪 PAPER | Seleção automática Day Trade (15m/1h/4h) + Swing Trade (4h/1d) | Score mínimo: 75/100"]
     for asset, r in results.items():
         if "error" in r:
             lines.append(f"\n🔴 {asset}: {r['error']}"); continue
@@ -286,8 +303,8 @@ async def oportunidades(u, c):
         h4 = "ALTA" if r["trend_4h"] else ("BAIXA" if r["four"]["ema9"] < r["four"]["ema21"] and r["four"]["close"] < r["four"]["sma20"] else "NEUTRA")
         score_gap_label = "mínimo atingido" if r["score"] >= 75 else f"faltam {r['score_gap']} pontos"
         lines += [f"\n{state} {asset} | Score {r['score']}/100 | {score_gap_label} | Regime: {r['regime']}",
-                  f"Estratégia dominante: {r['strategy']} | RSI 15m: {r['fast']['rsi']:.1f} | Volume: {r['fast']['vol_ratio']:.2f}x",
-                  f"Timeframes: 1h {'ALTA' if r['trend_1h'] else 'BAIXA/NEUTRA'} | 4h {h4}",
+                  f"Horizonte: {r['strategy_mode']} ({r['timeframe']}) | Estratégia: {r['strategy']} | RSI: {r['fast']['rsi']:.1f} | Volume: {r['fast']['vol_ratio']:.2f}x",
+                  f"Confirmações: {'1h' if r['strategy_mode']=='DAY' else '1d'} {'ALTA' if (r['trend_1h'] if r['strategy_mode']=='DAY' else r.get('trend_daily')) else 'BAIXA/NEUTRA'} | 4h {h4}",
                   "Motivos: " + "; ".join(r["reasons"]),
                   "Scores: " + " | ".join(f"{k} {v:.0f}" for k,v in r["scores"].items()),
                   "Detalhamento: " + " | ".join(f"{name} {value:.0f}" for name,value in r["score_parts"][r["strategy"]].items()),
@@ -336,15 +353,18 @@ async def diagnostico(u, c):
     for asset, r in results.items():
         if "error" in r: lines.append(f"🔴 {asset}: {r['error']}"); continue
         f, h = r["fast"], r["slow"]
+        mode = r.get("strategy_mode", "DAY")
+        decision_tf = "15m" if mode == "DAY" else "4h"
+        confirm_tf = "1h" if mode == "DAY" else "1d"
         checks = [
-            ("EMA9 > EMA21 (15m)", f["ema9"] > f["ema21"]),
-            ("Preço > SMA20 (15m)", f["close"] > f["sma20"]),
-            ("MACD > sinal (15m)", f["macd"] > f["signal"]),
-            ("Confirmação 1h positiva", r["trend_1h"]),
+            (f"EMA9 > EMA21 ({decision_tf})", f["ema9"] > f["ema21"]),
+            (f"Preço > SMA20 ({decision_tf})", f["close"] > f["sma20"]),
+            (f"MACD > sinal ({decision_tf})", f["macd"] > f["signal"]),
+            (f"Confirmação {confirm_tf} positiva", r["trend_1h"] if mode == "DAY" else r.get("trend_daily", False)),
             ("Confirmação 4h positiva", r["trend_4h"]),
             ("RSI abaixo de 75", f["rsi"] < 75),
         ]
-        lines.append(f"\n{asset} | {r['score']}/100 | {r['regime']} | {r['strategy']}")
+        lines.append(f"\n{asset} | {mode} ({r.get('timeframe')}) | {r['score']}/100 | {r['regime']} | {r['strategy']}")
         lines.extend(("🟢 " if ok else "🟡 ") + label for label, ok in checks)
         lines.append(f"Volume relativo: {f['vol_ratio']:.2f}x | mínimo de elegibilidade: {'0,75x' if r['strategy'] == 'TENDÊNCIA' else ('1,20x' if r['strategy'] == 'ROMPIMENTO' else 'condição técnica de reversão')}")
         lines.append(f"MACD: {'acima' if f['macd'] > f['signal'] else 'abaixo'} da linha de sinal | histograma: {'positivo' if r['momentum'].get('histogram', 0) > 0 else 'negativo'}")

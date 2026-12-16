@@ -191,7 +191,7 @@ class AdaptiveMonitoringTests(unittest.TestCase):
         self.db_patch.stop()
         self.tmp.cleanup()
 
-    def test_score_snapshot_is_deduplicated_per_asset_and_candle(self):
+    def test_score_snapshot_is_deduplicated_per_asset_candle_and_strategy(self):
         result = {
             "asset": "HYPE", "score": 69, "strategy": "TENDÊNCIA", "regime": "ALTA",
             "score_gap": 6, "eligible": False, "pre_entry": True,

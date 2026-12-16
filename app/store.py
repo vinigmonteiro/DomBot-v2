@@ -58,7 +58,9 @@ def init():
         score_columns = {row[1] for row in c.execute("PRAGMA table_info(score_snapshots)").fetchall()}
         if "strategy_mode" not in score_columns:
             c.execute("ALTER TABLE score_snapshots ADD COLUMN strategy_mode TEXT NOT NULL DEFAULT 'SWING'")
-        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_score_snapshots_symbol_ts ON score_snapshots(symbol, ts)")
+        # A partir da 2.8.2 cada horizonte tem sua própria observação por candle.
+        c.execute("DROP INDEX IF EXISTS uq_score_snapshots_symbol_ts")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_score_snapshots_symbol_ts_mode ON score_snapshots(symbol, ts, strategy_mode)")
         c.execute("""CREATE TABLE IF NOT EXISTS opportunity_state (
             symbol TEXT PRIMARY KEY, status TEXT NOT NULL, since_ts TEXT NOT NULL,
             last_ts TEXT NOT NULL, score INTEGER NOT NULL, strategy TEXT NOT NULL,
@@ -336,8 +338,8 @@ def update_position_management(position_id, stop=None, partial_taken=None):
         return True
 
 
-def record_score_snapshot(result, ts=None):
-    """Persist one decision snapshot per asset and closed 15m candle."""
+def record_score_snapshot(result, ts=None, update_lifecycle=True):
+    """Persist one independent decision snapshot per asset, candle and strategy."""
     ts = ts or result.get("candle_time") or datetime.now(timezone.utc).isoformat()
     fast = result.get("fast", {})
     momentum = result.get("momentum", {})
@@ -355,9 +357,9 @@ def record_score_snapshot(result, ts=None):
              int(bool(result.get("trend_1h"))), int(bool(result.get("trend_4h"))),
              str(result.get("strategy_mode", "SWING")).upper()),
         )
-        # A closed 15m candle is the unit of observation. Repeated cycles for
-        # the same candle must not create duplicate lifecycle transitions.
-        if snapshot_cursor.rowcount == 0:
+        # Both strategy horizons are persisted independently. Only the selected
+        # candidate updates the single per-symbol opportunity lifecycle.
+        if snapshot_cursor.rowcount == 0 or not update_lifecycle:
             return
         symbol = str(result["asset"]).upper()
         score = int(result["score"])

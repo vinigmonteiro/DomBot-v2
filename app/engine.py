@@ -8,7 +8,7 @@ from .store import (balances, equity, open_position, close_position, open_positi
 from .market import market_snapshot, ASSETS
 from .news import severe_news_alerts
 from .macro import collect as collect_macro
-from .strategy import evaluate, resample_4h, correlation_risk
+from .strategy import evaluate, resample_4h, correlation_risk, select_strategy_candidate
 from .analysis import indicators
 
 logger = logging.getLogger(__name__)
@@ -57,7 +57,7 @@ def cycle():
                 notes.append(f"Posição Day Trade #{pos['id']}: validação de virada indisponível ({exc}); sem nova entrada até revisão.")
                 continue
         if frame is None:
-            notes.append(f"Posição #{pos['id']} {symbol}: gestão de stop/alvo aguardando feed 15m validado.")
+            notes.append(f"Posição #{pos['id']} {symbol}: gestão de stop/alvo aguardando feed {'15m' if mode == 'DAY' else '4h'} validado.")
             continue
         candle = frame.iloc[-1]
         stop, target = float(pos["stop"]), float(pos["target"])
@@ -134,23 +134,35 @@ def cycle():
     # Evaluate each asset independently. A failed SOL timeframe cannot suppress HYPE/BTC snapshots.
     evaluations = {}
     for asset in ASSETS:
-        if asset not in frames or asset not in frames_1h or asset not in frames_4h or asset not in frames_1d:
+        if asset not in frames or asset not in frames_1h or asset not in frames_4h:
             continue
         try:
-            day_result = evaluate(asset, frames[asset], frames_1h[asset], frames_4h[asset])
-            # Swing evaluation uses closed 4h candles and daily trend confirmation.
-            swing_result = evaluate(asset, frames_4h[asset], frames_1d[asset], frames_1d[asset])
-            candidates = [("DAY", day_result), ("SWING", swing_result)]
-            mode, result = max(candidates, key=lambda item: (int(item[1]["score"]), bool(item[1]["eligible"])))
+            day_result = evaluate(asset, frames[asset], frames_1h[asset], frames_4h[asset], mode="DAY")
+            day_result["strategy_mode"] = "DAY"; day_result["timeframe"] = "15m/1h/4h"
+            candidates = [("DAY", day_result)]
+            swing_result = None
+            if asset in frames_1d:
+                # Swing: 4h is the decision timeframe, 1d confirms the trend.
+                swing_result = evaluate(asset, frames_4h[asset], frames_1d[asset], frames_4h[asset], mode="SWING")
+                swing_result["strategy_mode"] = "SWING"; swing_result["timeframe"] = "4h/1d"
+                candidates.append(("SWING", swing_result))
+            else:
+                notes.append(f"{asset}: Swing Trade indisponível neste ciclo; Day Trade continua avaliável sem confirmação diária.")
+            # A valid setup always outranks a higher-scoring but blocked setup.
+            mode, result = select_strategy_candidate(candidates)
+            # Persist all available horizons independently; only the selected setup
+            # drives the single per-symbol opportunity lifecycle.
+            record_score_snapshot(day_result, update_lifecycle=(mode == "DAY"))
+            if swing_result is not None:
+                record_score_snapshot(swing_result, update_lifecycle=(mode == "SWING"))
             result["strategy_mode"] = mode
-            result["timeframe"] = "15m/1h" if mode == "DAY" else "4h/1d"
-            record_score_snapshot(result)
+            result["timeframe"] = "15m/1h/4h" if mode == "DAY" else "4h/1d"
             evaluations[asset] = result
         except Exception as exc:
             notes.append(f"{asset}: avaliação híbrida indisponível ({type(exc).__name__}: {exc}).")
 
     if len(evaluations) < len(ASSETS):
-        notes.append(f"Ciclo parcial: {len(evaluations)}/{len(ASSETS)} ativos com análise 15m+1h+4h validada.")
+        notes.append(f"Ciclo parcial: {len(evaluations)}/{len(ASSETS)} ativos com análise híbrida 15m/1h/4h + 4h/1d validada.")
     if paused():
         return notes + ["Bot pausado: posições existentes monitoradas; novas entradas bloqueadas."]
     if macro_multiplier <= 0:

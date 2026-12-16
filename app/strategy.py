@@ -112,11 +112,26 @@ def correlation_risk(asset, frames, active_symbols):
     return 1.0, correlations
 
 
-def evaluate(asset, frame_15m, frame_1h, frame_4h=None):
+
+def select_strategy_candidate(candidates):
+    """Prefer any eligible setup over blocked setups; then maximize score."""
+    candidates = list(candidates)
+    if not candidates:
+        raise ValueError("Nenhuma estratégia disponível para seleção.")
+    return max(candidates, key=lambda item: (bool(item[1].get("eligible")), int(item[1].get("score", 0))))
+
+
+def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="DAY"):
+    """Evaluate one horizon. DAY uses 15m/1h/4h; SWING uses 4h/1d."""
+    mode = str(mode or "DAY").upper()
+    if mode not in {"DAY", "SWING"}:
+        raise ValueError(f"Modo de estratégia inválido: {mode}")
     fast = indicators(frame_15m)
     slow = indicators(frame_1h)
     four = indicators(frame_4h if frame_4h is not None else resample_4h(frame_1h))
     previous = indicators(frame_15m.iloc[:-1])
+    confirm_fast_label = "1h" if mode == "DAY" else "1d"
+    confirm_slow_label = "4h"
 
     px, atr = fast['close'], fast['atr']
     atr_pct = atr / px * 100.0
@@ -142,16 +157,16 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None):
         'aceleração momentum': 5 if momentum['accelerating'] else (2 if momentum['acceleration'] > 0 else 0),
         'RSI': 10 if 50 <= fast['rsi'] <= 68 else (5 if 45 <= fast['rsi'] < 50 else 0),
         'volume': _volume_points(fast['vol_ratio'], [(1.1, 10), (0.9, 7), (0.75, 4)]),
-        'confirmação 1h': 10 if trend_1h else (4 if not bearish_1h else 0),
-        'confirmação 4h': 15 if trend_4h else (7 if not bearish_4h else 0),
+        f'confirmação {confirm_fast_label}': 10 if trend_1h else (4 if not bearish_1h else 0),
+        f'confirmação {confirm_slow_label}': 15 if trend_4h else (7 if not bearish_4h else 0),
     }
 
     breakout_parts = {
         'rompimento': 30 if breakout else 0,
         'volume': _volume_points(fast['vol_ratio'], [(1.5, 25), (1.3, 20), (1.1, 12), (0.9, 5)]),
         'MACD': 10 if fast['macd'] > fast['signal'] else 0,
-        'confirmação 1h': 15 if trend_1h else 0,
-        'confirmação 4h': 10 if trend_4h else 0,
+        f'confirmação {confirm_fast_label}': 15 if trend_1h else 0,
+        f'confirmação {confirm_slow_label}': 10 if trend_4h else 0,
         'RSI': 10 if 52 <= fast['rsi'] <= 72 else (5 if 48 <= fast['rsi'] < 52 else 0),
     }
 
@@ -166,8 +181,8 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None):
         'aceleração momentum': 5 if momentum['accelerating'] else (2 if momentum['acceleration'] > 0 else 0),
         'divergência altista RSI': 10 if bullish_divergence else 0,
         'volume': _volume_points(fast['vol_ratio'], [(1.1, 10), (0.9, 7), (0.7, 4)]),
-        'confirmação 1h': 5 if not bearish_1h else 0,
-        'confirmação 4h': 5 if not bearish_4h else 0,
+        f'confirmação {confirm_fast_label}': 5 if not bearish_1h else 0,
+        f'confirmação {confirm_slow_label}': 5 if not bearish_4h else 0,
     }
 
     parts = {'TENDÊNCIA': trend_parts, 'ROMPIMENTO': breakout_parts, 'REVERSÃO': reversal_parts}
@@ -179,9 +194,9 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None):
 
     blockers = []
     if bearish_1h:
-        blockers.append('tendência de 1h contrária')
+        blockers.append(f'tendência de {confirm_fast_label} contrária')
     if bearish_4h:
-        blockers.append('tendência de 4h contrária')
+        blockers.append(f'tendência de {confirm_slow_label} contrária')
     if fast['rsi'] >= 75:
         blockers.append('RSI elevado: risco de entrada esticada')
     if strategy == 'TENDÊNCIA' and fast['vol_ratio'] < 0.75:
@@ -189,12 +204,11 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None):
     if strategy == 'ROMPIMENTO':
         if not breakout: blockers.append('rompimento ainda não confirmado')
         if fast['vol_ratio'] < 1.2: blockers.append('rompimento exige volume mínimo de 1,20x')
-        if not trend_1h: blockers.append('rompimento exige confirmação de 1h')
+        if not trend_1h: blockers.append(f'rompimento exige confirmação de {confirm_fast_label}')
     if strategy == 'REVERSÃO':
         if fast['rsi'] > 45: blockers.append('RSI ainda não indica sobrevenda suficiente')
         if not recovery: blockers.append('candle ainda não confirma recuperação compradora')
         if not rsi_rising and not momentum_improving: blockers.append('momentum ainda não confirma reversão')
-        if bullish_divergence: blockers.append('divergência altista entre preço e RSI detectada')
 
     if score < 75:
         blockers.append(f'score abaixo do mínimo por {75 - int(round(score))} pontos')
@@ -218,14 +232,14 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None):
         if strategy == 'REVERSÃO' and not (recovery and (rsi_rising or momentum_improving or bullish_divergence)):
             pre_entry_reasons.append('aguardando confirmação de recuperação')
         if not trend_1h:
-            pre_entry_reasons.append('aguardando confirmação positiva em 1h')
+            pre_entry_reasons.append(f'aguardando confirmação positiva em {confirm_fast_label}')
         if not trend_4h:
-            pre_entry_reasons.append('aguardando confirmação positiva em 4h')
+            pre_entry_reasons.append(f'aguardando confirmação positiva em {confirm_slow_label}')
         if not pre_entry_reasons:
             pre_entry_reasons.append('score próximo do mínimo; aguardando novo candle fechado')
     reasons = [f"volume {fast['vol_ratio']:.2f}x: {'adequado' if fast['vol_ratio'] >= 0.75 else 'fraco'} para a estratégia"]
-    if trend_1h: reasons.append('timeframe de 1h confirma tendência positiva')
-    if trend_4h: reasons.append('timeframe de 4h confirma tendência positiva')
+    if trend_1h: reasons.append(f'timeframe de {confirm_fast_label} confirma tendência positiva')
+    if trend_4h: reasons.append(f'timeframe de {confirm_slow_label} confirma tendência positiva')
     if breakout: reasons.append('rompimento da máxima dos 20 candles anteriores')
     reasons.extend(blockers)
 
@@ -237,7 +251,8 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None):
         'reasons': list(dict.fromkeys(reasons)), 'blockers': blockers,
         'breakout': breakout, 'atr_pct': atr_pct,
         'score_gap': max(0, 75 - int(round(score))),
-        'trend_15m': trend_15, 'trend_1h': trend_1h, 'trend_4h': trend_4h,
+        'trend_15m': trend_15 if mode == 'DAY' else None, 'trend_1h': trend_1h if mode == 'DAY' else None,
+        'trend_4h': trend_4h, 'trend_daily': trend_1h if mode == 'SWING' else None, 'strategy_mode': mode,
         'volume_ratio': fast['vol_ratio'],
         'momentum': momentum,
         'bullish_divergence': bullish_divergence,
