@@ -7,6 +7,8 @@ agree before analysis can continue. A lone source never authorizes signals.
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
+from email.utils import parsedate_to_datetime
+from datetime import timedelta
 import time
 import os
 
@@ -46,6 +48,50 @@ _status_lock = Lock()
 _last_source_status = {}
 _coinbase_volume_cache = {}
 _coinbase_volume_lock = Lock()
+_coinbase_request_lock = Lock()
+_coinbase_last_request_at = 0.0
+_coinbase_rate_limit_until = 0.0
+COINBASE_MIN_REQUEST_INTERVAL_SECONDS = max(0.2, float(os.getenv("COINBASE_MIN_REQUEST_INTERVAL_SECONDS", "0.5")))
+COINBASE_429_DEFAULT_COOLDOWN_SECONDS = max(60, int(os.getenv("COINBASE_429_DEFAULT_COOLDOWN_SECONDS", "300")))
+
+
+class CoinbaseRateLimited(RuntimeError):
+    """Coinbase temporarily unavailable after HTTP 429; no immediate retry."""
+
+
+def _coinbase_get(url, *, params=None, headers=None, timeout=(5, 15)):
+    """Serialize Coinbase requests and enforce a shared 429 cooldown.
+
+    A 429 is never retried immediately. Retry-After is honored when present;
+    otherwise a conservative cooldown is applied to every Coinbase endpoint.
+    """
+    global _coinbase_last_request_at, _coinbase_rate_limit_until
+    with _coinbase_request_lock:
+        now = time.monotonic()
+        if now < _coinbase_rate_limit_until:
+            remaining = max(1, int(_coinbase_rate_limit_until - now))
+            raise CoinbaseRateLimited(f"COINBASE_UNAVAILABLE_RATE_LIMIT; cooldown restante: {remaining}s")
+        wait = COINBASE_MIN_REQUEST_INTERVAL_SECONDS - (now - _coinbase_last_request_at)
+        if wait > 0:
+            time.sleep(wait)
+        response = requests.get(url, params=params, headers=headers, timeout=timeout)
+        _coinbase_last_request_at = time.monotonic()
+        if getattr(response, "status_code", None) == 429:
+            retry_after = None
+            raw_retry_after = getattr(response, "headers", {}).get("Retry-After")
+            if raw_retry_after:
+                try:
+                    retry_after = max(1.0, float(raw_retry_after))
+                except (TypeError, ValueError):
+                    try:
+                        retry_after = max(1.0, (parsedate_to_datetime(raw_retry_after) - datetime.now(timezone.utc)).total_seconds())
+                    except Exception:
+                        retry_after = None
+            cooldown = retry_after if retry_after is not None else COINBASE_429_DEFAULT_COOLDOWN_SECONDS
+            _coinbase_rate_limit_until = time.monotonic() + cooldown
+            raise CoinbaseRateLimited(f"COINBASE_UNAVAILABLE_RATE_LIMIT; HTTP 429; cooldown: {int(cooldown)}s")
+        response.raise_for_status()
+        return response
 
 
 def _post_info(payload):
@@ -236,15 +282,14 @@ def _coinbase_candles_window(asset, interval, start, end):
     # with a hard limit of 300 buckets per request.
     while cursor < end_bound:
         chunk_end = min(end_bound, cursor + 299 * source_seconds)
-        response = requests.get(
+        response = _coinbase_get(
             f"{COINBASE_DATA_URL}/products/{product}/candles",
             params={"granularity": source_seconds,
                     "start": pd.to_datetime(cursor, unit="s", utc=True).isoformat(),
                     "end": pd.to_datetime(chunk_end, unit="s", utc=True).isoformat()},
-            headers={"User-Agent": "DomBot-Intelligence/2.11.2-paper", "Accept": "application/json"},
+            headers={"User-Agent": "DomBot-Intelligence/2.11.7-paper", "Accept": "application/json"},
             timeout=(5, 15),
         )
-        response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, list):
             raise RuntimeError(f"Resposta Coinbase inválida para {product}.")
@@ -316,21 +361,23 @@ def volume_validation(asset, interval, primary_frame):
     ttl = 60 if interval == "1m" else 900
     key = (asset, interval)
     now = time.monotonic()
+    # Single-flight: concurrent scanner jobs for the same asset/timeframe share
+    # one result instead of multiplying Coinbase requests after cache expiry.
     with _coinbase_volume_lock:
         cached = _coinbase_volume_cache.get(key)
-    if cached and now - cached["cached_at"] < ttl:
-        cb_frame, product, cached_error = cached["frame"], cached["product"], cached["error"]
-    else:
-        cb_frame, product, cached_error = None, COINBASE_PRODUCTS.get(asset), None
-        try:
-            cb_frame, product = _coinbase_candles(asset, interval, 30)
-        except Exception as exc:
-            cached_error = f"{type(exc).__name__}: {exc}"
-        with _coinbase_volume_lock:
-            _coinbase_volume_cache[key] = {"cached_at": now, "frame": cb_frame,
+        if cached and now - cached["cached_at"] < ttl:
+            cb_frame, product, cached_error = cached["frame"], cached["product"], cached["error"]
+        else:
+            cb_frame, product, cached_error = None, COINBASE_PRODUCTS.get(asset), None
+            try:
+                cb_frame, product = _coinbase_candles(asset, interval, 30)
+            except Exception as exc:
+                cached_error = f"{type(exc).__name__}: {exc}"
+            _coinbase_volume_cache[key] = {"cached_at": time.monotonic(), "frame": cb_frame,
                                            "product": product, "error": cached_error}
     if cached_error or cb_frame is None:
-        return {"status": "COINBASE_UNAVAILABLE", "interval": interval,
+        status = "COINBASE_UNAVAILABLE_RATE_LIMIT" if "429" in str(cached_error) or "RATE_LIMIT" in str(cached_error) else "COINBASE_UNAVAILABLE"
+        return {"status": status, "interval": interval,
                 "product": product, "error": cached_error or "sem candles Coinbase"}
     left = primary_frame[["time", "volume"]].copy().tail(80)
     right = cb_frame[["time", "volume"]].copy().tail(80)
