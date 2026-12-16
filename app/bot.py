@@ -535,13 +535,18 @@ async def correlacao(u, c):
 
 
 async def backtest(u, c):
-    if not await guard(u): return
-    await u.message.reply_text("🧪 BACKTEST WALK-FORWARD iniciado. Buscando candles fechados e validados; isso pode levar alguns minutos.")
+    if not await guard(u):
+        return
+    await u.message.reply_text(
+        "🧪 BACKTEST WALK-FORWARD iniciado.\n"
+        "Validando candles e simulando operações PAPER; isso pode levar alguns minutos."
+    )
     try:
         import asyncio
         from .market import candles, ASSETS, source_health
         from .strategy import resample_4h
         from .backtest import walk_forward
+
         def run():
             f15, f1h, f1d, f4h = {}, {}, {}, {}
             for asset in ASSETS:
@@ -550,52 +555,117 @@ async def backtest(u, c):
                 f1d[asset] = candles(asset, "1d", 300, backtest_consensus=True)
                 f4h[asset] = resample_4h(f1h[asset])
             return walk_forward(f15, f1h, f4h, f1d), source_health()
+
         report, validation_health = await asyncio.to_thread(run)
-        lines = ["🧪 BACKTEST WALK-FORWARD — PAPER | sem look-ahead", "Entradas no próximo candle; stop tem prioridade se stop e alvo ocorrerem no mesmo candle; taxas e slippage conservador de 10 bps por lado.", "\nINTEGRIDADE HISTÓRICA (Hyperliquid x Binance):"]
+        lines = [
+            "🧪 DOMBOT — BACKTEST WALK-FORWARD",
+            "🧪 Ambiente: PAPER | Sem look-ahead | Entradas no candle seguinte",
+            "🛡️ Stop prioritário em conflito | Taxas + slippage: 10 bps por lado",
+            "",
+            "━━━━━━━━━━━━━━━━━━━━",
+            "1. INTEGRIDADE HISTÓRICA",
+            "━━━━━━━━━━━━━━━━━━━━",
+        ]
         for key, state in sorted(validation_health.items()):
             quarantined = state.get("quarantined_count", len(state.get("quarantined_candles", [])))
             coverage = state.get("historical_coverage_pct")
+            coverage_text = f"{float(coverage):.2f}%" if coverage is not None else "N/D"
+            latest = float(state.get("latest_divergence_pct", 0))
             if state.get("status") == "OK":
-                coverage_text = f"{float(coverage):.2f}%" if coverage is not None else "não informado"
-                lines.append(f"{key}: OK | cobertura {coverage_text} | candles em quarentena {quarantined} | divergência atual {float(state.get('latest_divergence_pct', 0)):.3f}%")
+                lines.append(
+                    f"🟢 {key} — OK | cobertura {coverage_text} | quarentena {quarantined} | "
+                    f"divergência atual {latest:.3f}%"
+                )
             elif state.get("status") == "OK_WITH_THIRD_SOURCE_REPAIR":
                 repairs = state.get("repaired_candles", [])
-                lines.append(f"{key}: OK COM CONSENSO 3 FONTES | {len(repairs)} candle(s) históricos substituídos no backtest por Binance OHLCV, confirmado pela Coinbase | série operacional Hyperliquid preservada")
-                for item in repairs:
-                    lines.append(f"  • {item['time']}: HL/Binance {item['hyperliquid_vs_binance_ohlc_pct']:.3f}% | Binance/Coinbase {item['binance_vs_coinbase_ohlc_pct']:.3f}%")
-        for asset, modes in report.items():
-            lines.append(f"\\n{asset}")
-            for mode in ("DAY", "SWING"):
-                stats = modes[mode]
-                pf = "∞" if stats["profit_factor"] == float("inf") else f"{stats['profit_factor']:.2f}"
                 lines.append(
-                    f"{mode}: {stats['trades']} operações | acerto {stats['win_rate_pct']:.1f}% | "
-                    f"PF {pf} | P&L/unidade ${stats['net_pnl_per_unit']:.4f} | "
-                    f"DD máx./unidade ${stats['max_drawdown_per_unit']:.4f} | "
-                    f"parciais {stats['partial_trades']} | atualizações trailing {stats['trailing_updates']}"
+                    f"🟡 {key} — CONSENSO 3 FONTES | {len(repairs)} candles reparados "
+                    f"somente no backtest | cobertura {coverage_text}"
                 )
-            for mode, diag in modes.get("diagnostics", {}).items():
+                for item in repairs:
+                    lines.append(
+                        f"   • {_format_brasilia(item.get('time'), '%d/%m %H:%M')} BRT | "
+                        f"HL/Binance {item['hyperliquid_vs_binance_ohlc_pct']:.3f}% | "
+                        f"Binance/Coinbase {item['binance_vs_coinbase_ohlc_pct']:.3f}%"
+                    )
+            else:
+                lines.append(f"🔴 {key} — {state.get('status', 'BLOQUEADO')}")
+
+        def pf_text(value):
+            return "∞" if value == float("inf") else f"{value:.2f}"
+
+        def append_group_section(lines, title, groups, min_groups=1):
+            populated = [item for item in groups if item.get("trades", 0)]
+            if not populated:
+                lines.append(f"   • {title}: amostra insuficiente")
+                return
+            lines.append(f"   • {title}:")
+            for item in populated:
+                lines.append(
+                    f"      {item['group']}: {item['trades']} op. | "
+                    f"acerto {item['win_rate_pct']:.0f}% | PF {pf_text(item['profit_factor'])} | "
+                    f"P&L/un. ${item['net_pnl_per_unit']:.4f}"
+                )
+
+        for asset, modes in report.items():
+            lines += ["", "━━━━━━━━━━━━━━━━━━━━", f"2. RESULTADOS — {asset}", "━━━━━━━━━━━━━━━━━━━━"]
+            for mode, label in (("DAY", "DAY TRADE"), ("SWING", "SWING TRADE")):
+                stats = modes[mode]
+                lines.append(f"📌 {label}")
+                if not stats["trades"]:
+                    lines.append("   Sem operações no período.")
+                else:
+                    lines.append(
+                        f"   Operações: {stats['trades']} | acerto: {stats['win_rate_pct']:.1f}% | "
+                        f"PF: {pf_text(stats['profit_factor'])}"
+                    )
+                    lines.append(
+                        f"   P&L/unidade: ${stats['net_pnl_per_unit']:.4f} | "
+                        f"DD máx./unidade: ${stats['max_drawdown_per_unit']:.4f}"
+                    )
+                    lines.append(
+                        f"   Parciais: {stats['partial_trades']} | "
+                        f"atualizações trailing: {stats['trailing_updates']}"
+                    )
+                diagnostics = modes.get("trade_diagnostics", {}).get(mode, {})
+                if stats["trades"] and diagnostics:
+                    lines.append("   🔎 DIAGNÓSTICO DAS ENTRADAS")
+                    append_group_section(lines, "Faixa de score", diagnostics.get("score", []))
+                    append_group_section(lines, "RSI", diagnostics.get("rsi", []))
+                    append_group_section(lines, "Regime", diagnostics.get("regime", []))
+                    append_group_section(lines, "Tipo de setup", diagnostics.get("setup", []))
+                    append_group_section(lines, "Motivo de saída", diagnostics.get("exit_reason", []))
+                    append_group_section(lines, "Horário BRT", diagnostics.get("entry_hour_brt", []))
+                    append_group_section(lines, "ATR %", diagnostics.get("atr_pct", []))
+                    append_group_section(lines, "Volume", diagnostics.get("volume_ratio", []))
+                diag = modes.get("diagnostics", {}).get(mode, {})
                 if diag.get("evaluation_errors") or diag.get("management_errors"):
                     lines.append(
-                        f"DIAGNÓSTICO {mode}: erros de avaliação {diag.get('evaluation_errors', 0)}; "
-                        f"erros de gestão {diag.get('management_errors', 0)}; "
-                        f"último erro: {diag.get('last_evaluation_error') or diag.get('last_management_error', 'não informado')}"
+                        f"   ⚠️ Erros: avaliação {diag.get('evaluation_errors', 0)} | "
+                        f"gestão {diag.get('management_errors', 0)} | "
+                        f"último: {diag.get('last_evaluation_error') or diag.get('last_management_error', 'N/D')}"
                     )
-        lines.append(
-            "\\nGESTÃO SIMULADA: entrada no candle seguinte; stop prioritário; parcial 35% em +1R; "
-            "stop no breakeven após parcial; trailing ATR após +1,5R; Day Trade encerrado até 23h45 Brasília."
-        )
-        lines.append(
-            "⚠️ P&L e drawdown são por unidade, não retorno da carteira. Esta execução não simula "
-            "dimensionamento histórico, concorrência entre ativos, caixa compartilhado ou teto agregado "
-            "de risco; não deve ser interpretada como backtest de carteira nem como desempenho futuro."
-        )
+
+        lines += [
+            "",
+            "━━━━━━━━━━━━━━━━━━━━",
+            "3. REGRAS DA SIMULAÇÃO",
+            "━━━━━━━━━━━━━━━━━━━━",
+            "• Parcial: 35% em +1R; stop no breakeven após parcial.",
+            "• Trailing ATR após +1,5R; stop tem prioridade no candle.",
+            "• Day Trade encerrado até 23h45 (Brasília).",
+            "",
+            "⚠️ P&L e drawdown são por unidade, não retorno da carteira.",
+            "Não inclui sizing histórico, caixa compartilhado, concorrência entre ativos "
+            "ou teto agregado de risco. Amostras pequenas não permitem conclusões estatísticas.",
+        ]
         await send_report_chunks(u.message.reply_text, "\n".join(lines))
     except Exception as exc:
         logger.exception("Backtest walk-forward falhou")
-        # Preserve the full forensic diagnostic (including Coinbase audit details).
-        # Telegram messages are split safely instead of truncating the exception.
-        diagnostic = f"⚠️ Backtest não concluído: {type(exc).__name__}: {exc}\n\nNenhuma métrica foi inventada."
+        diagnostic = (
+            f"⚠️ BACKTEST NÃO CONCLUÍDO\n{type(exc).__name__}: {exc}\n\n"
+            "Nenhuma métrica foi inventada; verifique a integridade dos dados."
+        )
         await send_report_chunks(u.message.reply_text, diagnostic)
 
 

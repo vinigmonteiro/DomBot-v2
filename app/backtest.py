@@ -149,10 +149,72 @@ def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0, diagnostics=None
             "pnl_pct": pnl_pct, "reason": reason, "score": int(result["score"]),
             "partial_taken": partial_taken, "partial_exit": partial_exit,
             "trailing_updates": trailing_updates, "remaining_fraction": remaining,
+            # Entry-time context for post-backtest diagnostics; no strategy rules change.
+            "score": int(result.get("score", 0)),
+            "setup": str(result.get("strategy", "INDEFINIDO")),
+            "regime": str(result.get("regime", "INDEFINIDO")),
+            "rsi": float(result.get("fast", {}).get("rsi", float("nan"))),
+            "atr_pct": float(result.get("atr_pct", float("nan"))),
+            "volume_ratio": float(result.get("fast", {}).get("vol_ratio", float("nan"))),
+            "entry_hour_brt": int(_as_utc(entry_bar.time).tz_convert(BRASILIA).hour),
         })
         # One position at a time per asset/strategy; resume after exit.
         i = max(i + 1, exit_index + 1)
     return trades
+
+
+def _group_diagnostics(trades, field, buckets):
+    """Summarize trade outcomes by an entry-time diagnostic dimension."""
+    groups = {}
+    for trade in trades:
+        value = trade.get(field)
+        if value is None:
+            label = "N/D"
+        else:
+            label = "N/D"
+            try:
+                numeric = float(value)
+                if math.isfinite(numeric):
+                    for low, high, name in buckets:
+                        if low <= numeric < high:
+                            label = name
+                            break
+            except (TypeError, ValueError):
+                label = str(value)
+        groups.setdefault(label, []).append(float(trade.get("pnl_per_unit", 0.0)))
+    result = []
+    for label, values in groups.items():
+        wins = sum(value for value in values if value > 0)
+        losses = abs(sum(value for value in values if value < 0))
+        pf = wins / losses if losses else (math.inf if wins else 0.0)
+        result.append({"group": label, "trades": len(values),
+                       "win_rate_pct": sum(value > 0 for value in values) / len(values) * 100.0,
+                       "profit_factor": pf, "net_pnl_per_unit": sum(values)})
+    return sorted(result, key=lambda item: item["group"])
+
+
+def trade_diagnostics(trades):
+    """Explain where simulated outcomes cluster; descriptive only, no parameter tuning."""
+    return {
+        "score": _group_diagnostics(trades, "score", [
+            (0, 60, "<60"), (60, 70, "60-69"), (70, 75, "70-74"),
+            (75, 80, "75-79"), (80, 90, "80-89"), (90, 101, "90-100")]),
+        "rsi": _group_diagnostics(trades, "rsi", [
+            (0, 30, "<30"), (30, 40, "30-39"), (40, 50, "40-49"),
+            (50, 60, "50-59"), (60, 70, "60-69"), (70, 101, "70+")]),
+        "regime": _group_diagnostics(trades, "regime", []),
+        "setup": _group_diagnostics(trades, "setup", []),
+        "exit_reason": _group_diagnostics(trades, "reason", []),
+        "atr_pct": _group_diagnostics(trades, "atr_pct", [
+            (0, 0.5, "<0,5%"), (0.5, 1, "0,5-1%"), (1, 2, "1-2%"),
+            (2, 4, "2-4%"), (4, 1000, "4%+")]),
+        "entry_hour_brt": _group_diagnostics(trades, "entry_hour_brt", [
+            (0, 6, "00-05h"), (6, 12, "06-11h"), (12, 18, "12-17h"),
+            (18, 24, "18-23h")]),
+        "volume_ratio": _group_diagnostics(trades, "volume_ratio", [
+            (0, 0.75, "<0,75x"), (0.75, 1, "0,75-0,99x"),
+            (1, 1.5, "1-1,49x"), (1.5, 3, "1,5-2,99x"), (3, 1000000, "3x+")]),
+    }
 
 
 def walk_forward(frames_15m, frames_1h, frames_4h, frames_1d, slippage_bps=10.0):
@@ -167,6 +229,7 @@ def walk_forward(frames_15m, frames_1h, frames_4h, frames_1d, slippage_bps=10.0)
                               "SWING", slippage_bps, swing_diag)
         report[asset] = {
             "DAY": _metrics(day), "SWING": _metrics(swing),
+            "trade_diagnostics": {"DAY": trade_diagnostics(day), "SWING": trade_diagnostics(swing)},
             "diagnostics": {"DAY": day_diag, "SWING": swing_diag},
         }
     return report

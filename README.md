@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.9.1 — PAPER ONLY
+# DomBot Intelligence 2.9.8 — PAPER ONLY
 
 Versão híbrida com seleção automática entre Day Trade e Swing Trade.
 
