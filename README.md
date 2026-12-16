@@ -19,3 +19,8 @@ Versão híbrida com seleção automática entre Day Trade e Swing Trade.
 5. Confira `/saude`, `/carteira`, `/risco`, `/desempenho` e `/operacoes` após a inicialização.
 
 A versão continua exclusivamente PAPER. Não conecta endpoints de envio de ordens reais. Consulte `RELEASE_NOTES_2.8.2.md` para detalhes.
+
+
+### Controle de risco agregado (2.9.0)
+
+`MAX_AGGREGATE_RISK` limita o risco financeiro estimado combinado das posições abertas. Padrão: `0.05` (5% do patrimônio). O limite é um bloqueio de novas entradas; não força liquidação de posições existentes.

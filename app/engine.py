@@ -2,7 +2,7 @@
 import logging
 import time
 from datetime import datetime, timezone
-from .config import RISK, MAX_POS, RR, MAX_ALLOCATION
+from .config import RISK, MAX_POS, RR, MAX_ALLOCATION, MAX_AGGREGATE_RISK
 from .store import (balances, equity, open_position, close_position, open_positions,
                     paused, FEE, update_position_management, record_score_snapshot, put, get, sell_wallet_inventory)
 from .market import market_snapshot, ASSETS
@@ -20,6 +20,18 @@ def _positive(value):
         return float(value) > 0
     except (TypeError, ValueError):
         return False
+
+
+def _aggregate_stop_risk(positions):
+    """Conservative remaining stop risk, including estimated exit and entry fees."""
+    total = 0.0
+    for pos in positions:
+        qty = float(pos["qty"])
+        entry = float(pos["entry_price"])
+        stop = float(pos["stop"])
+        fee_remaining = float(pos["entry_fee_remaining"])
+        total += max(0.0, (entry - stop) * qty + fee_remaining + qty * stop * FEE)
+    return total
 
 
 def cycle():
@@ -40,15 +52,20 @@ def cycle():
     # Manage positions on their own horizon: 15m for day trades, 4h for swing.
     for pos in list(open_positions()):
         symbol = pos["symbol"]
-        mode = str(pos.get("strategy_mode", "DAY") or "SWING").upper()
+        pos_keys = set(pos.keys()) if hasattr(pos, "keys") else set()
+        mode = str(pos["strategy_mode"] if "strategy_mode" in pos_keys else "DAY").upper()
+        opened_at = pos["opened_at"] if "opened_at" in pos_keys else None
         frame = frames.get(symbol) if mode == "DAY" else frames_4h.get(symbol)
         # Day trades are closed at the first observed new Brasília calendar day.
-        if mode == "DAY" and pos.get("opened_at"):
+        if mode == "DAY" and opened_at:
             try:
                 from zoneinfo import ZoneInfo
-                opened = datetime.fromisoformat(str(pos["opened_at"]).replace("Z", "+00:00")).astimezone(ZoneInfo("America/Sao_Paulo"))
+                opened = datetime.fromisoformat(str(opened_at).replace("Z", "+00:00")).astimezone(ZoneInfo("America/Sao_Paulo"))
                 current = datetime.now(ZoneInfo("America/Sao_Paulo"))
-                if current.date() > opened.date() and frame is not None:
+                if current.date() > opened.date():
+                    if frame is None:
+                        notes.append(f"Posição Day Trade #{pos['id']} {symbol}: virada do dia detectada, mas sem candle validado para precificar o encerramento; posição mantida em segurança e novas entradas do ativo bloqueadas.")
+                        continue
                     px_exit = float(frame.iloc[-1].close)
                     if close_position(int(pos["id"]), float(pos["qty"]), px_exit, "Encerramento obrigatório Day Trade na virada do dia"):
                         notes.append(f"DAY TRADE #{pos['id']} {symbol}: encerrado na virada do dia.")
@@ -252,6 +269,12 @@ def cycle():
             continue
         correlation_multiplier, correlation_values = correlation_risk(asset, frames, active_symbols)
         risk_cash = eq * RISK * correlation_multiplier * macro_multiplier
+        aggregate_used = _aggregate_stop_risk(active)
+        aggregate_budget = max(0.0, eq * MAX_AGGREGATE_RISK - aggregate_used)
+        risk_cash = min(risk_cash, aggregate_budget)
+        if risk_cash <= 0:
+            notes.append(f"{asset}: entrada bloqueada pelo teto agregado de risco de {MAX_AGGREGATE_RISK:.1%}; risco já comprometido US$ {aggregate_used:.2f}.")
+            continue
         qty_risk = risk_cash / risk_per_unit
         qty_cash = max(0.0, b["USD"] / ((1 + FEE) * px))
         qty_allocation = max(0.0, (eq * MAX_ALLOCATION) / ((1 + FEE) * px))

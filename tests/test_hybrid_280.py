@@ -8,26 +8,34 @@ from app import store
 
 
 class Hybrid280Tests(unittest.TestCase):
-    def test_280_migration_backs_up_and_resets_paper_wallet_once(self):
+    def test_legacy_wallet_without_280_marker_is_preserved(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "paper.sqlite3"
             con = sqlite3.connect(db_path)
             con.execute("CREATE TABLE state (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
             con.execute("INSERT INTO state VALUES ('seeded','1')")
-            con.execute("INSERT INTO state VALUES ('bal_USD','795.52')")
-            con.execute("INSERT INTO state VALUES ('bal_SOL','5')")
+            con.execute("INSERT INTO state VALUES ('bal_USD','876.26')")
+            con.execute("INSERT INTO state VALUES ('bal_SOL','0')")
             con.execute("INSERT INTO state VALUES ('bal_HYPE','5')")
             con.execute("INSERT INTO state VALUES ('bal_BTC','0.01')")
             con.commit(); con.close()
             with patch.object(store, "DB", str(db_path)):
                 store.init()
-                self.assertEqual(store.balances(), {"SOL": 5.0, "HYPE": 5.0, "BTC": 0.01, "USD": 600.0})
-                self.assertEqual(store.get("portfolio_reset_280"), "1")
-                self.assertTrue((Path(tmp) / "paper.pre280-backup.sqlite3").exists())
-                # Re-running init must not reset subsequent trading balances.
+                self.assertEqual(store.balances(), {"SOL": 0.0, "HYPE": 5.0, "BTC": 0.01, "USD": 876.26})
+                self.assertEqual(store.get("portfolio_reset_280"), "")
                 store.put("bal_USD", 123.45)
                 store.init()
                 self.assertEqual(store.balances()["USD"], 123.45)
+
+    def test_fresh_database_is_seeded_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "paper.sqlite3"
+            with patch.object(store, "DB", str(db_path)):
+                store.init()
+                self.assertEqual(store.balances(), {"SOL": 5.0, "HYPE": 5.0, "BTC": 0.01, "USD": 600.0})
+                store.put("bal_USD", 876.26)
+                store.init()
+                self.assertEqual(store.balances()["USD"], 876.26)
 
     def test_wallet_sale_respects_inventory_reserved_for_open_positions(self):
         with tempfile.TemporaryDirectory() as tmp:

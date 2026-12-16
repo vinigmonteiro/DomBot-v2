@@ -237,7 +237,7 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="DAY"):
             pre_entry_reasons.append(f'aguardando confirmação positiva em {confirm_slow_label}')
         if not pre_entry_reasons:
             pre_entry_reasons.append('score próximo do mínimo; aguardando novo candle fechado')
-    reasons = [f"volume {fast['vol_ratio']:.2f}x: {'adequado' if fast['vol_ratio'] >= 0.75 else 'fraco'} para a estratégia"]
+    reasons = [f"volume {fast['vol_ratio']:.4f}x: {'adequado' if fast['vol_ratio'] >= 0.75 else 'fraco'} para a estratégia"]
     if trend_1h: reasons.append(f'timeframe de {confirm_fast_label} confirma tendência positiva')
     if trend_4h: reasons.append(f'timeframe de {confirm_slow_label} confirma tendência positiva')
     if breakout: reasons.append('rompimento da máxima dos 20 candles anteriores')

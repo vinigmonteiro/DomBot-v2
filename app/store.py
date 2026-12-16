@@ -88,31 +88,25 @@ def init():
             c.execute("ALTER TABLE positions ADD COLUMN strategy_mode TEXT NOT NULL DEFAULT 'SWING'")
         if "timeframe" not in position_columns:
             c.execute("ALTER TABLE positions ADD COLUMN timeframe TEXT NOT NULL DEFAULT '4h'")
-    # Migração única 2.8.0: arquiva posições antigas, preserva trades e reinicia
-    # o PAPER com US$600 + saldos de referência. Backup SQLite ocorre antes.
-    if get("portfolio_reset_280", "0") != "1":
-        db_path = Path(DB)
-        if db_path.exists():
-            backup = db_path.with_name(db_path.stem + ".pre280-backup" + db_path.suffix)
-            if not backup.exists():
-                source = sqlite3.connect(str(db_path), timeout=30)
-                target = sqlite3.connect(str(backup), timeout=30)
-                try:
-                    source.backup(target)
-                finally:
-                    target.close(); source.close()
-        with db() as c:
-            c.execute("UPDATE positions SET status='ARCHIVED', qty=0 WHERE status='OPEN'")
-            c.execute("UPDATE trades SET status='ARCHIVED' WHERE status IN ('OPEN','PARTIAL')")
+    # Safe initialization: never reset an existing portfolio or archive trades here.
+    # The old 2.8.0 migration reset any database missing its marker, including legacy
+    # databases that already contained live PAPER balances and history.
+    with db() as c:
+        state_rows = {row["k"]: row["v"] for row in c.execute("SELECT k,v FROM state").fetchall()}
+        balance_keys = {"bal_USD", "bal_SOL", "bal_HYPE", "bal_BTC"}
+        has_any_balance = bool(balance_keys.intersection(state_rows))
+        if not has_any_balance:
+            # Seed only a genuinely empty state table. Any non-empty state without
+            # balances is ambiguous/corrupt and must never be silently reseeded.
+            if state_rows:
+                raise RuntimeError("Banco possui estado, mas não possui saldos da carteira; inicialização interrompida para evitar reset ou patrimônio fictício.")
             for key, value in INITIAL.items():
-                c.execute("INSERT INTO state(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", ("bal_"+key, str(value)))
-            c.execute("INSERT INTO state(k,v) VALUES('seeded','1') ON CONFLICT(k) DO UPDATE SET v='1'")
-            c.execute("INSERT INTO state(k,v) VALUES('portfolio_reset_280','1') ON CONFLICT(k) DO UPDATE SET v='1'")
-            c.execute("INSERT INTO state(k,v) VALUES('paused','0') ON CONFLICT(k) DO UPDATE SET v='0'")
-            c.execute("INSERT INTO state(k,v) VALUES('portfolio_reset_at',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (datetime.now(timezone.utc).isoformat(),))
-    elif get("seeded", "0") != "1":
-        for key, value in INITIAL.items(): put("bal_" + key, value)
-        put("seeded", "1"); put("paused", "0")
+                c.execute("INSERT OR IGNORE INTO state(k,v) VALUES(?,?)", ("bal_" + key, str(value)))
+            c.execute("INSERT OR REPLACE INTO state(k,v) VALUES('seeded','1')")
+            c.execute("INSERT OR REPLACE INTO state(k,v) VALUES('paused','0')")
+        elif not balance_keys.issubset(state_rows):
+            missing = sorted(balance_keys - set(state_rows))
+            raise RuntimeError("Banco contém carteira parcialmente inicializada; nenhuma seed automática foi aplicada. Chaves ausentes: " + ", ".join(missing))
 
 
 def get(key, default=""):
