@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.11.0 — Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.11.1 — Swing & Position / PAPER ONLY
 
 ## Escopo operacional
 - **Swing Trade:** decisão em candles fechados de 4h, com confirmação diária (1d).
@@ -7,7 +7,7 @@
 - **PAPER exclusivo:** nenhuma ordem real é enviada.
 - Ativos operacionais: SOL, HYPE e BTC; os três podem ser comprados e vendidos pelo motor PAPER.
 
-## Carteira inicial 2.11.0
+## Carteira inicial 2.11.0 (mantida na 2.11.1)
 - Caixa: **US$ 500,00**.
 - HYPE: **19,08 unidades**, custo médio **US$ 37,89** (custo total US$ 722,9412).
 - SOL: **0**; BTC: **0**.
@@ -37,7 +37,7 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 - O ZIP não inclui banco de dados nem credenciais.
 
 ## Verificação após deploy
-1. `/saude`: confirmar 2.11.0, PAPER, Swing + Position e Day Trade desativado.
+1. `/saude`: confirmar 2.11.1, PAPER, Swing + Position e Day Trade desativado.
 2. `/carteira`: confirmar US$ 500, 19,08 HYPE, SOL 0 e BTC 0.
 3. `/risco`: confirmar 10%, alocação 15%, risco agregado 5%, até 5 posições e RR 2:1.
 4. `/operacoes`: confirmar histórico anterior zerado.

@@ -9,7 +9,7 @@ from .store import (init,balances,paused,set_paused,history,open_positions,perfo
 from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map, binance_market_map, source_health, COINBASE_PRODUCTS
 from .engine import cycle
 from .analysis import inspect
-from .strategy import evaluate, resample_4h, select_strategy_candidate
+from .strategy import evaluate, resample_4h, resample_1w, select_strategy_candidate
 from .version import APP_VERSION, BUILD_COMMIT, PROCESS_ID
 
 logger = logging.getLogger(__name__)
