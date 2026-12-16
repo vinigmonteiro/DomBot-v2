@@ -259,23 +259,24 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
 
 
 def _adaptive_snapshot():
-    """Return the best eligible setup across Swing and Position horizons only."""
+    """Return Swing (1m momentum + 4h/1d structure) and Position (1d/1w) scores."""
+    frames1m, errors1m = market_snapshot(interval="1m", limit=100)
     frames4h, errors4h = market_snapshot(interval="4h", limit=250)
     frames1d, errors1d = market_snapshot(interval="1d", limit=600)
     results = {}
     for asset in ("SOL", "HYPE", "BTC"):
-        if asset not in frames4h or asset not in frames1d:
-            results[asset] = {"error": errors4h.get(asset) or errors1d.get(asset) or "dados 4h/1d indisponíveis"}
+        if asset not in frames1m or asset not in frames4h or asset not in frames1d:
+            results[asset] = {"error": errors1m.get(asset) or errors4h.get(asset) or errors1d.get(asset) or "dados 1m/4h/1d indisponíveis"}
             continue
         try:
             frame1w = resample_1w(frames1d[asset])
-            swing = evaluate(asset, frames4h[asset], frames1d[asset], frames4h[asset], mode="SWING")
-            swing["strategy_mode"] = "SWING"; swing["timeframe"] = "4h/1d"
+            swing = evaluate(asset, frames1m[asset], frames1d[asset], frames4h[asset], mode="SWING")
+            swing["strategy_mode"] = "SWING"; swing["timeframe"] = "1m/4h/1d"
             position = evaluate(asset, frames1d[asset], frame1w, frames1d[asset], mode="POSITION")
             position["strategy_mode"] = "POSITION"; position["timeframe"] = "1d/1w"
             mode, selected = select_strategy_candidate([("SWING", swing), ("POSITION", position)])
             selected["strategy_mode"] = mode
-            selected["timeframe"] = "4h/1d" if mode == "SWING" else "1d/1w"
+            selected["timeframe"] = "1m/4h/1d" if mode == "SWING" else "1d/1w"
             selected["alternatives"] = {"SWING": swing, "POSITION": position}
             results[asset] = selected
         except Exception as exc:
@@ -296,14 +297,20 @@ def _opportunity_age(state):
 async def oportunidades(u, c):
     if not await guard(u): return
     results = _adaptive_snapshot()
-    lines = ["🎯 OPORTUNIDADES — DOMBOT", "🧪 PAPER | Swing Trade (4h/1d) + Position Trade (1d/1w) | Day Trade desativado | Score mínimo: 75/100"]
+    auto_scan_at = get("opportunity_monitor_last_at", "")
+    lines = ["🎯 OPORTUNIDADES — DOMBOT", "🧪 PAPER | Swing (1m momentum + 4h/1d confirmação) + Position (1d/1w) | Day Trade desativado | Score mínimo: 75/100",
+             f"⏱️ Último ciclo automático de oportunidades: {_format_brasilia(auto_scan_at) if auto_scan_at else 'ainda não executado'} | intervalo configurado: 60s"]
     for asset, r in results.items():
         if "error" in r:
             lines.append(f"\n🔴 {asset}: {r['error']}"); continue
         state = _entry_state(r)
         h4 = "ALTA" if r["trend_4h"] else ("BAIXA" if r["four"]["ema9"] < r["four"]["ema21"] and r["four"]["close"] < r["four"]["sma20"] else "NEUTRA")
         score_gap_label = "mínimo atingido" if r["score"] >= 75 else f"faltam {r['score_gap']} pontos"
-        lines += [f"\n{state} {asset} | Score {r['score']}/100 | {score_gap_label} | Regime: {r['regime']}",
+        alternatives = r.get("alternatives", {})
+        swing_score = alternatives.get("SWING", {}).get("score", r["score"] if r.get("strategy_mode") == "SWING" else "N/D")
+        position_score = alternatives.get("POSITION", {}).get("score", r["score"] if r.get("strategy_mode") == "POSITION" else "N/D")
+        lines += [f"\n{state} {asset} | Score selecionado {r['score']}/100 | {score_gap_label} | Regime: {r['regime']}",
+                  f"Scores por horizonte: SWING {swing_score}/100 | POSITION {position_score}/100",
                   f"Horizonte: {r['strategy_mode']} ({r['timeframe']}) | Estratégia: {r['strategy']} | RSI: {r['fast']['rsi']:.1f} | Volume: {r['fast']['vol_ratio']:.4f}x",
                   f"Confirmação: {'1d' if r['strategy_mode']=='SWING' else '1w'} {'ALTA' if (r.get('trend_daily') if r['strategy_mode']=='SWING' else r.get('trend_weekly')) else 'BAIXA/NEUTRA'} | estrutura decisória {'4h' if r['strategy_mode']=='SWING' else '1d'} {h4}",
                   "Motivos: " + "; ".join(r["reasons"]),
@@ -337,8 +344,9 @@ async def estrategia(u, c):
         "• Divergência: procura fundos descendentes no preço acompanhados por fundos ascendentes no RSI; é um alerta, não um sinal isolado.\n"
         "• Pré-entrada: identifica scores de 60 a 74 e lista as confirmações pendentes; não autoriza ordem.\n"
         "• Correlação: reduz o risco dimensionado quando uma nova posição tem alta correlação com posições abertas.\n"
-        "• Swing Trade: avaliação em 4h com confirmação diária (1d).\n"
-        "• Position Trade: avaliação em 1d com confirmação semanal (1w), usando somente semanas completas.\n"
+        "• Monitor de oportunidades: reavalia scores a cada 60 segundos; Swing usa momentum 1m com estrutura 4h e confirmação 1d.\n"
+        "• Entradas Swing continuam exigindo confirmação estratégica em candles fechados de 4h/1d; score 1m é alerta e não autoriza sozinho uma operação.\n"
+        "• Position Trade: reavalia em 1d com confirmação semanal (1w), usando somente semanas completas.\n"
         "• Day Trade foi desativado: não gera sinais nem novas posições.\n"
         "• Seleção automática somente entre Swing Trade e Position Trade conforme score e elegibilidade.\n"
         "• Entrada: score mínimo 75/100, filtros específicos e confirmação dos respectivos horizontes.\n"
@@ -1010,6 +1018,9 @@ async def saude(u, c):
     snapshot_stamp = _format_brasilia(latest_snapshot[0]["ts"]) if latest_snapshot else "nenhum"
     minute_stamp = get("minute_monitor_last_at")
     minute_errors = get("minute_monitor_errors")
+    actual_opportunity_interval = get("opportunity_monitor_actual_interval_seconds", "")
+    actual_opportunity_interval_label = (f"{actual_opportunity_interval}s"
+        if str(actual_opportunity_interval).replace(".", "", 1).isdigit() else "ainda não medido")
     last_cycle_raw = get("last_cycle_at")
     last_cycle = _format_brasilia(last_cycle_raw) if last_cycle_raw else "nenhum ciclo registrado"
     cycle_status = get("last_cycle_status") or "ainda não executado nesta versão"
@@ -1020,6 +1031,9 @@ async def saude(u, c):
         f"⏱️ Duração do último ciclo: {get('last_cycle_duration_seconds') or 'indisponível'}s | snapshots novos: {get('last_cycle_snapshot_count') or '0'}",
         f"📈 Último snapshot de score: {snapshot_stamp} (Brasília)",
         f"⏱️ Monitor 1m de preços/stops: {_format_brasilia(minute_stamp) if minute_stamp else 'ainda não executado'} | status: {get('minute_monitor_status', 'PENDENTE')}",
+        f"🎯 Ciclo de oportunidades: {_format_brasilia(get('opportunity_monitor_last_at')) if get('opportunity_monitor_last_at') else 'ainda não executado'} | intervalo configurado: {get('opportunity_monitor_interval_seconds', '60')}s | intervalo real anterior: {actual_opportunity_interval_label} | status: {get('opportunity_monitor_status', 'PENDENTE')}",
+        f"📊 Avaliações automáticas: {get('opportunity_monitor_snapshots', '0')} snapshots | ativos: {get('opportunity_monitor_assets', '0/3')} | duração: {get('opportunity_monitor_duration_seconds', 'indisponível')}s",
+        *( [f"⚠️ Falhas recentes no ciclo de oportunidades: {get('opportunity_monitor_errors')}" ] if get('opportunity_monitor_errors') else [] ),
         *( [f"⚠️ Falhas recentes no monitor 1m: {minute_errors}"] if minute_errors else [] ),
         f"📨 Chat Telegram registrado: {'sim' if get('chat_id') else 'não'} | {'notificações habilitadas' if get('chat_id') else 'ciclo continua rodando; notificações desabilitadas'}",
         "ℹ️ O motor PAPER executa independentemente do registro do chat. O chat é necessário apenas para receber notificações e relatórios agendados."
@@ -1048,7 +1062,7 @@ async def relatorio(u, c):
 async def minute_market_monitor(c):
     """Refresh 1m validated quotes and monitor open PAPER stops/targets."""
     try:
-        notes = minute_monitor()
+        notes = minute_monitor(run_opportunities=True)
         events = [note for note in notes if note.startswith(("FECHAMENTO PAPER", "REALIZAÇÃO PARCIAL PAPER"))]
         if events:
             from .store import get
@@ -1149,9 +1163,9 @@ def build():
     if app.job_queue is None:
         raise RuntimeError("JobQueue indisponível. Verifique a dependência python-telegram-bot[job-queue].")
     app.job_queue.run_repeating(minute_market_monitor, interval=60, first=5, name="minute_market_stop_monitor")
-    logger.info("Monitor de mercado/stops PAPER agendado: primeira execução em 5s; repetição a cada 60s.")
-    app.job_queue.run_repeating(monitor, interval=900, first=10, name="paper_strategy_cycle")
-    logger.info("Ciclo estratégico Swing/Position agendado: primeira execução em 10s; repetição a cada 900s.")
+    logger.info("Monitor de mercado, stops/alvos e oportunidades PAPER agendado: primeira execução em 5s; repetição a cada 60s.")
+    app.job_queue.run_repeating(monitor, interval=900, first=10, name="paper_strategy_execution_cycle")
+    logger.info("Ciclo de execução estratégica Swing/Position (entradas) agendado a cada 900s; avaliação de oportunidades ocorre separadamente a cada 60s.")
     now = datetime.now(timezone)
     next_hour = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
     seconds_until_next_hour = max(1.0, (next_hour - now).total_seconds())

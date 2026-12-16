@@ -2,6 +2,7 @@
 import logging
 import time
 import json
+import threading
 from datetime import datetime, timezone
 from .config import RISK, MAX_POS, RR, MAX_ALLOCATION, MAX_AGGREGATE_RISK
 from .store import (balances, equity, open_position, close_position, open_positions,
@@ -49,11 +50,131 @@ def _day_trade_close_due(opened_at, now=None):
 
 
 
-def minute_monitor():
-    """Refresh validated 1m market readings and manage PAPER stops/targets.
+# Slow decision-horizon candles do not change every minute. Cache them for 15 minutes
+# while refreshing the 1m decision inputs on every monitor pass.
+_OPPORTUNITY_SLOW_CACHE = {"updated_at": 0.0, "frames_4h": {}, "frames_1d": {}}
+_OPPORTUNITY_SCAN_LOCK = threading.Lock()
+OPPORTUNITY_SCAN_INTERVAL_SECONDS = 60
+OPPORTUNITY_SLOW_CACHE_SECONDS = 900
 
-    This monitor never evaluates or opens a strategy position. Swing/Position
-    decisions remain on their configured 4h/1d/1w closed-candle horizons.
+
+def opportunity_monitor(frames_1m=None):
+    """Re-score Swing and Position opportunities every minute without placing trades.
+
+    Swing uses the latest validated 1m candle for fast momentum, with 1d confirmation
+    and closed 4h structure. Position remains based on closed 1d/1w candles.
+    The slow frames are refreshed every 15 minutes to avoid excessive exchange calls.
+    """
+    from datetime import datetime, timezone
+
+    if not _OPPORTUNITY_SCAN_LOCK.acquire(blocking=False):
+        return {"status": "SKIPPED_OVERLAP", "snapshots": 0, "errors": ["ciclo anterior ainda em execução"]}
+    started = time.monotonic()
+    scan_now = datetime.now(timezone.utc)
+    scan_at = scan_now.isoformat()
+    previous_scan = get("opportunity_monitor_last_at", "")
+    actual_interval = None
+    if previous_scan:
+        try:
+            previous_dt = datetime.fromisoformat(str(previous_scan).replace("Z", "+00:00"))
+            if previous_dt.tzinfo is None:
+                previous_dt = previous_dt.replace(tzinfo=timezone.utc)
+            actual_interval = max(0.0, (scan_now - previous_dt.astimezone(timezone.utc)).total_seconds())
+        except (TypeError, ValueError):
+            actual_interval = None
+    errors = []
+    snapshots = 0
+    try:
+        if frames_1m is None:
+            frames_1m, minute_errors = market_snapshot(interval="1m", limit=100)
+            errors.extend(f"{asset} 1m: {error}" for asset, error in minute_errors.items())
+
+        now_mono = time.monotonic()
+        cache = _OPPORTUNITY_SLOW_CACHE
+        refresh_slow = (not cache["frames_4h"] or not cache["frames_1d"] or
+                        now_mono - float(cache["updated_at"] or 0) >= OPPORTUNITY_SLOW_CACHE_SECONDS)
+        refresh_failed_assets = set()
+        if refresh_slow:
+            fresh_4h, errors_4h = market_snapshot(interval="4h", limit=250)
+            fresh_1d, errors_1d = market_snapshot(interval="1d", limit=600)
+            errors.extend(f"{asset} 4h: {error}" for asset, error in errors_4h.items())
+            errors.extend(f"{asset} 1d: {error}" for asset, error in errors_1d.items())
+            # A failed refresh must not silently reuse an older cached frame for that asset.
+            for asset in ASSETS:
+                if asset in fresh_4h and asset in fresh_1d:
+                    cache["frames_4h"][asset] = fresh_4h[asset]
+                    cache["frames_1d"][asset] = fresh_1d[asset]
+                else:
+                    refresh_failed_assets.add(asset)
+            if not refresh_failed_assets:
+                cache["updated_at"] = now_mono
+
+        from .store import put
+        from .strategy import resample_1w
+        evaluated_assets = 0
+        for asset in ASSETS:
+            frame_1m = frames_1m.get(asset) if frames_1m else None
+            frame_4h = None if asset in refresh_failed_assets else cache["frames_4h"].get(asset)
+            frame_1d = None if asset in refresh_failed_assets else cache["frames_1d"].get(asset)
+            if frame_1m is None or frame_1m.empty:
+                errors.append(f"{asset}: candle 1m indisponível; avaliação omitida")
+                continue
+            if frame_4h is None or frame_1d is None:
+                errors.append(f"{asset}: candles 4h/1d validados indisponíveis; avaliação omitida")
+                continue
+            try:
+                frame_1w = resample_1w(frame_1d)
+                swing = evaluate(asset, frame_1m, frame_1d, frame_4h, mode="SWING")
+                swing["strategy_mode"] = "SWING"
+                swing["timeframe"] = "1m/4h/1d"
+                position = evaluate(asset, frame_1d, frame_1w, frame_1d, mode="POSITION")
+                position["strategy_mode"] = "POSITION"
+                position["timeframe"] = "1d/1w"
+                selected_mode, selected = select_strategy_candidate([("SWING", swing), ("POSITION", position)])
+                # Scan timestamps represent when the assessment was actually run;
+                # candle timestamps remain available in each result for audit/debug.
+                record_score_snapshot(swing, ts=scan_at, update_lifecycle=(selected_mode == "SWING"))
+                snapshots += 1
+                record_score_snapshot(position, ts=scan_at, update_lifecycle=(selected_mode == "POSITION"))
+                snapshots += 1
+                evaluated_assets += 1
+            except Exception as exc:
+                errors.append(f"{asset}: {type(exc).__name__}: {exc}")
+
+        status = "OK" if evaluated_assets == len(ASSETS) and not errors else ("PARCIAL" if evaluated_assets else "ERRO")
+        duration = time.monotonic() - started
+        put("opportunity_monitor_last_at", scan_at)
+        put("opportunity_monitor_status", status)
+        put("opportunity_monitor_duration_seconds", f"{duration:.3f}")
+        put("opportunity_monitor_snapshots", snapshots)
+        put("opportunity_monitor_assets", f"{evaluated_assets}/{len(ASSETS)}")
+        put("opportunity_monitor_interval_seconds", OPPORTUNITY_SCAN_INTERVAL_SECONDS)
+        put("opportunity_monitor_actual_interval_seconds", f"{actual_interval:.1f}" if actual_interval is not None else "PRIMEIRA_EXECUCAO")
+        put("opportunity_monitor_errors", " | ".join(errors)[:2000])
+        put("opportunity_monitor_slow_cache_age_seconds", int(max(0, time.monotonic() - float(cache["updated_at"] or now_mono))))
+        return {"status": status, "snapshots": snapshots, "assets": evaluated_assets,
+                "duration_seconds": duration, "errors": errors, "checked_at": scan_at}
+    except Exception as exc:
+        duration = time.monotonic() - started
+        try:
+            from .store import put
+            put("opportunity_monitor_last_at", scan_at)
+            put("opportunity_monitor_status", "ERRO")
+            put("opportunity_monitor_duration_seconds", f"{duration:.3f}")
+            put("opportunity_monitor_errors", f"{type(exc).__name__}: {exc}"[:2000])
+        except Exception:
+            logger.exception("Falha ao persistir estado do monitor de oportunidades.")
+        logger.exception("Monitor de oportunidades de 60 segundos falhou.")
+        return {"status": "ERRO", "snapshots": snapshots, "errors": errors + [f"{type(exc).__name__}: {exc}"]}
+    finally:
+        _OPPORTUNITY_SCAN_LOCK.release()
+
+
+def minute_monitor(run_opportunities=False):
+    """Refresh 1m readings, manage PAPER exits and optionally rescore opportunities.
+
+    The optional opportunity scan never opens positions. It uses 1m momentum for
+    Swing while retaining 4h/1d confirmations; Position remains 1d/1w.
     """
     import pandas as pd
     from datetime import datetime, timezone
@@ -149,6 +270,14 @@ def minute_monitor():
     put("minute_monitor_last_at", read_at.isoformat())
     put("minute_monitor_status", "OK" if not errors else "DEGRADADO")
     put("minute_monitor_errors", " | ".join(f"{a}: {e}" for a, e in errors.items())[:1500])
+    if run_opportunities:
+        scan = opportunity_monitor(frames_1m=frames)
+        notes.append(
+            f"OPORTUNIDADES {scan.get('status')}: {scan.get('snapshots', 0)} snapshots, "
+            f"{scan.get('assets', 0)}/{len(ASSETS)} ativos em {scan.get('duration_seconds', 0):.2f}s."
+        )
+        if scan.get("errors"):
+            notes.extend(f"Oportunidades: {error}" for error in scan["errors"][:6])
     return notes
 
 def cycle():
@@ -303,9 +432,9 @@ def cycle():
             else:
                 notes.append(f"{asset}: Position Trade indisponível; confirmação semanal incompleta. Swing Trade permanece avaliável.")
             mode, result = select_strategy_candidate(candidates)
-            record_score_snapshot(swing_result, update_lifecycle=(mode == "SWING"))
+            record_score_snapshot(swing_result, update_lifecycle=False)
             if position_result is not None:
-                record_score_snapshot(position_result, update_lifecycle=(mode == "POSITION"))
+                record_score_snapshot(position_result, update_lifecycle=False)
             result["strategy_mode"] = mode
             result["timeframe"] = "4h/1d" if mode == "SWING" else "1d/1w"
             evaluations[asset] = result
