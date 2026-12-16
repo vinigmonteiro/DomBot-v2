@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.11.4 — Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.11.5 — Swing & Position / PAPER ONLY
 
 ## Escopo operacional
 - **Swing Trade:** decisão em candles fechados de 4h, com confirmação diária (1d).
@@ -14,7 +14,7 @@
 - Quando Hyperliquid falhar, a série Binance validada pela Coinbase pode alimentar a análise; quando Binance falhar, Hyperliquid continua como série de análise, validada pela Coinbase. A contingência e a fonte que falhou são registradas em `/saude`.
 - Coinbase 4h é agregada a partir de quatro candles 1h completos; candles 1m são consultados nativamente; Position semanal continua derivada de candles diários completos.
 
-## Carteira inicial 2.11.0 (mantida na 2.11.4)
+## Carteira inicial 2.11.0 (mantida na 2.11.5)
 - Caixa: **US$ 500,00**.
 - HYPE: **19,08 unidades**, custo médio **US$ 37,89** (custo total US$ 722,9412).
 - SOL: **0**; BTC: **0**.
@@ -57,7 +57,7 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 - O ZIP não inclui banco de dados nem credenciais.
 
 ## Verificação após deploy
-1. `/saude`: confirmar 2.11.4, PAPER, monitor 1m e scanner de oportunidades ativos, seis snapshots por ciclo, Swing + Position e Day Trade desativado.
+1. `/saude`: confirmar 2.11.5, PAPER, monitor 1m e scanner de oportunidades ativos, seis snapshots por ciclo, Swing + Position e Day Trade desativado.
 2. `/mercado`: confirmar horário de leitura recente e preços 1m validados para SOL, HYPE e BTC.
 3. `/carteira`: confirmar US$ 500, 19,08 HYPE, SOL 0 e BTC 0.
 4. `/risco`: confirmar 10%, alocação 15%, risco agregado 5%, até 5 posições e RR 2:1.
@@ -66,3 +66,11 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 7. Após as verificações, iniciar o teste de 7 dias sem atualizações.
 
 **PAPER ONLY. Não habilite execução real.**
+
+
+## 2.11.5 — relatórios consistentes
+- `/oportunidades`, `/diagnostico` e `/relatorio` compartilham o mesmo snapshot persistido do scanner de 60s.
+- O payload completo de indicadores e fatores é persistido em `score_snapshots.details_json` por migração SQLite aditiva.
+- `/diagnostico` apresenta os dois horizontes e identifica corretamente 1m/4h/1d no Swing e 1d/1w no Position; `/relatorio` corrige a rotulagem dos indicadores rápidos.
+- Lotes incompletos não são combinados com snapshots anteriores.
+- Regras de score, elegibilidade, risco, execução e modo PAPER não foram alteradas.
