@@ -32,7 +32,9 @@ class Opportunities2111Tests(unittest.TestCase):
         frame1d = self._frame(600, "1D")
         def fake_evaluate(asset, fast, slow, confirm, mode):
             return {"eligible": False, "score": 40, "strategy": "TEST"}
+        frame1m = self._frame(100, "1min")
         with patch.object(bot, "market_snapshot", side_effect=[
+            ({a: frame1m for a in ("SOL", "HYPE", "BTC")}, {}),
             ({a: frame4h for a in ("SOL", "HYPE", "BTC")}, {}),
             ({a: frame1d for a in ("SOL", "HYPE", "BTC")}, {}),
         ]), patch.object(bot, "evaluate", side_effect=fake_evaluate) as evaluate_mock:
@@ -42,7 +44,7 @@ class Opportunities2111Tests(unittest.TestCase):
         self.assertEqual(evaluate_mock.call_count, 6)
         for asset in result:
             self.assertIn(result[asset]["strategy_mode"], {"SWING", "POSITION"})
-            self.assertIn(result[asset]["timeframe"], {"4h/1d", "1d/1w"})
+            self.assertIn(result[asset]["timeframe"], {"1m/4h/1d", "1d/1w"})
 
 
 if __name__ == "__main__":
