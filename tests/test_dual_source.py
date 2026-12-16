@@ -1,4 +1,5 @@
 import unittest
+import pandas as pd
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -108,6 +109,30 @@ class DualSourceTests(unittest.TestCase):
         a["close"] = a["close"].astype(float)
         a.loc[1, "close"] = 105
         with self.assertRaisesRegex(RuntimeError, "dados insuficientes após quarentena"):
+            market._validate_cross_source(a, b, "SOL", "15m")
+
+    def test_multiple_separated_historical_outliers_are_quarantined_with_coverage(self):
+        a, b = self._frame(100, periods=200), self._frame(100, periods=200)
+        a["close"] = a["close"].astype(float)
+        a.loc[40, "close"] = 108.721
+        a.loc[120, "close"] = 104.5
+        result = market._validate_cross_source(a, b, "SOL", "15m")
+        self.assertEqual(result["quarantined_count"], 2)
+        self.assertEqual(len(result["quarantined_candles"]), 2)
+        self.assertLess(result["historical_coverage_pct"], 100.0)
+        self.assertLessEqual(result["latest_divergence_pct"], 1.0)
+
+    def test_latest_historical_divergence_is_never_quarantined(self):
+        a, b = self._frame(100, periods=200), self._frame(100, periods=200)
+        a["close"] = a["close"].astype(float)
+        a.loc[len(a) - 1, "close"] = 108.721
+        with self.assertRaisesRegex(RuntimeError, "Histórico ambíguo"):
+            market._validate_cross_source(a, b, "SOL", "15m")
+
+    def test_duplicate_timestamps_fail_closed(self):
+        a, b = self._frame(100, periods=5), self._frame(100, periods=5)
+        a = pd.concat([a, a.iloc[[-1]]], ignore_index=True)
+        with self.assertRaisesRegex(RuntimeError, "timestamps duplicados"):
             market._validate_cross_source(a, b, "SOL", "15m")
 
 

@@ -53,3 +53,8 @@ A versão continua exclusivamente PAPER. Não conecta endpoints de envio de orde
 4. Não envie bancos SQLite locais no repositório ou pacote de deploy. O ZIP desta versão não contém banco de dados.
 5. Após deploy, confira `/saude`, `/carteira`, `/operacoes`, `/risco`, `/desempenho` e execute `/backtest`.
 6. Mantenha PAPER ONLY. A leitura de livros é somente leitura; nenhuma API de envio de ordens foi adicionada.
+
+
+## Release atual: 2.9.2
+
+Histórico multi-fonte com quarentena limitada de anomalias isoladas, preservação do bloqueio para divergências recentes/adjacentes e diagnóstico de cobertura no relatório de backtest. PAPER ONLY.

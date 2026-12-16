@@ -213,54 +213,69 @@ def _binance_candles(asset, interval, limit):
 
 
 def _validate_cross_source(primary, secondary, asset, interval):
-    """Validate synchronized closes and quarantine only a single isolated historical outlier.
+    """Validate synchronized closes and quarantine only sparse, isolated historical anomalies.
 
-    A candle is quarantined only when it is internal to the common series, is the sole
-    candle above the 1% threshold, and both immediately adjacent common candles agree
-    within 1%. Boundary, repeated, or clustered divergences still fail closed.
+    A mismatch is never silently assigned to either exchange. A candle is excluded
+    from the analysis series only when it is an internal, isolated timestamp, both
+    adjacent common candles agree within tolerance, the latest candle is valid, and
+    the total anomaly rate is <= 1%. Adjacent, boundary, latest, or widespread
+    divergences fail closed. Original source frames are not mutated.
     """
     left = primary[["time", "close"]].rename(columns={"close": "hl_close"})
     right = secondary[["time", "close"]].rename(columns={"close": "bn_close"})
+    if left["time"].duplicated().any() or right["time"].duplicated().any():
+        raise RuntimeError(f"Validação cruzada {asset} {interval}: timestamps duplicados na série histórica.")
     common = left.merge(right, on="time", how="inner").sort_values("time").reset_index(drop=True)
     if len(common) < MIN_COMMON_CANDLES:
         raise RuntimeError(f"Validação cruzada {asset} {interval}: apenas {len(common)} candles sincronizados; mínimo {MIN_COMMON_CANDLES}.")
     common["divergence_pct"] = (common["hl_close"] / common["bn_close"] - 1.0).abs() * 100.0
-    outlier_indices = [int(i) for i in common.index[common["divergence_pct"] > MAX_CROSS_SOURCE_DIVERGENCE_PCT]]
+    bad_indices = [int(i) for i in common.index[common["divergence_pct"] > MAX_CROSS_SOURCE_DIVERGENCE_PCT]]
     quarantined = []
-    if outlier_indices:
-        isolated = (
-            len(outlier_indices) == 1
-            and 0 < outlier_indices[0] < len(common) - 1
-            and float(common.iloc[outlier_indices[0] - 1]["divergence_pct"]) <= ISOLATED_OUTLIER_NEIGHBOR_TOLERANCE_PCT
-            and float(common.iloc[outlier_indices[0] + 1]["divergence_pct"]) <= ISOLATED_OUTLIER_NEIGHBOR_TOLERANCE_PCT
+    if bad_indices:
+        # Never quarantine the newest candle: it is the live safety gate.
+        sparse_limit = max(1, int(len(common) * 0.01))
+        isolated = len(bad_indices) <= sparse_limit and all(
+            0 < idx < len(common) - 1
+            and (idx - 1) not in bad_indices and (idx + 1) not in bad_indices
+            and float(common.iloc[idx - 1]["divergence_pct"]) <= ISOLATED_OUTLIER_NEIGHBOR_TOLERANCE_PCT
+            and float(common.iloc[idx + 1]["divergence_pct"]) <= ISOLATED_OUTLIER_NEIGHBOR_TOLERANCE_PCT
+            for idx in bad_indices
         )
         if not isolated:
             worst = common.loc[common["divergence_pct"].idxmax()]
             latest = common.iloc[-1]
+            preview = ", ".join(
+                f"{common.iloc[idx]['time'].isoformat()} ({float(common.iloc[idx]['divergence_pct']):.3f}%)"
+                for idx in bad_indices[:5]
+            )
             raise RuntimeError(
                 f"Divergência entre Hyperliquid e Binance em {asset} {interval}: "
-                f"máxima {float(worst['divergence_pct']):.3f}% em {worst['time'].isoformat()} "
+                f"{len(bad_indices)} candle(s) acima de {MAX_CROSS_SOURCE_DIVERGENCE_PCT:.2f}% "
+                f"({preview}); máxima {float(worst['divergence_pct']):.3f}% em {worst['time'].isoformat()} "
                 f"(HL {float(worst['hl_close']):.8f}; Binance {float(worst['bn_close']):.8f}); "
-                f"último candle {latest['time'].isoformat()} = {float(latest['divergence_pct']):.3f}% "
+                f"último candle {common.iloc[-1]['time'].isoformat()} = "
+                f"{float(latest['divergence_pct']):.3f}% "
                 f"(HL {float(latest['hl_close']):.8f}; Binance {float(latest['bn_close']):.8f}); "
-                f"limite {MAX_CROSS_SOURCE_DIVERGENCE_PCT:.2f}%."
+                f"limite {MAX_CROSS_SOURCE_DIVERGENCE_PCT:.2f}%. "
+                "Histórico ambíguo: backtest/entradas bloqueados; nenhuma fonte foi presumida correta."
             )
-        bad = common.iloc[outlier_indices[0]]
-        quarantined.append({
-            "time": bad["time"].isoformat(),
-            "divergence_pct": float(bad["divergence_pct"]),
-            "hyperliquid_close": float(bad["hl_close"]),
-            "binance_close": float(bad["bn_close"]),
-            "reason": "outlier histórico isolado; candles vizinhos dentro do limite",
-        })
-        common = common.drop(index=outlier_indices).reset_index(drop=True)
+        for idx in bad_indices:
+            bad = common.iloc[idx]
+            quarantined.append({
+                "time": bad["time"].isoformat(),
+                "divergence_pct": float(bad["divergence_pct"]),
+                "hyperliquid_close": float(bad["hl_close"]),
+                "binance_close": float(bad["bn_close"]),
+                "reason": "anomalia histórica isolada; candles vizinhos sincronizados dentro do limite; excluída sem atribuir fonte correta",
+            })
+        common = common.drop(index=bad_indices).reset_index(drop=True)
         if len(common) < MIN_COMMON_CANDLES:
-            raise RuntimeError(f"Validação cruzada {asset} {interval}: dados insuficientes após quarentena do candle histórico isolado.")
+            raise RuntimeError(f"Validação cruzada {asset} {interval}: dados insuficientes após quarentena dos candles históricos isolados.")
     max_row = common.loc[common["divergence_pct"].idxmax()]
     latest = common.iloc[-1]
     latest_left, latest_right = primary.iloc[-1].time, secondary.iloc[-1].time
-    if latest_left != latest_right:
-        raise RuntimeError(f"Último candle não sincronizado entre as fontes para {asset} {interval}.")
+    if latest_left != latest_right or float(latest["divergence_pct"]) > MAX_CROSS_SOURCE_DIVERGENCE_PCT:
+        raise RuntimeError(f"Último candle não sincronizado ou divergente entre as fontes para {asset} {interval}.")
     return {
         "common_candles": len(common),
         "max_divergence_pct": float(max_row["divergence_pct"]),
@@ -268,6 +283,8 @@ def _validate_cross_source(primary, secondary, asset, interval):
         "hyperliquid_latest": latest_left.isoformat(),
         "binance_latest": latest_right.isoformat(),
         "quarantined_candles": quarantined,
+        "quarantined_count": len(quarantined),
+        "historical_coverage_pct": len(common) / len(left.merge(right, on="time", how="inner")) * 100.0,
     }
 
 

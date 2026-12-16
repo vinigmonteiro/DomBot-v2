@@ -538,7 +538,7 @@ async def backtest(u, c):
     await u.message.reply_text("🧪 BACKTEST WALK-FORWARD iniciado. Buscando candles fechados e validados; isso pode levar alguns minutos.")
     try:
         import asyncio
-        from .market import candles, ASSETS
+        from .market import candles, ASSETS, source_health
         from .strategy import resample_4h
         from .backtest import walk_forward
         def run():
@@ -548,9 +548,15 @@ async def backtest(u, c):
                 f1h[asset] = candles(asset, "1h", 1200)
                 f1d[asset] = candles(asset, "1d", 300)
                 f4h[asset] = resample_4h(f1h[asset])
-            return walk_forward(f15, f1h, f4h, f1d)
-        report = await asyncio.to_thread(run)
-        lines = ["🧪 BACKTEST WALK-FORWARD — PAPER | sem look-ahead", "Entradas no próximo candle; stop tem prioridade se stop e alvo ocorrerem no mesmo candle; taxas e slippage conservador de 10 bps por lado."]
+            return walk_forward(f15, f1h, f4h, f1d), source_health()
+        report, validation_health = await asyncio.to_thread(run)
+        lines = ["🧪 BACKTEST WALK-FORWARD — PAPER | sem look-ahead", "Entradas no próximo candle; stop tem prioridade se stop e alvo ocorrerem no mesmo candle; taxas e slippage conservador de 10 bps por lado.", "\nINTEGRIDADE HISTÓRICA (Hyperliquid x Binance):"]
+        for key, state in sorted(validation_health.items()):
+            quarantined = state.get("quarantined_count", len(state.get("quarantined_candles", [])))
+            coverage = state.get("historical_coverage_pct")
+            if state.get("status") == "OK":
+                coverage_text = f"{float(coverage):.2f}%" if coverage is not None else "não informado"
+                lines.append(f"{key}: OK | cobertura {coverage_text} | candles em quarentena {quarantined} | divergência atual {float(state.get('latest_divergence_pct', 0)):.3f}%")
         for asset, modes in report.items():
             lines.append(f"\n{asset}")
             for mode, stats in modes.items():
