@@ -25,15 +25,12 @@ class BacktestLifecycleTests(unittest.TestCase):
         self.assertTrue(_day_trade_close_due(pd.Timestamp("2026-12-17 02:30:00+00:00")))
         self.assertFalse(_day_trade_close_due(pd.Timestamp("2026-12-17 02:15:00+00:00")))
 
-    def test_legacy_day_mode_has_no_forced_day_close_in_2101(self):
+    def test_day_mode_is_rejected_in_2102(self):
         frame = self._frames(120)
         slow = self._frames(75)
         confirm = self._frames(75)
-        # Keep the market between stop and target until the 23:45 Brasília close.
-        with patch("app.backtest.evaluate", side_effect=self._eligible):
-            trades = _simulate_one(frame, slow, confirm, "DAY", slippage_bps=0)
-        self.assertTrue(trades)
-        self.assertEqual(trades[0]["reason"], "FIM_DA_AMOSTRA")
+        with self.assertRaises(ValueError):
+            _simulate_one(frame, slow, confirm, "DAY", slippage_bps=0)
 
     def test_partial_break_even_and_trailing_are_simulated(self):
         frame = self._frames(500, freq="4h")

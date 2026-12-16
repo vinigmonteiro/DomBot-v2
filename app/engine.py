@@ -75,36 +75,73 @@ def cycle():
         if frame is None:
             notes.append(f"Posição #{pos['id']} {symbol}: gestão de stop/alvo aguardando feed {'1d' if mode == 'POSITION' else '4h'} validado.")
             continue
-        candle = frame.iloc[-1]
-        stop, target = float(pos["stop"]), float(pos["target"])
-        low, high, opn = float(candle.low), float(candle.high), float(candle.open)
-        stop_hit, target_hit = low <= stop, high >= target
-        if stop_hit or target_hit:
-            if stop_hit:
-                execution, reason = min(stop, opn), "stop-loss tocado no candle fechado"
-            else:
-                execution, reason = max(target, opn), "alvo final tocado no candle fechado"
-            if close_position(int(pos["id"]), float(pos["qty"]), execution, "Saída PAPER: " + reason):
-                notes.append(f"FECHAMENTO PAPER #{pos['id']} {symbol} @ ${execution:.4f}: {reason}.")
+        # Process every newly closed candle in chronological order. A service restart
+        # or delayed cycle must not skip an intrabar stop/target touch in an older bar.
+        import pandas as pd
+        checkpoint_value = pos["last_managed_candle_at"] if "last_managed_candle_at" in pos_keys else ""
+        checkpoint = str(checkpoint_value or "")
+        candle_times = pd.to_datetime(frame["time"], utc=True, errors="coerce")
+        checkpoint_ts = pd.to_datetime(checkpoint, utc=True, errors="coerce")
+        if pd.isna(checkpoint_ts) and "opened_at" in pos_keys:
+            # For pre-2.10.2 rows, anchor to the last candle strictly before the open
+            # timestamp. This includes the first full decision-horizon candle after entry.
+            opened_ts = pd.to_datetime(pos["opened_at"], utc=True, errors="coerce")
+            prior = candle_times[candle_times < opened_ts]
+            checkpoint_ts = prior.max() if not prior.empty else pd.NaT
+        if pd.notna(checkpoint_ts):
+            pending = frame.loc[candle_times > checkpoint_ts].copy()
+        else:
+            # Compatibility for lightweight legacy/test records lacking timestamps.
+            pending = frame.tail(1).copy()
+        if pending.empty:
             continue
-        entry, qty = float(pos["entry_price"]), float(pos["qty"])
-        initial_risk = max(0.0, entry - float(pos["stop"]))
-        original_risk = max(initial_risk, (float(pos["target"]) - entry) / RR)
-        if original_risk > 0 and high >= entry + original_risk and not int(pos["partial_taken"]):
-            partial_qty = qty * 0.35
-            if close_position(int(pos["id"]), partial_qty, max(entry + original_risk, opn),
-                              "Realização parcial PAPER de 35% em +1R"):
-                update_position_management(int(pos["id"]), stop=entry, partial_taken=1)
-                notes.append(f"REALIZAÇÃO PARCIAL PAPER #{pos['id']} {symbol}: 35% em +1R; stop protegido no preço de entrada.")
-        elif original_risk > 0 and high >= entry + 1.5 * original_risk:
-            try:
-                atr = float(indicators(frame)["atr"])
-                candidate = float(candle.close) - 1.8 * atr
-                if candidate > float(pos["stop"]):
-                    update_position_management(int(pos["id"]), stop=candidate)
-                    notes.append(f"TRAILING STOP PAPER #{pos['id']} {symbol}: stop elevado para ${candidate:.4f}.")
-            except Exception as exc:
-                logger.warning("Trailing stop indisponível para posição %s: %s", pos["id"], exc)
+        position_closed = False
+        for candle_index, candle in pending.iterrows():
+            stop, target = float(pos["stop"]), float(pos["target"])
+            low, high, opn = float(candle.low), float(candle.high), float(candle.open)
+            candle_ts = pd.Timestamp(candle.time).tz_convert("UTC").isoformat()
+            stop_hit, target_hit = low <= stop, high >= target
+            if stop_hit or target_hit:
+                if stop_hit:
+                    execution, reason = min(stop, opn), "stop-loss tocado no candle fechado"
+                else:
+                    execution, reason = max(target, opn), "alvo final tocado no candle fechado"
+                if close_position(int(pos["id"]), float(pos["qty"]), execution, "Saída PAPER: " + reason):
+                    notes.append(f"FECHAMENTO PAPER #{pos['id']} {symbol} @ ${execution:.4f}: {reason}.")
+                position_closed = True
+                break
+            entry, qty = float(pos["entry_price"]), float(pos["qty"])
+            original_risk = max(0.0, (float(pos["target"]) - entry) / RR)
+            checkpoint_saved = False
+            if original_risk > 0 and high >= entry + original_risk and not int(pos["partial_taken"]):
+                partial_qty = qty * 0.35
+                if close_position(int(pos["id"]), partial_qty, max(entry + original_risk, opn),
+                                  "Realização parcial PAPER de 35% em +1R"):
+                    pos = dict(pos)
+                    pos["qty"] = qty - partial_qty
+                    pos["stop"] = entry
+                    pos["partial_taken"] = 1
+                    update_position_management(int(pos["id"]), stop=entry, partial_taken=1,
+                                               last_managed_candle_at=candle_ts)
+                    checkpoint_saved = True
+                    notes.append(f"REALIZAÇÃO PARCIAL PAPER #{pos['id']} {symbol}: 35% em +1R; stop protegido no preço de entrada.")
+            elif original_risk > 0 and high >= entry + 1.5 * original_risk:
+                try:
+                    atr = float(indicators(frame.loc[:candle_index])["atr"])
+                    candidate = float(candle.close) - 1.8 * atr
+                    if candidate > float(pos["stop"]):
+                        pos = dict(pos)
+                        pos["stop"] = candidate
+                        update_position_management(int(pos["id"]), stop=candidate, last_managed_candle_at=candle_ts)
+                        checkpoint_saved = True
+                        notes.append(f"TRAILING STOP PAPER #{pos['id']} {symbol}: stop elevado para ${candidate:.4f}.")
+                except Exception as exc:
+                    logger.warning("Trailing stop indisponível para posição %s: %s", pos["id"], exc)
+            # Persist checkpoint even when no stop/target/management event occurred.
+            if not checkpoint_saved:
+                update_position_management(int(pos["id"]), last_managed_candle_at=candle_ts)
+        if position_closed:
+            continue
 
     if paused():
         return notes + ["Bot pausado: posições existentes monitoradas; novas entradas bloqueadas."]
@@ -297,7 +334,8 @@ def cycle():
                      f"ajuste por correlação {correlation_multiplier:.2f}x (pares: {correlation_values}); spread {quality['spread_bps']:.1f} bps; slippage estimado {quality['estimated_slippage_bps']:.1f} bps; profundidade topo US$ {quality['top_level_depth_usd']:.2f}; stop ${stop:.6f}; alvo ${target:.6f}; RR mínimo {RR:.2f}:1.")
         pid = open_position(asset, qty, px, stop, target, rationale,
                             strategy_mode=mode, timeframe=result.get("timeframe", "4h"),
-                            equity_value=eq, risk_per_unit=risk_per_unit)
+                            equity_value=eq, risk_per_unit=risk_per_unit,
+                            decision_candle_at=result.get("candle_time"))
         if pid:
             notes.append(f"COMPRA PAPER #{pid}: {qty:.6f} {asset} @ ${px:.4f}; {mode}; score {result['score']}/100; {result['strategy']}; alocação máxima {MAX_ALLOCATION:.0%}; risco ajustado por correlação {correlation_multiplier:.2f}x; stop ${stop:.4f}; alvo ${target:.4f}.")
             b = balances(); active = list(open_positions()); active_symbols = {p["symbol"] for p in active}

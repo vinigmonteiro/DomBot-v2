@@ -469,7 +469,6 @@ async def desempenho(u, c):
                  "📈 RESULTADO POR ESTRATÉGIA",
                  f"SWING TRADE — realizado US$ {mode_pnl['SWING']['realized']:,.2f} | não realizado US$ {mode_pnl['SWING']['unrealized']:,.2f}",
                  f"POSITION TRADE — realizado US$ {mode_pnl['POSITION']['realized']:,.2f} | não realizado US$ {mode_pnl['POSITION']['unrealized']:,.2f}",
-                 f"POSITION TRADE — realizado US$ {mode_pnl.get('POSITION', {}).get('realized', 0.0):,.2f} | não realizado US$ {mode_pnl.get('POSITION', {}).get('unrealized', 0.0):,.2f}",
                  f"CARTEIRA INICIAL (custo zero) — realizado US$ {mode_pnl['WALLET']['realized']:,.2f}",
                  "📈 EVOLUÇÃO DAS OPORTUNIDADES — amostras registradas por estratégia"]
         for asset in ("SOL", "HYPE", "BTC"):

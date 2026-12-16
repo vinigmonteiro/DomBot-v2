@@ -79,6 +79,15 @@ class Horizons2101Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             resample_1w(self._daily(200))
 
+    def test_day_mode_is_rejected_by_strategy_and_backtest(self):
+        from app.backtest import _simulate_one
+        daily = self._daily(630)
+        weekly = resample_1w(daily)
+        with self.assertRaises(ValueError):
+            evaluate("BTC", daily, weekly, daily, mode="DAY")
+        with self.assertRaises(ValueError):
+            _simulate_one(daily, weekly, daily, "DAY")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,9 @@ def _sell_fill(reference, slippage):
 
 
 def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0, diagnostics=None):
+    mode = str(mode or "").upper()
+    if mode not in {"SWING", "POSITION"}:
+        raise ValueError(f"Backtest indisponível para modo {mode!r}; use SWING ou POSITION.")
     trades = []
     min_bars = 60
     diagnostics = diagnostics if diagnostics is not None else {}

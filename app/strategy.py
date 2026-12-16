@@ -152,8 +152,8 @@ def select_strategy_candidate(candidates):
 def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
     """Evaluate a long-only horizon; 2.10.1 operates Swing (4h/1d) and Position (1d/1w)."""
     mode = str(mode or "SWING").upper()
-    if mode not in {"DAY", "SWING", "POSITION"}:
-        raise ValueError(f"Modo de estratégia inválido: {mode}")
+    if mode not in {"SWING", "POSITION"}:
+        raise ValueError(f"Modo indisponível na versão 2.10.2: {mode}. Use SWING ou POSITION.")
     fast = indicators(frame_15m)
     slow = indicators(frame_1h)
     four = indicators(frame_4h if frame_4h is not None else resample_4h(frame_1h))

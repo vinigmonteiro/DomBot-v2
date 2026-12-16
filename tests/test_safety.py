@@ -101,7 +101,8 @@ class StopMonitoringTests(unittest.TestCase):
              patch.object(engine, "paused", return_value=True):
             engine.cycle()
         close.assert_called_once_with(8, 0.7, 110.0, "Realização parcial PAPER de 35% em +1R")
-        update.assert_called_once_with(8, stop=100.0, partial_taken=1)
+        update.assert_called_once_with(8, stop=100.0, partial_taken=1,
+                                       last_managed_candle_at=frame.iloc[0].time.isoformat())
 
     def test_stop_wins_if_stop_and_target_touch_same_candle(self):
         frame = pd.DataFrame([{"time": pd.Timestamp.now(tz="UTC"), "open": 100.0,

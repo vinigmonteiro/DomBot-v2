@@ -88,6 +88,8 @@ def init():
             c.execute("ALTER TABLE positions ADD COLUMN strategy_mode TEXT NOT NULL DEFAULT 'SWING'")
         if "timeframe" not in position_columns:
             c.execute("ALTER TABLE positions ADD COLUMN timeframe TEXT NOT NULL DEFAULT '4h'")
+        if "last_managed_candle_at" not in position_columns:
+            c.execute("ALTER TABLE positions ADD COLUMN last_managed_candle_at TEXT NOT NULL DEFAULT ''")
     # Safe initialization: never reset an existing portfolio or archive trades here.
     # The old 2.8.0 migration reset any database missing its marker, including legacy
     # databases that already contained live PAPER balances and history.
@@ -148,7 +150,7 @@ def open_positions():
         ).fetchall()
 
 
-def open_position(symbol, qty, price, stop, target, rationale, strategy_mode="SWING", timeframe="4h", equity_value=None, risk_per_unit=None):
+def open_position(symbol, qty, price, stop, target, rationale, strategy_mode="SWING", timeframe="4h", equity_value=None, risk_per_unit=None, decision_candle_at=None):
     """Open a bot-owned PAPER position; initial wallet holdings are untouched."""
     symbol = symbol.upper()
     if symbol not in ("SOL", "HYPE", "BTC") or qty <= 0 or price <= 0:
@@ -184,9 +186,9 @@ def open_position(symbol, qty, price, stop, target, rationale, strategy_mode="SW
             ("bal_" + symbol, str(qty)),
         )
         cur = c.execute(
-            "INSERT INTO positions(symbol,qty,entry_price,stop,target,entry_fee_remaining,rationale,opened_at,status,strategy_mode,timeframe) "
-            "VALUES(?,?,?,?,?,?,?,?, 'OPEN',?,?)",
-            (symbol, qty, price, stop, target, fee, rationale, now, strategy_mode, timeframe),
+            "INSERT INTO positions(symbol,qty,entry_price,stop,target,entry_fee_remaining,rationale,opened_at,status,strategy_mode,timeframe,last_managed_candle_at) "
+            "VALUES(?,?,?,?,?,?,?,?, 'OPEN',?,?,?)",
+            (symbol, qty, price, stop, target, fee, rationale, now, strategy_mode, timeframe, str(decision_candle_at or "")),
         )
         position_id = int(cur.lastrowid)
         c.execute(
@@ -337,15 +339,17 @@ def strategy_performance(prices):
     return result
 
 
-def update_position_management(position_id, stop=None, partial_taken=None):
-    """Persist monotonic stop updates and one-time partial-profit state."""
+def update_position_management(position_id, stop=None, partial_taken=None, last_managed_candle_at=None):
+    """Persist monotonic stop updates, partial state and candle-processing checkpoint."""
     with db() as c:
-        row = c.execute("SELECT stop, partial_taken FROM positions WHERE id=? AND status='OPEN'", (position_id,)).fetchone()
+        row = c.execute("SELECT stop, partial_taken, last_managed_candle_at FROM positions WHERE id=? AND status='OPEN'", (position_id,)).fetchone()
         if not row:
             return False
         new_stop = max(float(row["stop"]), float(stop)) if stop is not None else float(row["stop"])
         new_partial = int(partial_taken) if partial_taken is not None else int(row["partial_taken"])
-        c.execute("UPDATE positions SET stop=?, partial_taken=? WHERE id=?", (new_stop, new_partial, position_id))
+        checkpoint = last_managed_candle_at if last_managed_candle_at is not None else row["last_managed_candle_at"]
+        c.execute("UPDATE positions SET stop=?, partial_taken=?, last_managed_candle_at=? WHERE id=?",
+                  (new_stop, new_partial, checkpoint or "", position_id))
         return True
 
 
