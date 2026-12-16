@@ -138,3 +138,56 @@ class DualSourceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class CoinbaseAuditTests(unittest.TestCase):
+    def setUp(self):
+        market._spot_market_cache = {}
+        market._binance_market_cache = {}
+        market._last_source_status = {}
+
+    def _frame(self, values, interval="15m"):
+        seconds = market.GRANULARITY[interval]
+        base = int(datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc).timestamp())
+        rows = []
+        for i, close in enumerate(values):
+            rows.append([base + i * seconds, close, close * 1.001, close * .999, close, 1000])
+        return market._to_frame(rows)
+
+    def test_coinbase_candle_order_is_normalized_to_ohlcv(self):
+        payload = [[1796817600, 99, 102, 100, 101, 123.4]]
+        response = type("Response", (), {"raise_for_status": lambda self: None,
+                                         "json": lambda self: payload})()
+        with patch.object(market.requests, "get", return_value=response):
+            frame, product = market._coinbase_candles_window(
+                "SOL", "15m", pd.Timestamp("2026-12-09T12:00:00Z"),
+                pd.Timestamp("2026-12-09T12:15:00Z"))
+        self.assertEqual(product, "SOL-USD")
+        self.assertEqual(float(frame.iloc[0].open), 100.0)
+        self.assertEqual(float(frame.iloc[0].high), 102.0)
+        self.assertEqual(float(frame.iloc[0].low), 99.0)
+        self.assertEqual(float(frame.iloc[0].close), 101.0)
+
+    def test_coinbase_audit_identifies_binance_as_outlier_clue_without_unblocking(self):
+        hl = self._frame([67.385])
+        bn = self._frame([61.980])
+        cb = self._frame([61.990])
+        with patch.object(market, "_coinbase_candles_window", return_value=(cb, "SOL-USD")):
+            note = market._coinbase_audit_text(hl, bn, "SOL", "15m", RuntimeError("divergence"))
+        self.assertIn("Coinbase mais próxima de Binance", note)
+        self.assertIn("nem libera backtest/entradas", note)
+
+    def test_coinbase_audit_reports_no_consensus_when_all_three_differ(self):
+        hl = self._frame([67.385])
+        bn = self._frame([61.980])
+        cb = self._frame([64.000])
+        with patch.object(market, "_coinbase_candles_window", return_value=(cb, "SOL-USD")):
+            note = market._coinbase_audit_text(hl, bn, "SOL", "15m", RuntimeError("divergence"))
+        self.assertIn("sem consenso", note)
+
+    def test_coinbase_audit_failure_is_reported_without_masking_original_error(self):
+        hl = self._frame([67.385])
+        bn = self._frame([61.980])
+        with patch.object(market, "_coinbase_candles_window", side_effect=RuntimeError("HTTP 429")):
+            note = market._coinbase_audit_text(hl, bn, "SOL", "15m", RuntimeError("divergence"))
+        self.assertIn("Auditoria Coinbase indisponível", note)
+        self.assertIn("HTTP 429", note)

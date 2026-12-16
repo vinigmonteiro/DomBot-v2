@@ -1,9 +1,8 @@
-"""Dual-source read-only market adapter: Hyperliquid Spot + Binance Spot.
+"""Read-only market adapter: Hyperliquid primary, Binance cross-check, Coinbase audit.
 
-Hyperliquid USDC spot candles remain the primary analysis series. Binance USDT
-spot candles are fetched independently and used as a cross-exchange integrity
-check. New entries are blocked for an asset if either source is unavailable,
-stale, structurally invalid, or materially divergent.
+Hyperliquid remains the primary analysis series. Binance validates the live
+series. Coinbase is queried only when Hyperliquid/Binance history materially
+diverges; it is an independent audit reference and never supplies signals.
 """
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -17,7 +16,8 @@ import requests
 HEADERS = {"User-Agent": "DomBot-Intelligence/2.6.2-paper", "Content-Type": "application/json"}
 HYPERLIQUID_URL = "https://api.hyperliquid.xyz/info"
 BINANCE_DATA_URL = "https://data-api.binance.vision"
-MARKET_PROVIDER = "Hyperliquid Spot + Binance Spot (validação cruzada)"
+COINBASE_DATA_URL = "https://api.exchange.coinbase.com"
+MARKET_PROVIDER = "Hyperliquid Spot + Binance Spot (validação cruzada) + Coinbase (auditoria sob divergência)"
 GRANULARITY = {"1m": 60, "3m": 180, "5m": 300, "15m": 900,
                "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400,
                "8h": 28800, "12h": 43200, "1d": 86400}
@@ -28,6 +28,7 @@ ASSET_TOKEN_ALIASES = {
     "BTC": {"BTC", "UBTC"},
 }
 BINANCE_SYMBOLS = {"SOL": "SOLUSDT", "HYPE": "HYPEUSDT", "BTC": "BTCUSDT"}
+COINBASE_PRODUCTS = {"SOL": "SOL-USD", "HYPE": "HYPE-USD", "BTC": "BTC-USD"}
 SPOT_META_TTL_SECONDS = 6 * 60 * 60
 BINANCE_INFO_TTL_SECONDS = 6 * 60 * 60
 MAX_CROSS_SOURCE_DIVERGENCE_PCT = 1.0
@@ -212,6 +213,99 @@ def _binance_candles(asset, interval, limit):
     return _closed_and_fresh(_to_frame(rows, time_unit="ms"), interval).tail(limit).reset_index(drop=True), symbol
 
 
+def _coinbase_candles_window(asset, interval, start, end):
+    """Fetch a small, bounded Coinbase Exchange OHLCV window for forensic audit only."""
+    if interval not in {"1m", "5m", "15m", "1h", "1d"}:
+        raise RuntimeError(f"Coinbase não oferece granularidade direta para {interval}.")
+    product = COINBASE_PRODUCTS.get(str(asset).upper())
+    if not product:
+        raise RuntimeError(f"Produto Coinbase não configurado para {asset}.")
+    seconds = GRANULARITY[interval]
+    start_ts = int(pd.Timestamp(start).timestamp())
+    end_ts = int(pd.Timestamp(end).timestamp())
+    if end_ts <= start_ts:
+        raise RuntimeError("Janela histórica Coinbase inválida.")
+    rows = []
+    # Coinbase returns [time, low, high, open, close, volume], newest first,
+    # with a hard limit of 300 buckets per request.
+    cursor = start_ts
+    while cursor < end_ts:
+        chunk_end = min(end_ts, cursor + 299 * seconds)
+        response = requests.get(
+            f"{COINBASE_DATA_URL}/products/{product}/candles",
+            params={"granularity": seconds,
+                    "start": pd.to_datetime(cursor, unit="s", utc=True).isoformat(),
+                    "end": pd.to_datetime(chunk_end, unit="s", utc=True).isoformat()},
+            headers={"User-Agent": "DomBot-Intelligence/2.9.4-paper", "Accept": "application/json"},
+            timeout=(5, 15),
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, list):
+            raise RuntimeError(f"Resposta Coinbase inválida para {product}.")
+        for item in payload:
+            try:
+                # Coinbase order: time, low, high, open, close, volume.
+                rows.append([int(item[0]), item[3], item[2], item[1], item[4], item[5]])
+            except (IndexError, TypeError, ValueError):
+                continue
+        cursor = chunk_end
+    if not rows:
+        raise RuntimeError(f"Coinbase não retornou candles para {product}.")
+    frame = _to_frame(rows)
+    frame = frame.loc[(frame.time >= pd.to_datetime(start_ts, unit="s", utc=True)) &
+                      (frame.time <= pd.to_datetime(end_ts, unit="s", utc=True))].copy()
+    return frame.sort_values("time").drop_duplicates("time").reset_index(drop=True), product
+
+
+def _coinbase_audit_text(primary, secondary, asset, interval, error):
+    """Compare Coinbase with both feeds at timestamps where HL/Binance disagree.
+
+    This is diagnostic only: it never changes the selected source, quarantines a
+    candle, or unblocks the market/backtest. Two-source agreement is reported as
+    a consensus clue, not proof that either feed is correct.
+    """
+    try:
+        left = primary[["time", "close"]].rename(columns={"close": "hl_close"})
+        right = secondary[["time", "close"]].rename(columns={"close": "bn_close"})
+        common = left.merge(right, on="time", how="inner").sort_values("time")
+        common["hl_bn_pct"] = (common.hl_close / common.bn_close - 1).abs() * 100
+        bad = common.loc[common.hl_bn_pct > MAX_CROSS_SOURCE_DIVERGENCE_PCT]
+        if bad.empty:
+            return f" | Coinbase audit não executada: {error}"
+        step = GRANULARITY[interval]
+        start = bad.time.min() - pd.Timedelta(seconds=step)
+        end = bad.time.max() + pd.Timedelta(seconds=step * 2)
+        cb, product = _coinbase_candles_window(asset, interval, start, end)
+        joined = bad.merge(cb[["time", "close"]].rename(columns={"close": "cb_close"}),
+                           on="time", how="left")
+        details = []
+        for _, row in joined.iterrows():
+            stamp = row.time.isoformat()
+            if pd.isna(row.get("cb_close")):
+                details.append(f"{stamp}: Coinbase sem candle correspondente")
+                continue
+            hl, bn, cbv = float(row.hl_close), float(row.bn_close), float(row.cb_close)
+            d_hc = abs(hl / cbv - 1) * 100
+            d_bc = abs(bn / cbv - 1) * 100
+            if d_hc <= MAX_CROSS_SOURCE_DIVERGENCE_PCT and d_bc > MAX_CROSS_SOURCE_DIVERGENCE_PCT:
+                clue = "Coinbase mais próxima de Hyperliquid; Binance é a discrepante no par"
+            elif d_bc <= MAX_CROSS_SOURCE_DIVERGENCE_PCT and d_hc > MAX_CROSS_SOURCE_DIVERGENCE_PCT:
+                clue = "Coinbase mais próxima de Binance; Hyperliquid é a discrepante no par"
+            elif d_hc <= MAX_CROSS_SOURCE_DIVERGENCE_PCT and d_bc <= MAX_CROSS_SOURCE_DIVERGENCE_PCT:
+                clue = "as três fontes concordam dentro do limite neste candle"
+            else:
+                clue = "sem consenso de duas fontes dentro do limite"
+            details.append(
+                f"{stamp}: HL {hl:.8f} | Binance {bn:.8f} | Coinbase {cbv:.8f} "
+                f"(HL/CB {d_hc:.3f}%; BN/CB {d_bc:.3f}%) — {clue}"
+            )
+        return (f" | AUDITORIA COINBASE ({product}, somente leitura): " + " ; ".join(details) +
+                ". Diagnóstico não escolhe fonte nem libera backtest/entradas automaticamente.")
+    except Exception as audit_exc:
+        return f" | Auditoria Coinbase indisponível: {type(audit_exc).__name__}: {audit_exc}."
+
+
 def _validate_cross_source(primary, secondary, asset, interval):
     """Validate synchronized closes and quarantine only sparse, isolated historical anomalies.
 
@@ -313,7 +407,13 @@ def candles(asset, interval="15m", limit=250):
         try:
             primary, hl_pair = hl_future.result()
             secondary, bn_pair = bn_future.result()
-            validation = _validate_cross_source(primary, secondary, asset, interval)
+            try:
+                validation = _validate_cross_source(primary, secondary, asset, interval)
+            except RuntimeError as exc:
+                message = str(exc)
+                if "Divergência entre Hyperliquid e Binance" in message:
+                    message += _coinbase_audit_text(primary, secondary, asset, interval, exc)
+                raise RuntimeError(message) from exc
         except Exception as exc:
             _set_status(asset, interval, {"status": "FAIL", "error": f"{type(exc).__name__}: {exc}"})
             raise

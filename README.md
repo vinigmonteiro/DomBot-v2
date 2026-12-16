@@ -8,7 +8,7 @@ Versão híbrida com seleção automática entre Day Trade e Swing Trade.
 - Risco planejado máximo: 10% do patrimônio até o stop, antes dos redutores macro/correlação.
 - Até 5 posições simultâneas; RR mínimo 2:1; spot sem alavancagem.
 - Carteira PAPER da versão 2.8.0: US$600 + 5 SOL + 5 HYPE + 0,01 BTC. Os ativos iniciais podem ser vendidos pela estratégia.
-- Inventário inicial com custo de aquisição zero; vendas entram no P&L realizado pelo valor líquido de taxas.
+- Inventário inicial com custo de aquisição zero; vendas `WALLET_SELL` atualizam caixa/saldos, mas não entram no P&L de trading.
 - `/desempenho` separa resultados e amostras entre Day Trade, Swing Trade e carteira inicial.
 
 ## Deploy
@@ -55,6 +55,10 @@ A versão continua exclusivamente PAPER. Não conecta endpoints de envio de orde
 6. Mantenha PAPER ONLY. A leitura de livros é somente leitura; nenhuma API de envio de ordens foi adicionada.
 
 
-## Release atual: 2.9.2
+## Release atual: 2.9.4
 
-Histórico multi-fonte com quarentena limitada de anomalias isoladas, preservação do bloqueio para divergências recentes/adjacentes e diagnóstico de cobertura no relatório de backtest. PAPER ONLY.
+- 2.9.2: integridade histórica e quarentena limitada de anomalias isoladas.
+- 2.9.3: liquidações do inventário inicial excluídas do P&L de trading.
+- 2.9.4: Coinbase adicionada como terceira fonte de auditoria histórica sob divergência Hyperliquid/Binance. A auditoria é somente diagnóstica e não desbloqueia automaticamente backtest/entradas.
+
+PAPER ONLY.

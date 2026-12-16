@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 from .config import TOKEN,ALLOWED,DAILY_HOUR,RISK,MAX_POS,RR,MAX_ALLOCATION
 from .store import (init,balances,paused,set_paused,history,open_positions,performance,
                     equity,FEE,get,score_history,score_statistics,opportunity_status,opportunity_events,strategy_performance,wallet_liquidation_summary)
-from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map, binance_market_map, source_health
+from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map, binance_market_map, source_health, COINBASE_PRODUCTS
 from .engine import cycle
 from .analysis import inspect
 from .strategy import evaluate, resample_4h, select_strategy_candidate
@@ -700,6 +700,8 @@ async def saude(u, c):
         bn_pairs = binance_market_map()
         lines.append("🔎 Hyperliquid: " + " | ".join(f"{a}: {hl_pairs[a]}" for a in ("SOL", "HYPE", "BTC")))
         lines.append("🔎 Binance: " + " | ".join(f"{a}: {bn_pairs[a]}" for a in ("SOL", "HYPE", "BTC")))
+        lines.append("🔎 Coinbase (auditoria histórica sob divergência): " + " | ".join(
+            f"{a}: {COINBASE_PRODUCTS[a]}" for a in ("SOL", "HYPE", "BTC")))
     except Exception as exc:
         lines.append(f"⚠️ Metadata de uma das fontes indisponível: {type(exc).__name__}: {exc}")
     for asset in ("SOL", "HYPE", "BTC"):
@@ -739,7 +741,7 @@ async def saude(u, c):
                 checks.append(f"{interval}: FALHA ({item.get('error', 'sem detalhe')})")
         if checks:
             lines.append(f"🔁 {asset} validação cruzada: " + " | ".join(checks))
-    lines.append("ℹ️ Indicadores e volume calculados sobre Hyperliquid; Binance é fonte independente de validação. Divergência acima de 1,00% bloqueia novas entradas; somente um outlier histórico interno, isolado e com candles vizinhos válidos pode ser colocado em quarentena e removido da série de análise.")
+    lines.append("ℹ️ Indicadores e volume calculados sobre Hyperliquid; Binance valida a série operacional. Coinbase é consultada somente como terceira referência de auditoria quando HL/Binance divergem. Coinbase não gera sinais nem substitui fontes. Divergência acima de 1,00% bloqueia entradas/backtest; auditoria de três fontes é diagnóstica e não libera dados automaticamente.")
     try:
         from .macro import last_snapshot
         macro_snapshot = last_snapshot()
