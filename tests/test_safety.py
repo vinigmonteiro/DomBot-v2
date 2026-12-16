@@ -71,9 +71,9 @@ class LedgerTests(unittest.TestCase):
     def test_bot_close_does_not_sell_base_holdings(self):
         position_id = store.open_position("SOL", 1.0, 10.0, 9.0, 12.0, "test")
         self.assertTrue(position_id)
-        self.assertAlmostEqual(store.balances()["SOL"], 6.0)
+        self.assertAlmostEqual(store.balances()["SOL"], 1.0)
         self.assertTrue(store.close_position(position_id, 1.0, 11.0, "test close"))
-        self.assertAlmostEqual(store.balances()["SOL"], 5.0)
+        self.assertAlmostEqual(store.balances()["SOL"], 0.0)
 
     def test_partial_close_preserves_remaining_bot_quantity(self):
         position_id = store.open_position("HYPE", 1.0, 10.0, 9.0, 12.0, "test")
@@ -81,7 +81,7 @@ class LedgerTests(unittest.TestCase):
         positions = list(store.open_positions())
         self.assertEqual(len(positions), 1)
         self.assertAlmostEqual(float(positions[0]["qty"]), 0.6)
-        self.assertAlmostEqual(store.balances()["HYPE"], 5.6)
+        self.assertAlmostEqual(store.balances()["HYPE"], 19.68)
 
 
 class StopMonitoringTests(unittest.TestCase):

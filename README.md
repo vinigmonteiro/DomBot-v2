@@ -1,40 +1,47 @@
-# DomBot Intelligence 2.10.3 — Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.11.0 — Swing & Position / PAPER ONLY
 
 ## Escopo operacional
 - **Swing Trade:** decisão em candles fechados de 4h, com confirmação diária (1d).
 - **Position Trade:** decisão em candles fechados de 1d, com confirmação semanal (1w) composta apenas por semanas completas.
-- **Day Trade:** desativado. O motor de estratégia e o backtest rejeitam explicitamente o modo `DAY`. Registros antigos `DAY` permanecem no SQLite apenas para compatibilidade histórica; posições legadas são monitoradas no horizonte 4h.
+- **Day Trade:** desativado para novas avaliações, entradas e backtests.
 - **PAPER exclusivo:** nenhuma ordem real é enviada.
-- Ativos operacionais: SOL, HYPE e BTC.
+- Ativos operacionais: SOL, HYPE e BTC; os três podem ser comprados e vendidos pelo motor PAPER.
 
-## Risco e limites
-- Risco planejado máximo por operação: **10%** do patrimônio antes dos redutores macro e correlação (`RISK_PER_TRADE=0.10`).
-- Alocação máxima por operação: 15% do patrimônio (`MAX_ALLOCATION_PER_TRADE`, limite de código 15%).
-- Risco agregado máximo: 5% do patrimônio por padrão (`MAX_AGGREGATE_RISK=0.05`). Esse teto pode reduzir o risco efetivo de uma nova operação abaixo dos 10% planejados. Portanto, 10% é o orçamento-base planejado, não uma garantia de exposição efetiva.
+## Carteira inicial 2.11.0
+- Caixa: **US$ 500,00**.
+- HYPE: **19,08 unidades**, custo médio **US$ 37,89** (custo total US$ 722,9412).
+- SOL: **0**; BTC: **0**.
+- Patrimônio de referência inicial: **US$ 1.222,9412**, antes de taxas e variação de mercado.
+- A liquidação do inventário inicial HYPE é contabilizada pelo custo médio e reportada separadamente do P&L das posições Swing/Position.
+
+## Reset único da carteira e histórico
+Na primeira inicialização da versão 2.11.0, a migração transacional limpa trades, posições, snapshots de score, estado/eventos de oportunidades e estado antigo da carteira, depois cria a nova carteira inicial. O marcador `portfolio_reset_2110_applied` impede que reinicializações futuras repitam o reset. O esquema e o arquivo SQLite são preservados; eventos macro e o chat_id do Telegram são mantidos. **O histórico anterior de operações e saldos é descartado de forma intencional e não pode ser recuperado pelo bot. Faça backup do banco antes do deploy caso precise de arquivo de auditoria.**
+
+## Risco e limites preservados
+- Risco planejado máximo por operação: **10%** (`RISK_PER_TRADE=0.10`).
+- Alocação máxima por operação: **15%**.
+- Risco agregado máximo: **5%** por padrão; pode limitar o risco efetivo de uma nova operação abaixo do risco planejado.
 - Até cinco posições simultâneas; spot, sem alavancagem; RR mínimo 2:1.
 - Parcial de 35% em +1R, proteção no preço de entrada e trailing após +1,5R.
 
 ## Gestão de posições e recuperação
 - Posições Swing são monitoradas em candles fechados de 4h; Position em candles fechados de 1d.
-- Cada posição mantém o checkpoint `last_managed_candle_at`. Após reinício ou atraso do serviço, o motor percorre cronologicamente os candles fechados ainda não processados, em vez de avaliar apenas o candle mais recente.
-- A migração adiciona essa coluna sem apagar, recriar ou zerar saldos, posições, trades ou histórico. Posições antigas sem checkpoint começam a partir de `opened_at`.
-- Se o intervalo sem dados exceder a janela histórica disponibilizada pela fonte, candles anteriores que já não estejam disponíveis não podem ser reconstruídos; conferir alertas de feed e saúde do serviço.
+- Cada posição mantém checkpoint `last_managed_candle_at`; após reinício ou atraso, o motor percorre cronologicamente candles fechados ainda não processados.
 - Em candle que toca stop e alvo, o stop tem prioridade.
 
-## Persistência e deploy no Render
+## Deploy no Render
 - Preserve o Persistent Disk montado em `/data` e `DB_PATH=/data/dombot.sqlite3`.
 - Faça backup do SQLite antes do deploy. Não remova nem recrie o disco persistente.
-- Preserve `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS` e `BEA_API_KEY` no painel do Render.
-- `render.yaml` define `RISK_PER_TRADE=0.10`; o comando `/risco` informa a origem do valor carregado. Variáveis já existentes no serviço Render podem prevalecer sobre o arquivo e devem ser conferidas no painel.
+- Preserve `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS` e `BEA_API_KEY`.
+- `render.yaml` mantém `RISK_PER_TRADE=0.10`; variáveis no painel do Render podem prevalecer.
 - O ZIP não inclui banco de dados nem credenciais.
 
 ## Verificação após deploy
-1. `/saude` — confirmar versão 2.10.3, PAPER e fontes.
-2. `/carteira` e `/operacoes` — comparar saldos e histórico com o backup.
-3. `/risco` — confirmar os limites ativos.
-4. `/desempenho` — confirmar uma única linha de Position Trade.
-5. `/backtest` — confirmar somente Swing e Position.
-6. `/risco` — confirmar risco planejado de 10%, origem do parâmetro e teto agregado de 5%.
-7. `/desempenho` — conferir separadamente as liquidações do inventário inicial, que não integram o P&L das estratégias.
+1. `/saude`: confirmar 2.11.0, PAPER, Swing + Position e Day Trade desativado.
+2. `/carteira`: confirmar US$ 500, 19,08 HYPE, SOL 0 e BTC 0.
+3. `/risco`: confirmar 10%, alocação 15%, risco agregado 5%, até 5 posições e RR 2:1.
+4. `/operacoes`: confirmar histórico anterior zerado.
+5. `/desempenho`: confirmar P&L inicial zerado e custo médio HYPE US$ 37,89.
+6. Após as verificações, iniciar o teste de 7 dias sem atualizações.
 
 **PAPER ONLY. Não habilite execução real.**

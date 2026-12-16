@@ -4,7 +4,10 @@ from pathlib import Path
 from datetime import datetime, timezone
 from .config import DB, MAX_AGGREGATE_RISK, MAX_POS
 
-INITIAL = {"SOL": 5.0, "HYPE": 5.0, "BTC": 0.01, "USD": 600.0}
+INITIAL = {"SOL": 0.0, "HYPE": 19.08, "BTC": 0.0, "USD": 500.0}
+INITIAL_HYPE_AVG_COST = 37.89
+INITIAL_HYPE_COST_TOTAL = INITIAL["HYPE"] * INITIAL_HYPE_AVG_COST
+PORTFOLIO_RESET_MARKER = "portfolio_reset_2110_applied"
 FEE = 0.001  # 0.10% por execução
 
 
@@ -38,6 +41,10 @@ def init():
         trade_columns = {row[1] for row in c.execute("PRAGMA table_info(trades)").fetchall()}
         if "position_id" not in trade_columns:
             c.execute("ALTER TABLE trades ADD COLUMN position_id INTEGER")
+        if "cost_basis_usd" not in trade_columns:
+            c.execute("ALTER TABLE trades ADD COLUMN cost_basis_usd REAL NOT NULL DEFAULT 0")
+        if "realized_pnl" not in trade_columns:
+            c.execute("ALTER TABLE trades ADD COLUMN realized_pnl REAL NOT NULL DEFAULT 0")
         c.execute("""CREATE TABLE IF NOT EXISTS positions (
             id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, qty REAL NOT NULL,
             entry_price REAL NOT NULL, stop REAL NOT NULL, target REAL NOT NULL,
@@ -90,25 +97,39 @@ def init():
             c.execute("ALTER TABLE positions ADD COLUMN timeframe TEXT NOT NULL DEFAULT '4h'")
         if "last_managed_candle_at" not in position_columns:
             c.execute("ALTER TABLE positions ADD COLUMN last_managed_candle_at TEXT NOT NULL DEFAULT ''")
-    # Safe initialization: never reset an existing portfolio or archive trades here.
-    # The old 2.8.0 migration reset any database missing its marker, including legacy
-    # databases that already contained live PAPER balances and history.
+    # One-time, explicitly versioned PAPER portfolio reset for release 2.11.0.
+    # This intentionally discards prior portfolio balances and trading history,
+    # but never drops/recreates the SQLite database or its schema. The marker makes
+    # subsequent restarts idempotent and prevents repeated resets.
     with db() as c:
-        state_rows = {row["k"]: row["v"] for row in c.execute("SELECT k,v FROM state").fetchall()}
-        balance_keys = {"bal_USD", "bal_SOL", "bal_HYPE", "bal_BTC"}
-        has_any_balance = bool(balance_keys.intersection(state_rows))
-        if not has_any_balance:
-            # Seed only a genuinely empty state table. Any non-empty state without
-            # balances is ambiguous/corrupt and must never be silently reseeded.
-            if state_rows:
-                raise RuntimeError("Banco possui estado, mas não possui saldos da carteira; inicialização interrompida para evitar reset ou patrimônio fictício.")
-            for key, value in INITIAL.items():
-                c.execute("INSERT OR IGNORE INTO state(k,v) VALUES(?,?)", ("bal_" + key, str(value)))
-            c.execute("INSERT OR REPLACE INTO state(k,v) VALUES('seeded','1')")
-            c.execute("INSERT OR REPLACE INTO state(k,v) VALUES('paused','0')")
-        elif not balance_keys.issubset(state_rows):
-            missing = sorted(balance_keys - set(state_rows))
-            raise RuntimeError("Banco contém carteira parcialmente inicializada; nenhuma seed automática foi aplicada. Chaves ausentes: " + ", ".join(missing))
+        c.execute("BEGIN IMMEDIATE")
+        marker = c.execute("SELECT v FROM state WHERE k=?", (PORTFOLIO_RESET_MARKER,)).fetchone()
+        if not marker:
+            chat_row = c.execute("SELECT v FROM state WHERE k='chat_id'").fetchone()
+            preserved_chat_id = chat_row["v"] if chat_row else None
+            c.execute("DELETE FROM trades")
+            c.execute("DELETE FROM positions")
+            c.execute("DELETE FROM score_snapshots")
+            c.execute("DELETE FROM opportunity_state")
+            c.execute("DELETE FROM opportunity_events")
+            # Clear stale wallet/runtime state and seed the new test portfolio.
+            # Macro event history is retained because it is not wallet/trade history.
+            c.execute("DELETE FROM state")
+            seed = {
+                "bal_USD": INITIAL["USD"],
+                "bal_SOL": INITIAL["SOL"],
+                "bal_HYPE": INITIAL["HYPE"],
+                "bal_BTC": INITIAL["BTC"],
+                "wallet_cost_qty_HYPE": INITIAL["HYPE"],
+                "wallet_cost_total_HYPE": INITIAL_HYPE_COST_TOTAL,
+                "seeded": "1",
+                "paused": "0",
+                PORTFOLIO_RESET_MARKER: "1",
+                "portfolio_reset_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if preserved_chat_id is not None:
+                seed["chat_id"] = preserved_chat_id
+            c.executemany("INSERT INTO state(k,v) VALUES(?,?)", [(k, str(v)) for k, v in seed.items()])
 
 
 def get(key, default=""):
@@ -261,11 +282,28 @@ def sell_wallet_inventory(symbol, qty, price, rationale):
         if qty <= 1e-10 or qty > available + 1e-10:
             return False
         fee = qty * price * FEE
+        gross = qty * price
+        cost_basis = 0.0
+        realized_pnl = gross - fee
+        if symbol == "HYPE":
+            basis_qty_row = c.execute("SELECT v FROM state WHERE k='wallet_cost_qty_HYPE'").fetchone()
+            basis_total_row = c.execute("SELECT v FROM state WHERE k='wallet_cost_total_HYPE'").fetchone()
+            basis_qty = float(basis_qty_row["v"]) if basis_qty_row else 0.0
+            basis_total = float(basis_total_row["v"]) if basis_total_row else 0.0
+            if basis_qty > 1e-10:
+                avg_cost = basis_total / basis_qty
+                basis_qty_sold = min(qty, basis_qty)
+                cost_basis = basis_qty_sold * avg_cost
+                new_basis_qty = max(0.0, basis_qty - basis_qty_sold)
+                new_basis_total = max(0.0, basis_total - cost_basis)
+                c.execute("INSERT INTO state(k,v) VALUES('wallet_cost_qty_HYPE',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (str(new_basis_qty),))
+                c.execute("INSERT INTO state(k,v) VALUES('wallet_cost_total_HYPE',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (str(new_basis_total),))
+            realized_pnl = gross - fee - cost_basis
         c.execute("UPDATE state SET v=? WHERE k=?", (str(total_balance - qty), "bal_" + symbol))
         current_cash = float(cash["v"]) if cash else 0.0
-        c.execute("UPDATE state SET v=? WHERE k='bal_USD'", (str(current_cash + qty * price - fee),))
-        c.execute("INSERT INTO trades(ts,symbol,side,qty,price,fee,stop,target,rationale,status,position_id) VALUES(?,?,?,?,?,?,0,0,?,'WALLET_SELL',NULL)",
-                  (now, symbol, "SELL", qty, price, fee, rationale))
+        c.execute("UPDATE state SET v=? WHERE k='bal_USD'", (str(current_cash + gross - fee),))
+        c.execute("INSERT INTO trades(ts,symbol,side,qty,price,fee,stop,target,rationale,status,position_id,cost_basis_usd,realized_pnl) VALUES(?,?,?,?,?,?,0,0,?,'WALLET_SELL',NULL,?,?)",
+                  (now, symbol, "SELL", qty, price, fee, rationale, cost_basis, realized_pnl))
         return True
 
 def history(n=15):
@@ -288,6 +326,18 @@ def wallet_liquidation_summary(since=None):
             params = (since,)
         row = c.execute(sql, params).fetchone()
     return float(row["proceeds"] or 0.0), float(row["fees"] or 0.0)
+
+
+def wallet_realized_pnl_summary(since=None):
+    """Realized P&L for initial-wallet sales, using the recorded average cost basis."""
+    with db() as c:
+        sql = "SELECT COALESCE(SUM(realized_pnl),0) AS pnl, COALESCE(SUM(cost_basis_usd),0) AS basis FROM trades WHERE status='WALLET_SELL'"
+        params = ()
+        if since:
+            sql += " AND ts>=?"
+            params = (since,)
+        row = c.execute(sql, params).fetchone()
+    return float(row["pnl"] or 0.0), float(row["basis"] or 0.0)
 
 
 def performance(prices):

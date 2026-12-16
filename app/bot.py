@@ -5,7 +5,7 @@ import logging
 from zoneinfo import ZoneInfo
 from .config import TOKEN,ALLOWED,DAILY_HOUR,RISK,MAX_POS,RR,MAX_ALLOCATION
 from .store import (init,balances,paused,set_paused,history,open_positions,performance,
-                    equity,FEE,get,score_history,score_statistics,opportunity_status,opportunity_events,strategy_performance,wallet_liquidation_summary)
+                    equity,FEE,get,score_history,score_statistics,opportunity_status,opportunity_events,strategy_performance,wallet_liquidation_summary,wallet_realized_pnl_summary)
 from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map, binance_market_map, source_health, COINBASE_PRODUCTS
 from .engine import cycle
 from .analysis import inspect
@@ -136,6 +136,12 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
         value = b[asset] * p[asset]
         pct = value / total * 100 if total else 0
         lines.append(f"🪙 {asset}: {b[asset]:.6f} | US$ {value:,.2f} ({pct:.1f}%) | cotação US$ {p[asset]:,.4f}")
+    hype_basis_qty = float(get("wallet_cost_qty_HYPE", 0) or 0)
+    hype_basis_total = float(get("wallet_cost_total_HYPE", 0) or 0)
+    if hype_basis_qty > 1e-10:
+        hype_avg = hype_basis_total / hype_basis_qty
+        hype_unrealized = (p["HYPE"] - hype_avg) * hype_basis_qty
+        lines.append(f"📒 HYPE inicial remanescente: {hype_basis_qty:.6f} | custo médio US$ {hype_avg:,.4f} | custo total US$ {hype_basis_total:,.2f} | P&L não realizado US$ {hype_unrealized:,.2f}")
     invested = total - b["USD"]
     lines += [
         f"📈 Exposição em ativos: US$ {invested:,.2f} ({(invested/total*100 if total else 0):.1f}%)",
@@ -145,14 +151,14 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
         f"🟢 P&L não realizado estimado: US$ {unrealized:,.2f}" if unrealized >= 0 else f"🔴 P&L não realizado estimado: US$ {unrealized:,.2f}",
         f"{pnl_icon} Resultado combinado estimado: US$ {pnl_total:,.2f}",
         f"🧾 Taxa simulada por execução: {FEE:.2%}",
-        f"ℹ️ Liquidações da carteira inicial (fora do P&L): US$ {wallet_liquidation_summary()[0]:,.2f} líquidos.",
+        f"ℹ️ Liquidações da carteira inicial (fora do P&L das estratégias): US$ {wallet_liquidation_summary()[0]:,.2f} líquidos | P&L realizado pelo custo médio: US$ {wallet_realized_pnl_summary()[0]:,.2f}.",
         "━━━━━━━━━━━━━━━━━━━━━━━━",
         "🛡️ 3. RISCO E ESTADO OPERACIONAL",
         f"🤖 Estado: {state}",
         f"🎯 Risco planejado por operação: {RISK:.1%} do patrimônio até o stop (não é o valor investido).",
         f"⚖️ Relação risco/retorno mínima: {RR:.2f}:1",
         f"📌 Posições simultâneas: {len(positions)}/{MAX_POS}",
-        "♾️ Tetos fixos de concentração por ativo e exposição total: removidos.",
+        "📏 Limite de alocação por operação: aplicado conforme configuração (máximo 15%).",
         f"💼 Alocação máxima por operação: {MAX_ALLOCATION:.0%} do patrimônio.",
         "🔓 Carteira inicial negociável: SOL, HYPE e BTC podem ser vendidos pela estratégia.",
         "━━━━━━━━━━━━━━━━━━━━",
@@ -463,6 +469,7 @@ async def desempenho(u, c):
         stats = score_statistics()
         mode_pnl = strategy_performance(p)
         wallet_net_proceeds, wallet_fees = wallet_liquidation_summary()
+        wallet_realized_pnl, wallet_cost_basis = wallet_realized_pnl_summary()
         lines = ["📊 DESEMPENHO PAPER", portfolio(p),
                  f"P&L realizado: US$ {realized:,.2f}",
                  f"P&L não realizado estimado: US$ {unrealized:,.2f}",
@@ -470,7 +477,7 @@ async def desempenho(u, c):
                  "📈 RESULTADO POR ESTRATÉGIA",
                  f"SWING TRADE — realizado US$ {mode_pnl['SWING']['realized']:,.2f} | não realizado US$ {mode_pnl['SWING']['unrealized']:,.2f}",
                  f"POSITION TRADE — realizado US$ {mode_pnl['POSITION']['realized']:,.2f} | não realizado US$ {mode_pnl['POSITION']['unrealized']:,.2f}",
-                 f"CARTEIRA INICIAL (custo zero) — P&L de estratégia US$ {mode_pnl['WALLET']['realized']:,.2f}",
+                 f"CARTEIRA INICIAL — custo médio HYPE US$ 37.89 | P&L realizado de liquidações US$ {wallet_realized_pnl:,.2f} | custo baixado US$ {wallet_cost_basis:,.2f}",
                  f"LIQUIDAÇÕES DA CARTEIRA INICIAL (fora do P&L das estratégias) — líquido US$ {wallet_net_proceeds:,.2f} | taxas US$ {wallet_fees:,.2f}",
                  "📈 EVOLUÇÃO DAS OPORTUNIDADES — amostras registradas por estratégia"]
         for asset in ("SOL", "HYPE", "BTC"):
@@ -792,7 +799,7 @@ async def risco(u,c):
         f"alocação máxima {MAX_ALLOCATION:.0%} do patrimônio por operação | até {MAX_POS} posições | "
         f"RR mínimo {RR:.1f}:1 | spot sem alavancagem; PAPER somente Swing Trade (4h/1d) + Position Trade (1d/1w). Day Trade desativado.\n"
         f"\n📌 Posições abertas: {len(positions)}.\n📉 Risco agregado estimado até os stops: US$ {aggregate_stop_risk:,.2f} ({aggregate_pct:.2f}% do patrimônio). Teto agregado para novas entradas: {MAX_AGGREGATE_RISK:.1%}. Esse teto pode limitar o risco efetivo de uma operação abaixo do risco planejado.\n"
-        f"💵 Caixa inicial da carteira 2.8.0: US$ 600 + 5 SOL + 5 HYPE + 0,01 BTC.\n🔓 Saldos iniciais podem ser vendidos pela estratégia."
+        f"💵 Carteira inicial PAPER 2.11.0: US$ 500 + 19,08 HYPE (custo médio US$ 37,89); SOL e BTC iniciam zerados.\n🔓 SOL, HYPE e BTC podem ser comprados e vendidos pela estratégia."
     )
 async def pausar(u,c):
     if await guard(u): set_paused(True); await u.message.reply_text("⏸️ Novas entradas pausadas. O monitoramento de stops permanece ativo.")

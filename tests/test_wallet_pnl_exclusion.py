@@ -17,6 +17,7 @@ class WalletPnlExclusionTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_initial_wallet_sale_changes_cash_but_not_trading_pnl(self):
+        store.put("bal_BTC", 0.01)
         self.assertTrue(store.sell_wallet_inventory(
             "BTC", 0.01, 44023.0, "initial wallet liquidation"
         ))
@@ -35,6 +36,16 @@ class WalletPnlExclusionTests(unittest.TestCase):
             {"SOL": 55.0, "HYPE": 63.0, "BTC": 44000.0}
         )
         self.assertAlmostEqual(by_strategy["WALLET"]["realized"], 0.0)
+
+    def test_initial_hype_inventory_uses_average_cost_basis(self):
+        self.assertAlmostEqual(store.balances()["HYPE"], 19.08)
+        self.assertTrue(store.sell_wallet_inventory("HYPE", 2.0, 50.0, "HYPE wallet sale"))
+        pnl, basis = store.wallet_realized_pnl_summary()
+        expected_basis = 2.0 * 37.89
+        expected_pnl = 2.0 * 50.0 - (2.0 * 50.0 * store.FEE) - expected_basis
+        self.assertAlmostEqual(basis, expected_basis, places=6)
+        self.assertAlmostEqual(pnl, expected_pnl, places=6)
+        self.assertAlmostEqual(float(store.get("wallet_cost_qty_HYPE")), 17.08, places=6)
 
     def test_bot_position_realized_pnl_is_still_counted(self):
         position_id = store.open_position(
