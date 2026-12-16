@@ -371,7 +371,7 @@ class CycleHealthTests(unittest.IsolatedAsyncioTestCase):
             tmp.cleanup()
 
     async def test_monitor_marks_market_data_failures_as_degraded(self):
-        status, _ = await self._run_cycle(["SOL: dados 15m indisponíveis (timeout)."])
+        status, _ = await self._run_cycle(["SOL: dados 4h indisponíveis (timeout)."])
         self.assertEqual(status, "DEGRADADO")
 
     async def test_monitor_records_success_and_snapshot_count(self):

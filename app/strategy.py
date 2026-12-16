@@ -33,6 +33,34 @@ def resample_4h(frame_1h):
     return result.reset_index(drop=True)
 
 
+def resample_1w(frame_1d):
+    """Build complete UTC Monday-to-Monday weekly candles from closed daily candles only."""
+    if frame_1d is None or len(frame_1d) < 420:
+        raise ValueError("Histórico diário insuficiente para Position Trade: necessários ao menos 420 candles.")
+    x = frame_1d.copy()
+    x["time"] = pd.to_datetime(x["time"], utc=True)
+    x = x.sort_values("time").drop_duplicates("time").set_index("time")
+    grouped = x.resample("W-MON", origin="start_day", label="left", closed="left")
+    rows = []
+    for bucket, part in grouped:
+        if len(part) != 7:
+            continue
+        expected = pd.date_range(bucket, periods=7, freq="1D", tz="UTC")
+        if not part.index.equals(expected):
+            continue
+        rows.append({
+            # Timestamp is the candle CLOSE (next Monday 00:00 UTC), not its
+            # opening boundary. Backtests can then enforce no-look-ahead.
+            "time": bucket + pd.Timedelta(days=7), "open": float(part.open.iloc[0]),
+            "high": float(part.high.max()), "low": float(part.low.min()),
+            "close": float(part.close.iloc[-1]), "volume": float(part.volume.sum()),
+        })
+    result = pd.DataFrame(rows)
+    if len(result) < 60:
+        raise ValueError(f"Histórico semanal insuficiente: {len(result)} candles completos; necessários 60.")
+    return result.reset_index(drop=True)
+
+
 def _volume_points(ratio, levels):
     for threshold, points in levels:
         if ratio >= threshold:
@@ -121,16 +149,16 @@ def select_strategy_candidate(candidates):
     return max(candidates, key=lambda item: (bool(item[1].get("eligible")), int(item[1].get("score", 0))))
 
 
-def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="DAY"):
-    """Evaluate one horizon. DAY uses 15m/1h/4h; SWING uses 4h/1d."""
-    mode = str(mode or "DAY").upper()
-    if mode not in {"DAY", "SWING"}:
+def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
+    """Evaluate a long-only horizon; 2.10.1 operates Swing (4h/1d) and Position (1d/1w)."""
+    mode = str(mode or "SWING").upper()
+    if mode not in {"DAY", "SWING", "POSITION"}:
         raise ValueError(f"Modo de estratégia inválido: {mode}")
     fast = indicators(frame_15m)
     slow = indicators(frame_1h)
     four = indicators(frame_4h if frame_4h is not None else resample_4h(frame_1h))
     previous = indicators(frame_15m.iloc[:-1])
-    confirm_fast_label = "1h" if mode == "DAY" else "1d"
+    confirm_fast_label = "1h" if mode == "DAY" else ("1d" if mode == "SWING" else "1w")
     confirm_slow_label = "4h"
 
     px, atr = fast['close'], fast['atr']
@@ -150,8 +178,8 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="DAY"):
     bullish_divergence = _bullish_rsi_divergence(frame_15m)
 
     # Confirmation horizons are independent: DAY = 15m + 1h + 4h;
-    # SWING = 4h decision candles + 1d confirmation. Never score the
-    # 4h decision series again as its own confirmation.
+    # SWING = 4h + 1d; POSITION = 1d + 1w. The third argument is the
+    # decision frame itself for long horizons, not an extra confirmation.
     if mode == "DAY":
         trend_parts = {
             'estrutura EMA': 25 if fast['ema9'] > fast['ema21'] else (10 if fast['ema9'] >= fast['ema21'] * 0.999 else 0),
@@ -175,10 +203,10 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="DAY"):
             'aceleração momentum': 5 if momentum['accelerating'] else (2 if momentum['acceleration'] > 0 else 0),
             'RSI': 10 if 50 <= fast['rsi'] <= 68 else (5 if 45 <= fast['rsi'] < 50 else 0),
             'volume': _volume_points(fast['vol_ratio'], [(1.1, 10), (0.9, 7), (0.75, 4)]),
-            'confirmação 1d': 25 if trend_1h else (10 if not bearish_1h else 0),
+            f'confirmação {confirm_fast_label}': 25 if trend_1h else (10 if not bearish_1h else 0),
         }
-        breakout_confirm = {'confirmação 1d': 25 if trend_1h else 0}
-        reversal_confirm = {'confirmação 1d': 10 if not bearish_1h else 0}
+        breakout_confirm = {f'confirmação {confirm_fast_label}': 25 if trend_1h else 0}
+        reversal_confirm = {f'confirmação {confirm_fast_label}': 10 if not bearish_1h else 0}
 
     breakout_parts = {
         'rompimento': 30 if breakout else 0,
@@ -214,8 +242,8 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="DAY"):
         blockers.append(f'tendência de {confirm_fast_label} contrária')
     if mode == "DAY" and bearish_4h:
         blockers.append("tendência de 4h contrária")
-    if mode == "SWING" and bearish_4h:
-        blockers.append("estrutura decisória de 4h contrária")
+    if mode in {"SWING", "POSITION"} and bearish_4h:
+        blockers.append("estrutura decisória contrária")
     if fast['rsi'] >= 75:
         blockers.append('RSI elevado: risco de entrada esticada')
     if strategy == 'TENDÊNCIA' and fast['vol_ratio'] < 0.75:
@@ -254,14 +282,14 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="DAY"):
             pre_entry_reasons.append(f'aguardando confirmação positiva em {confirm_fast_label}')
         if mode == "DAY" and not trend_4h:
             pre_entry_reasons.append('aguardando confirmação positiva em 4h')
-        if mode == "SWING" and not trend_4h:
-            pre_entry_reasons.append('aguardando estrutura positiva no timeframe decisório 4h')
+        if mode in {"SWING", "POSITION"} and not trend_4h:
+            pre_entry_reasons.append('aguardando estrutura positiva no timeframe decisório')
         if not pre_entry_reasons:
             pre_entry_reasons.append('score próximo do mínimo; aguardando novo candle fechado')
     reasons = [f"volume {fast['vol_ratio']:.4f}x: {'adequado' if fast['vol_ratio'] >= 0.75 else 'fraco'} para a estratégia"]
     if trend_1h: reasons.append(f'timeframe de {confirm_fast_label} confirma tendência positiva')
     if trend_4h:
-        reasons.append('estrutura decisória 4h positiva' if mode == "SWING"
+        reasons.append(f'estrutura decisória {"4h" if mode == "SWING" else "1d"} positiva' if mode in {"SWING", "POSITION"}
                        else 'timeframe de 4h confirma tendência positiva')
     if breakout: reasons.append('rompimento da máxima dos 20 candles anteriores')
     reasons.extend(blockers)
@@ -275,7 +303,8 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="DAY"):
         'breakout': breakout, 'atr_pct': atr_pct,
         'score_gap': max(0, 75 - int(round(score))),
         'trend_15m': trend_15 if mode == 'DAY' else None, 'trend_1h': trend_1h if mode == 'DAY' else None,
-        'trend_4h': trend_4h, 'trend_daily': trend_1h if mode == 'SWING' else None, 'strategy_mode': mode,
+        'trend_4h': trend_4h, 'trend_daily': trend_1h if mode == 'SWING' else None,
+        'trend_weekly': trend_1h if mode == 'POSITION' else None, 'strategy_mode': mode,
         'volume_ratio': fast['vol_ratio'],
         'momentum': momentum,
         'bullish_divergence': bullish_divergence,

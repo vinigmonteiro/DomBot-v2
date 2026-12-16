@@ -8,7 +8,7 @@ from .store import (balances, equity, open_position, close_position, open_positi
 from .market import market_snapshot, ASSETS, execution_quality
 from .news import severe_news_alerts
 from .macro import collect as collect_macro
-from .strategy import evaluate, resample_4h, correlation_risk, select_strategy_candidate
+from .strategy import evaluate, resample_4h, resample_1w, correlation_risk, select_strategy_candidate
 from .analysis import indicators
 
 logger = logging.getLogger(__name__)
@@ -36,59 +36,44 @@ def _aggregate_stop_risk(positions):
 
 
 def _day_trade_close_due(opened_at, now=None):
-    """Close Day Trades at/after 23:45 Brasilia, or immediately after a missed day boundary."""
+    """Legacy compatibility helper only; 2.10.1 no longer creates Day Trades."""
     from zoneinfo import ZoneInfo
     tz = ZoneInfo("America/Sao_Paulo")
     current = now or datetime.now(tz)
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=timezone.utc).astimezone(tz)
-    else:
-        current = current.astimezone(tz)
+    current = current.replace(tzinfo=timezone.utc).astimezone(tz) if current.tzinfo is None else current.astimezone(tz)
     opened = datetime.fromisoformat(str(opened_at).replace("Z", "+00:00"))
-    if opened.tzinfo is None:
-        opened = opened.replace(tzinfo=timezone.utc)
+    opened = opened.replace(tzinfo=timezone.utc) if opened.tzinfo is None else opened
     opened = opened.astimezone(tz)
-    return current.date() > opened.date() or (current.date() == opened.date() and current.hour * 60 + current.minute >= 23 * 60 + 45)
+    return current.date() > opened.date() or (current.date() == opened.date() and current.hour * 60 + current.minute >= 1425)
 
 
 def cycle():
     """Run independently per asset: one bad feed must not abort healthy assets."""
-    frames, errors = market_snapshot(interval="15m", limit=250)
-    frames_1h, errors_1h = market_snapshot(interval="1h", limit=250)
-    frames_4h, errors_4h = {}, {}
-    for asset, frame in frames_1h.items():
+    frames_4h, errors_4h = market_snapshot(interval="4h", limit=250)
+    frames_1d, errors_1d = market_snapshot(interval="1d", limit=600)
+    frames_1w, errors_1w = {}, {}
+    for asset, frame in frames_1d.items():
         try:
-            frames_4h[asset] = resample_4h(frame)
+            frames_1w[asset] = resample_1w(frame)
         except Exception as exc:
-            errors_4h[asset] = f"{type(exc).__name__}: {exc}"
-    notes = [f"{a}: dados 15m indisponíveis ({e})." for a, e in errors.items()]
-    notes += [f"{a}: dados 1h indisponíveis ({e})." for a, e in errors_1h.items()]
-    notes += [f"{a}: confirmação 4h indisponível ({e})." for a, e in errors_4h.items()]
-    marks = {a: float(f.iloc[-1].close) for a, f in frames.items()}
+            errors_1w[asset] = f"{type(exc).__name__}: {exc}"
+    notes = [f"{a}: dados 4h indisponíveis ({e})." for a, e in errors_4h.items()]
+    notes += [f"{a}: dados 1d indisponíveis ({e})." for a, e in errors_1d.items()]
+    notes += [f"{a}: confirmação semanal indisponível ({e})." for a, e in errors_1w.items()]
+    frames = frames_4h  # correlation and marks use the slowest operational decision feed
+    marks = {a: float(f.iloc[-1].close) for a, f in frames_4h.items()}
 
-    # Manage positions on their own horizon: 15m for day trades, 4h for swing.
+    # Manage each position on its own decision horizon. Legacy DAY positions,
+    # if any, are protected and managed on 4h; no new DAY entries are generated.
     for pos in list(open_positions()):
         symbol = pos["symbol"]
         pos_keys = set(pos.keys()) if hasattr(pos, "keys") else set()
-        mode = str(pos["strategy_mode"] if "strategy_mode" in pos_keys else "DAY").upper()
-        opened_at = pos["opened_at"] if "opened_at" in pos_keys else None
-        frame = frames.get(symbol) if mode == "DAY" else frames_4h.get(symbol)
-        # Day trades are closed at the first observed new Brasília calendar day.
-        if mode == "DAY" and opened_at:
-            try:
-                if _day_trade_close_due(opened_at):
-                    if frame is None:
-                        notes.append(f"Posição Day Trade #{pos['id']} {symbol}: virada do dia detectada, mas sem candle validado para precificar o encerramento; posição mantida em segurança e novas entradas do ativo bloqueadas.")
-                        continue
-                    px_exit = float(frame.iloc[-1].close)
-                    if close_position(int(pos["id"]), float(pos["qty"]), px_exit, "Encerramento obrigatório Day Trade na virada do dia"):
-                        notes.append(f"DAY TRADE #{pos['id']} {symbol}: encerrado na virada do dia.")
-                    continue
-            except Exception as exc:
-                notes.append(f"Posição Day Trade #{pos['id']}: validação de virada indisponível ({exc}); sem nova entrada até revisão.")
-                continue
+        mode = str(pos["strategy_mode"] if "strategy_mode" in pos_keys else "SWING").upper()
+        if mode == "DAY":
+            mode = "SWING"
+        frame = frames_1d.get(symbol) if mode == "POSITION" else frames_4h.get(symbol)
         if frame is None:
-            notes.append(f"Posição #{pos['id']} {symbol}: gestão de stop/alvo aguardando feed {'15m' if mode == 'DAY' else '4h'} validado.")
+            notes.append(f"Posição #{pos['id']} {symbol}: gestão de stop/alvo aguardando feed {'1d' if mode == 'POSITION' else '4h'} validado.")
             continue
         candle = frame.iloc[-1]
         stop, target = float(pos["stop"]), float(pos["target"])
@@ -123,9 +108,6 @@ def cycle():
 
     if paused():
         return notes + ["Bot pausado: posições existentes monitoradas; novas entradas bloqueadas."]
-
-    frames_1d, errors_1d = market_snapshot(interval="1d", limit=250)
-    notes += [f"{a}: confirmação diária indisponível ({e})." for a, e in errors_1d.items()]
 
     # Macro context is collected once per cycle and remains a conservative veto.
     try:
@@ -162,38 +144,35 @@ def cycle():
             logger.warning("Não foi possível persistir o erro macro no SQLite.")
         notes.append("Inteligência macro indisponível neste ciclo; novas entradas bloqueadas. Posições existentes continuam monitoradas.")
 
-    # Evaluate each asset independently. A failed SOL timeframe cannot suppress HYPE/BTC snapshots.
+    # Evaluate only Swing (4h/1d) and Position (1d/1w); Day Trade is retired.
     evaluations = {}
     for asset in ASSETS:
-        if asset not in frames or asset not in frames_1h or asset not in frames_4h:
+        if asset not in frames_4h or asset not in frames_1d:
             continue
         try:
-            day_result = evaluate(asset, frames[asset], frames_1h[asset], frames_4h[asset], mode="DAY")
-            day_result["strategy_mode"] = "DAY"; day_result["timeframe"] = "15m/1h/4h"
-            candidates = [("DAY", day_result)]
-            swing_result = None
-            if asset in frames_1d:
-                # Swing: 4h is the decision timeframe, 1d confirms the trend.
-                swing_result = evaluate(asset, frames_4h[asset], frames_1d[asset], frames_4h[asset], mode="SWING")
-                swing_result["strategy_mode"] = "SWING"; swing_result["timeframe"] = "4h/1d"
-                candidates.append(("SWING", swing_result))
+            candidates = []
+            swing_result = evaluate(asset, frames_4h[asset], frames_1d[asset], frames_4h[asset], mode="SWING")
+            swing_result["strategy_mode"] = "SWING"; swing_result["timeframe"] = "4h/1d"
+            candidates.append(("SWING", swing_result))
+            position_result = None
+            if asset in frames_1w:
+                position_result = evaluate(asset, frames_1d[asset], frames_1w[asset], frames_1d[asset], mode="POSITION")
+                position_result["strategy_mode"] = "POSITION"; position_result["timeframe"] = "1d/1w"
+                candidates.append(("POSITION", position_result))
             else:
-                notes.append(f"{asset}: Swing Trade indisponível neste ciclo; Day Trade continua avaliável sem confirmação diária.")
-            # A valid setup always outranks a higher-scoring but blocked setup.
+                notes.append(f"{asset}: Position Trade indisponível; confirmação semanal incompleta. Swing Trade permanece avaliável.")
             mode, result = select_strategy_candidate(candidates)
-            # Persist all available horizons independently; only the selected setup
-            # drives the single per-symbol opportunity lifecycle.
-            record_score_snapshot(day_result, update_lifecycle=(mode == "DAY"))
-            if swing_result is not None:
-                record_score_snapshot(swing_result, update_lifecycle=(mode == "SWING"))
+            record_score_snapshot(swing_result, update_lifecycle=(mode == "SWING"))
+            if position_result is not None:
+                record_score_snapshot(position_result, update_lifecycle=(mode == "POSITION"))
             result["strategy_mode"] = mode
-            result["timeframe"] = "15m/1h/4h" if mode == "DAY" else "4h/1d"
+            result["timeframe"] = "4h/1d" if mode == "SWING" else "1d/1w"
             evaluations[asset] = result
         except Exception as exc:
-            notes.append(f"{asset}: avaliação híbrida indisponível ({type(exc).__name__}: {exc}).")
+            notes.append(f"{asset}: avaliação Swing/Position indisponível ({type(exc).__name__}: {exc}).")
 
     if len(evaluations) < len(ASSETS):
-        notes.append(f"Ciclo parcial: {len(evaluations)}/{len(ASSETS)} ativos com análise híbrida 15m/1h/4h + 4h/1d validada.")
+        notes.append(f"Ciclo parcial: {len(evaluations)}/{len(ASSETS)} ativos com avaliação Swing/Position validada.")
     if paused():
         return notes + ["Bot pausado: posições existentes monitoradas; novas entradas bloqueadas."]
     if macro_multiplier <= 0:
@@ -269,7 +248,7 @@ def cycle():
         sig = result["fast"]
         mode = result.get("strategy_mode", "SWING")
         px, atr = sig["close"], sig["atr"]
-        stop_multiple = 2.0 if mode == "DAY" else 2.8
+        stop_multiple = 2.8
         stop = px - stop_multiple * atr
         if not _positive(stop) or stop >= px:
             continue
@@ -324,4 +303,4 @@ def cycle():
             b = balances(); active = list(open_positions()); active_symbols = {p["symbol"] for p in active}
         else:
             notes.append(f"{asset}: sinal aprovado, mas execução PAPER não realizada por caixa insuficiente.")
-    return notes or ["Nenhuma operação: score adaptativo abaixo de 75, confirmação 1h, risco, caixa ou limites não atendidos."]
+    return notes or ["Nenhuma operação: score adaptativo abaixo de 75, confirmação diária/semanal, risco, caixa ou limites não atendidos."]

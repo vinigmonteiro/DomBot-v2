@@ -311,9 +311,10 @@ def performance(prices):
     return position_realized, unrealized
 
 def strategy_performance(prices):
-    """Return trading P&L by DAY/SWING; initial-wallet liquidations are excluded."""
+    """Return trading P&L by horizon; initial-wallet liquidations are excluded."""
     result = {"DAY": {"realized": 0.0, "unrealized": 0.0},
               "SWING": {"realized": 0.0, "unrealized": 0.0},
+              "POSITION": {"realized": 0.0, "unrealized": 0.0},
               "WALLET": {"realized": 0.0, "unrealized": 0.0}}
     with db() as c:
         reset_at = c.execute("SELECT v FROM state WHERE k='portfolio_reset_at'").fetchone()

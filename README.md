@@ -62,3 +62,12 @@ A versão continua exclusivamente PAPER. Não conecta endpoints de envio de orde
 - 2.9.4: Coinbase adicionada como terceira fonte de auditoria histórica sob divergência Hyperliquid/Binance. A auditoria é somente diagnóstica e não desbloqueia automaticamente backtest/entradas.
 
 PAPER ONLY.
+
+
+## Horizontes operacionais — 2.10.1
+
+- Swing Trade: decisão em candles fechados de 4h, confirmação em 1d.
+- Position Trade: decisão em candles fechados de 1d, confirmação em 1w agregada de sete candles diários completos (semana UTC).
+- Day Trade desativado no motor operacional e no walk-forward.
+- PAPER only; sem envio de ordens reais.
+- Consulte `RELEASE_NOTES_2.10.1.md` para premissas, limites e auditoria MFE.

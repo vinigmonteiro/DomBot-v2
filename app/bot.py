@@ -194,7 +194,7 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
     else:
         lines += ["📂 4. POSIÇÕES ABERTAS PELO BOT", "ℹ️ Nenhuma posição aberta pelo robô neste momento."]
 
-    lines += ["━━━━━━━━━━━━━━━━━━━━", "📈 5. ANÁLISE TÉCNICA ADAPTATIVA — DAY TRADE + SWING TRADE"]
+    lines += ["━━━━━━━━━━━━━━━━━━━━", "📈 5. ANÁLISE TÉCNICA — SWING TRADE + POSITION TRADE"]
     adaptive = _adaptive_snapshot()
     for asset in ("SOL", "HYPE", "BTC"):
         result = adaptive.get(asset, {"error": "sem resultado"})
@@ -203,10 +203,10 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
             continue
         sig, slow = result["fast"], result["slow"]
         trend = result["regime"]
-        mode = result.get("strategy_mode", "DAY")
-        decision_tf = "15m" if mode == "DAY" else "4h"
-        confirm_tf = "1h" if mode == "DAY" else "1d"
-        confirm_positive = result["trend_1h"] if mode == "DAY" else result.get("trend_daily", False)
+        mode = result.get("strategy_mode", "SWING")
+        decision_tf = "4h" if mode == "SWING" else "1d"
+        confirm_tf = "1d" if mode == "SWING" else "1w"
+        confirm_positive = result.get("trend_daily", False) if mode == "SWING" else result.get("trend_weekly", False)
         macd_state = "🟢 positivo" if sig["macd"] > sig["signal"] else "🔴 negativo"
         lines += [
             f"\n🔸 {asset} | Cotação: US$ {sig['close']:,.4f} | Regime: {trend}",
@@ -216,7 +216,7 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
             f"{decision_tf} — SMA20: US$ {sig['sma20']:,.4f} | SMA50: US$ {sig['sma50']:,.4f} | MACD: {macd_state}",
             f"{decision_tf} — ATR: US$ {sig['atr']:,.4f} ({result['atr_pct']:.2f}%) | Volume: {sig['vol_ratio']:.4f}x média",
             f"{confirm_tf} — EMA9 {'acima' if slow['ema9'] > slow['ema21'] else 'abaixo'} da EMA21 | preço {'acima' if slow['close'] > slow['sma20'] else 'abaixo'} da SMA20",
-            f"4h — confirmação: {'POSITIVA' if result['trend_4h'] else ('NEGATIVA' if result['four']['ema9'] < result['four']['ema21'] and result['four']['close'] < result['four']['sma20'] else 'NEUTRA')}",
+            f"{decision_tf} — estrutura decisória: {'POSITIVA' if result['trend_4h'] else ('NEGATIVA' if result['four']['ema9'] < result['four']['ema21'] and result['four']['close'] < result['four']['sma20'] else 'NEUTRA')}",
             "🔎 Diagnóstico: " + "; ".join(result["reasons"]),
             "📊 Scores: " + " | ".join(f"{name} {value:.0f}" for name, value in result["scores"].items()),
         ]
@@ -244,7 +244,7 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
         "ℹ️ 7. OBSERVAÇÕES",
         "• Notícias e eventos macroeconômicos são utilizados exclusivamente como contexto interno de análise do bot; não são exibidos neste relatório.",
         "• Preços e indicadores refletem os dados consultados no momento da geração e podem variar.",
-        "• Stops são verificados pelo ciclo do bot a cada 15 minutos, sujeitos à disponibilidade dos dados.",
+        "• O ciclo verifica stops/alvos usando candles fechados de 4h (Swing) ou 1d (Position); a frequência do monitor não transforma essas modalidades em Day Trade.",
         "• PAPER é simulação: preços, taxas e execuções não garantem resultados equivalentes no mercado real.",
         "━━━━━━━━━━━━━━━━━━━━",
         "✅ Fim do relatório | DomBot Intelligence",
@@ -254,29 +254,24 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
 
 
 def _adaptive_snapshot():
-    """Return the best eligible setup across independent DAY and SWING evaluations."""
-    frames15, errors15 = market_snapshot(interval="15m", limit=250)
-    frames1h, errors1h = market_snapshot(interval="1h", limit=250)
-    frames1d, errors1d = market_snapshot(interval="1d", limit=250)
+    """Return the best eligible setup across Swing and Position horizons only."""
+    frames4h, errors4h = market_snapshot(interval="4h", limit=250)
+    frames1d, errors1d = market_snapshot(interval="1d", limit=600)
     results = {}
     for asset in ("SOL", "HYPE", "BTC"):
-        if asset not in frames15 or asset not in frames1h:
-            results[asset] = {"error": errors15.get(asset) or errors1h.get(asset) or "dados 15m/1h indisponíveis"}
+        if asset not in frames4h or asset not in frames1d:
+            results[asset] = {"error": errors4h.get(asset) or errors1d.get(asset) or "dados 4h/1d indisponíveis"}
             continue
         try:
-            frame4h = resample_4h(frames1h[asset])
-            day = evaluate(asset, frames15[asset], frames1h[asset], frame4h, mode="DAY")
-            day["strategy_mode"] = "DAY"; day["timeframe"] = "15m/1h/4h"
-            candidates = [("DAY", day)]
-            alternatives = {"DAY": day}
-            if asset in frames1d:
-                swing = evaluate(asset, frame4h, frames1d[asset], frame4h, mode="SWING")
-                swing["strategy_mode"] = "SWING"; swing["timeframe"] = "4h/1d"
-                candidates.append(("SWING", swing)); alternatives["SWING"] = swing
-            mode, selected = select_strategy_candidate(candidates)
+            frame1w = resample_1w(frames1d[asset])
+            swing = evaluate(asset, frames4h[asset], frames1d[asset], frames4h[asset], mode="SWING")
+            swing["strategy_mode"] = "SWING"; swing["timeframe"] = "4h/1d"
+            position = evaluate(asset, frames1d[asset], frame1w, frames1d[asset], mode="POSITION")
+            position["strategy_mode"] = "POSITION"; position["timeframe"] = "1d/1w"
+            mode, selected = select_strategy_candidate([("SWING", swing), ("POSITION", position)])
             selected["strategy_mode"] = mode
-            selected["timeframe"] = "15m/1h/4h" if mode == "DAY" else "4h/1d"
-            selected["alternatives"] = alternatives
+            selected["timeframe"] = "4h/1d" if mode == "SWING" else "1d/1w"
+            selected["alternatives"] = {"SWING": swing, "POSITION": position}
             results[asset] = selected
         except Exception as exc:
             results[asset] = {"error": f"{type(exc).__name__}: {exc}"}
@@ -296,7 +291,7 @@ def _opportunity_age(state):
 async def oportunidades(u, c):
     if not await guard(u): return
     results = _adaptive_snapshot()
-    lines = ["🎯 OPORTUNIDADES — DOMBOT HÍBRIDO", "🧪 PAPER | Seleção automática Day Trade (15m/1h/4h) + Swing Trade (4h/1d) | Score mínimo: 75/100"]
+    lines = ["🎯 OPORTUNIDADES — DOMBOT", "🧪 PAPER | Swing Trade (4h/1d) + Position Trade (1d/1w) | Day Trade desativado | Score mínimo: 75/100"]
     for asset, r in results.items():
         if "error" in r:
             lines.append(f"\n🔴 {asset}: {r['error']}"); continue
@@ -305,7 +300,7 @@ async def oportunidades(u, c):
         score_gap_label = "mínimo atingido" if r["score"] >= 75 else f"faltam {r['score_gap']} pontos"
         lines += [f"\n{state} {asset} | Score {r['score']}/100 | {score_gap_label} | Regime: {r['regime']}",
                   f"Horizonte: {r['strategy_mode']} ({r['timeframe']}) | Estratégia: {r['strategy']} | RSI: {r['fast']['rsi']:.1f} | Volume: {r['fast']['vol_ratio']:.4f}x",
-                  f"Confirmações: {'1h' if r['strategy_mode']=='DAY' else '1d'} {'ALTA' if (r['trend_1h'] if r['strategy_mode']=='DAY' else r.get('trend_daily')) else 'BAIXA/NEUTRA'} | 4h {h4}",
+                  f"Confirmação: {'1d' if r['strategy_mode']=='SWING' else '1w'} {'ALTA' if (r.get('trend_daily') if r['strategy_mode']=='SWING' else r.get('trend_weekly')) else 'BAIXA/NEUTRA'} | estrutura decisória {'4h' if r['strategy_mode']=='SWING' else '1d'} {h4}",
                   "Motivos: " + "; ".join(r["reasons"]),
                   "Scores: " + " | ".join(f"{k} {v:.0f}" for k,v in r["scores"].items()),
                   "Detalhamento: " + " | ".join(f"{name} {value:.0f}" for name,value in r["score_parts"][r["strategy"]].items()),
@@ -331,15 +326,16 @@ async def estrategia(u, c):
     await u.message.reply_text(
         "🧠 ESTRATÉGIA ADAPTATIVA — DOMBOT\n"
         "• Tendência: acompanha alinhamento EMA9/EMA21, preço/SMA20 e MACD.\n"
-        "• Rompimento: verifica máxima dos 20 candles anteriores, volume e confirmação de 1h.\n"
+        "• Rompimento: verifica máxima dos 20 candles anteriores, volume e confirmação do horizonte superior.\n"
         "• Reversão: procura sobrevenda em regime lateral com sinal de recuperação; RSI baixo isolado não compra.\n"
         "• Momentum: acompanha a aceleração do histograma MACD normalizada pelo ATR; histograma negativo subindo significa pressão vendedora perdendo força, não momentum comprador confirmado.\n"
         "• Divergência: procura fundos descendentes no preço acompanhados por fundos ascendentes no RSI; é um alerta, não um sinal isolado.\n"
         "• Pré-entrada: identifica scores de 60 a 74 e lista as confirmações pendentes; não autoriza ordem.\n"
         "• Correlação: reduz o risco dimensionado quando uma nova posição tem alta correlação com posições abertas.\n"
-        "• Day Trade: avaliação em 15m/1h/4h; encerramento a partir de 23h45 em Brasília, com recuperação após reinicialização.\n"
-        "• Swing Trade: avaliação em 4h com confirmação diária; stop ATR mais amplo.\n"
-        "• Seleção automática entre Day Trade e Swing Trade conforme score e elegibilidade.\n"
+        "• Swing Trade: avaliação em 4h com confirmação diária (1d).\n"
+        "• Position Trade: avaliação em 1d com confirmação semanal (1w), usando somente semanas completas.\n"
+        "• Day Trade foi desativado: não gera sinais nem novas posições.\n"
+        "• Seleção automática somente entre Swing Trade e Position Trade conforme score e elegibilidade.\n"
         "• Entrada: score mínimo 75/100, filtros específicos e confirmação dos respectivos horizontes.\n"
         "• Gestão: parcial de 35% em +1R; stop protegido no preço de entrada; trailing ATR após +1,5R.\n"
         "• Stop nunca é alargado. Carteira inicial é negociável; quantidades reservadas em posições abertas são protegidas.\n"
@@ -354,15 +350,15 @@ async def diagnostico(u, c):
     for asset, r in results.items():
         if "error" in r: lines.append(f"🔴 {asset}: {r['error']}"); continue
         f, h = r["fast"], r["slow"]
-        mode = r.get("strategy_mode", "DAY")
-        decision_tf = "15m" if mode == "DAY" else "4h"
-        confirm_tf = "1h" if mode == "DAY" else "1d"
+        mode = r.get("strategy_mode", "SWING")
+        decision_tf = "4h" if mode == "SWING" else "1d"
+        confirm_tf = "1d" if mode == "SWING" else "1w"
         checks = [
             (f"EMA9 > EMA21 ({decision_tf})", f["ema9"] > f["ema21"]),
             (f"Preço > SMA20 ({decision_tf})", f["close"] > f["sma20"]),
             (f"MACD > sinal ({decision_tf})", f["macd"] > f["signal"]),
-            (f"Confirmação {confirm_tf} positiva", r["trend_1h"] if mode == "DAY" else r.get("trend_daily", False)),
-            ("Confirmação 4h positiva", r["trend_4h"]),
+            (f"Confirmação {confirm_tf} positiva", r.get("trend_daily", False) if mode == "SWING" else r.get("trend_weekly", False)),
+            (f"Estrutura decisória {decision_tf} positiva", r["trend_4h"]),
             ("RSI abaixo de 75", f["rsi"] < 75),
         ]
         lines.append(f"\n{asset} | {mode} ({r.get('timeframe')}) | {r['score']}/100 | {r['regime']} | {r['strategy']}")
@@ -471,18 +467,19 @@ async def desempenho(u, c):
                  f"P&L não realizado estimado: US$ {unrealized:,.2f}",
                  f"Execuções de saída: {len(sells)} | posições abertas: {len(open_positions())}",
                  "📈 RESULTADO POR ESTRATÉGIA",
-                 f"DAY TRADE — realizado US$ {mode_pnl['DAY']['realized']:,.2f} | não realizado US$ {mode_pnl['DAY']['unrealized']:,.2f}",
                  f"SWING TRADE — realizado US$ {mode_pnl['SWING']['realized']:,.2f} | não realizado US$ {mode_pnl['SWING']['unrealized']:,.2f}",
+                 f"POSITION TRADE — realizado US$ {mode_pnl['POSITION']['realized']:,.2f} | não realizado US$ {mode_pnl['POSITION']['unrealized']:,.2f}",
+                 f"POSITION TRADE — realizado US$ {mode_pnl.get('POSITION', {}).get('realized', 0.0):,.2f} | não realizado US$ {mode_pnl.get('POSITION', {}).get('unrealized', 0.0):,.2f}",
                  f"CARTEIRA INICIAL (custo zero) — realizado US$ {mode_pnl['WALLET']['realized']:,.2f}",
                  "📈 EVOLUÇÃO DAS OPORTUNIDADES — amostras registradas por estratégia"]
         for asset in ("SOL", "HYPE", "BTC"):
             item = stats.get(asset)
             if item:
                 lines.append(f"{asset}: {item['samples']} amostras totais | pico {item['peak']}/100 | >=60: {item['near_entry']} | >=75: {item['threshold_hits']} | elegíveis: {item['eligible_samples']}")
-                for mode in ("DAY", "SWING"):
+                for mode in ("SWING", "POSITION"):
                     detail = item.get("by_mode", {}).get(mode)
                     if detail:
-                        label = "DAY TRADE" if mode == "DAY" else "SWING TRADE"
+                        label = "SWING TRADE" if mode == "SWING" else "POSITION TRADE"
                         lines.append(f"  {label}: {detail['samples']} amostras | pico {detail['peak']}/100 | >=75: {detail['threshold_hits']} | elegíveis: {detail['eligible_samples']}")
             else:
                 lines.append(f"{asset}: aguardando primeiras amostras do ciclo automático.")
@@ -495,7 +492,7 @@ async def desempenho(u, c):
 
 async def evolucao(u, c):
     if not await guard(u): return
-    lines = ["📉 EVOLUÇÃO DOS SCORES — DOMBOT", "Histórico de avaliações por candle fechado de 15 minutos."]
+    lines = ["📉 EVOLUÇÃO DOS SCORES — DOMBOT", "Histórico de avaliações por candles fechados de 4h e 1d."]
     for asset in ("SOL", "HYPE", "BTC"):
         rows = list(reversed(score_history(asset, 8)))
         if not rows:
@@ -544,23 +541,22 @@ async def backtest(u, c):
     try:
         import asyncio
         from .market import candles, ASSETS, source_health
-        from .strategy import resample_4h
+        from .strategy import resample_1w
         from .backtest import walk_forward
 
         def run():
-            f15, f1h, f1d, f4h = {}, {}, {}, {}
+            f4h, f1d, f1w = {}, {}, {}
             for asset in ASSETS:
-                f15[asset] = candles(asset, "15m", 1200, backtest_consensus=True)
-                f1h[asset] = candles(asset, "1h", 1200, backtest_consensus=True)
-                f1d[asset] = candles(asset, "1d", 300, backtest_consensus=True)
-                f4h[asset] = resample_4h(f1h[asset])
-            return walk_forward(f15, f1h, f4h, f1d), source_health()
+                f4h[asset] = candles(asset, "4h", 500, backtest_consensus=True)
+                f1d[asset] = candles(asset, "1d", 600, backtest_consensus=True)
+                f1w[asset] = resample_1w(f1d[asset])
+            return walk_forward(f4h, f1d, f1w), source_health()
 
         report, validation_health = await asyncio.to_thread(run)
         lines = [
             "🧪 DOMBOT — BACKTEST WALK-FORWARD",
             "🧪 Ambiente: PAPER | Sem look-ahead | Entradas no candle seguinte",
-            "🛡️ Stop prioritário em conflito | Taxas + slippage: 10 bps por lado",
+            "🛡️ Swing (4h/1d) + Position (1d/1w) | Day Trade desativado | Stop prioritário | Taxas + slippage: 10 bps por lado",
             "",
             "━━━━━━━━━━━━━━━━━━━━",
             "1. INTEGRIDADE HISTÓRICA",
@@ -612,7 +608,7 @@ async def backtest(u, c):
             if asset == "_PORTFOLIO":
                 continue
             lines += ["", "━━━━━━━━━━━━━━━━━━━━", f"2. RESULTADOS — {asset}", "━━━━━━━━━━━━━━━━━━━━"]
-            for mode, label in (("DAY", "DAY TRADE"), ("SWING", "SWING TRADE")):
+            for mode, label in (("SWING", "SWING TRADE"), ("POSITION", "POSITION TRADE")):
                 stats = modes[mode]
                 lines.append(f"📌 {label}")
                 if not stats["trades"]:
@@ -636,8 +632,22 @@ async def backtest(u, c):
                     )
                     lines.append(
                         f"   Tempo médio até MFE/MAE: {stats['avg_bars_to_mfe']:.1f}/{stats['avg_bars_to_mae']:.1f} candles | "
-                        f"captura média do MFE: {stats['avg_profit_capture_pct_of_mfe']:.1f}%"
+                        f"MFE capturado: {stats['avg_profit_capture_pct_of_mfe']:.1f}% | "
+                        f"giveback médio: {stats.get('avg_mfe_giveback_pct', 0.0):.1f}%"
                     )
+                    audit_rows = stats.get("trades_detail", [])[-3:]
+                    if audit_rows:
+                        lines.append("   🔬 AUDITORIA DAS 3 OPERAÇÕES MAIS RECENTES:")
+                        for trade in audit_rows:
+                            lines.append(
+                                f"      {trade.get('entry_time', 'N/D')} → {trade.get('exit_time', 'N/D')} | "
+                                f"entrada ${trade.get('entry', 0.0):.4f} | saída ${trade.get('exit', 0.0):.4f} | "
+                                f"MFE ${trade.get('mfe_price', 0.0):.4f} ({trade.get('mfe_r', 0.0):.2f}R) | "
+                                f"MAE ${trade.get('mae_price', 0.0):.4f} ({trade.get('mae_r', 0.0):.2f}R) | "
+                                f"P&L/un. ${trade.get('pnl_per_unit', 0.0):.4f} | "
+                                f"captura {trade.get('profit_capture_pct_of_mfe', 0.0):.1f}% | "
+                                f"giveback {trade.get('mfe_giveback_pct', 0.0):.1f}% | {trade.get('reason', 'N/D')}"
+                            )
                     scenarios = stats.get("exit_scenarios", {})
                     if scenarios:
                         lines.append("   🧪 Saídas alternativas (contrafactuais, posição integral, stop inicial): " +
@@ -707,7 +717,10 @@ async def backtest(u, c):
             "━━━━━━━━━━━━━━━━━━━━",
             "• Parcial: 35% em +1R; stop no breakeven após parcial.",
             "• Trailing ATR após +1,5R; stop tem prioridade no candle.",
-            "• Day Trade encerrado até 23h45 (Brasília).",
+            "• Swing Trade: decisão em 4h com confirmação diária (1d).",
+            "• Position Trade: decisão em 1d com confirmação semanal (1w) de semanas completas.",
+            "• Day Trade não participa do backtest nem da execução operacional.",
+            "• Captura do MFE limitada a 0–100% do MFE positivo retido; operações negativas registram captura zero e giveback separado.",
             "",
             "⚠️ Métricas em R são normalizadas por operação, não retorno da carteira.",
             "P&L/unidade permanece informativo e não deve ser comparado diretamente entre ativos.",
@@ -741,7 +754,7 @@ async def carteira(u,c):
     if await guard(u): await u.message.reply_text("💼 CARTEIRA — DOMBOT\n"+portfolio())
 async def mercado(u,c):
     if not await guard(u): return
-    lines=["📈 MERCADO — CANDLES DE 15 MINUTOS"]
+    lines=["📈 MERCADO — CANDLES DE 4 HORAS (SWING)"]
     for a in ("SOL","HYPE","BTC"):
         try:
             s=inspect(a); lines.append(f"{'🟢' if s['ema9']>s['ema21'] else '🔴'} {a}: US$ {s['close']:.4f} | RSI {s['rsi']:.1f} | EMA9/21 {'alta' if s['ema9']>s['ema21'] else 'baixa'} | volume {s['vol_ratio']:.4f}x")
@@ -776,7 +789,7 @@ async def risco(u,c):
     await u.message.reply_text(
         f"🛡️ PERFIL DE RISCO — MODERADO-AGRESSIVO\n🎯 Risco planejado máximo: {RISK:.1%} por operação | "
         f"alocação máxima {MAX_ALLOCATION:.0%} do patrimônio por operação | até {MAX_POS} posições | "
-        f"RR mínimo {RR:.1f}:1 | spot sem alavancagem; PAPER híbrido Day Trade + Swing Trade.\n"
+        f"RR mínimo {RR:.1f}:1 | spot sem alavancagem; PAPER somente Swing Trade (4h/1d) + Position Trade (1d/1w). Day Trade desativado.\n"
         f"\n📌 Posições abertas: {len(positions)}.\n📉 Risco agregado estimado até os stops: US$ {aggregate_stop_risk:,.2f} ({aggregate_pct:.2f}% do patrimônio). Teto para novas entradas: {MAX_AGGREGATE_RISK:.1%}.\n"
         f"💵 Caixa inicial da carteira 2.8.0: US$ 600 + 5 SOL + 5 HYPE + 0,01 BTC.\n🔓 Saldos iniciais podem ser vendidos pela estratégia."
     )
@@ -802,8 +815,8 @@ async def monitor(c):
         latest = score_history(None, 1)
         finished = datetime.now(_timezone())
         degraded_markers = (
-            "dados 15m indisponíveis", "dados 1h indisponíveis",
-            "confirmação 4h indisponível", "avaliação adaptativa indisponível",
+            "dados 4h indisponíveis", "dados 1d indisponíveis",
+            "confirmação semanal indisponível", "avaliação swing/position indisponível",
             "dados defasados", "dados inválidos",
         )
         degraded = any(any(marker in str(msg).lower() for marker in degraded_markers) for msg in msgs)
@@ -847,10 +860,10 @@ async def saude(u, c):
     """Diagnóstico operacional, incluindo execução do motor e snapshots."""
     if not await guard(u):
         return
-    frames, errors = market_snapshot(interval="15m", limit=3)
-    hourly, hourly_errors = market_snapshot(interval="1h", limit=250)
-    daily, daily_errors = market_snapshot(interval="1d", limit=250)
-    lines = ["🩺 SAÚDE OPERACIONAL — DOMBOT", f"🧩 Versão: {APP_VERSION} | build: {BUILD_COMMIT[:12] if BUILD_COMMIT != 'unknown' else 'não informado'} | processo: {PROCESS_ID}", "🧪 Ambiente: PAPER | Somente leitura de mercado", f"📡 Fontes paralelas: {MARKET_PROVIDER}"]
+    four_hour, four_errors = market_snapshot(interval="4h", limit=250)
+    daily, daily_errors = market_snapshot(interval="1d", limit=600)
+    from .strategy import resample_1w
+    lines = ["🩺 SAÚDE OPERACIONAL — DOMBOT", f"🧩 Versão: {APP_VERSION} | build: {BUILD_COMMIT[:12] if BUILD_COMMIT != 'unknown' else 'não informado'} | processo: {PROCESS_ID}", "🧪 Ambiente: PAPER | Swing + Position | Day Trade desativado", f"📡 Fontes paralelas: {MARKET_PROVIDER}"]
     try:
         hl_pairs = spot_market_map()
         bn_pairs = binance_market_map()
@@ -861,29 +874,29 @@ async def saude(u, c):
     except Exception as exc:
         lines.append(f"⚠️ Metadata de uma das fontes indisponível: {type(exc).__name__}: {exc}")
     for asset in ("SOL", "HYPE", "BTC"):
-        if asset not in frames:
-            lines.append(f"🔴 {asset}: 15m FALHA | {errors.get(asset, 'sem informação')}")
+        if asset not in four_hour:
+            lines.append(f"🔴 {asset}: 4h FALHA | {four_errors.get(asset, 'sem informação')}")
             continue
-        stamp = frames[asset].iloc[-1].time
-        if asset not in hourly:
-            lines.append(f"🟠 {asset}: 15m OK | 1h FALHA | {hourly_errors.get(asset, 'sem informação')}")
+        if asset not in daily:
+            lines.append(f"🟠 {asset}: 4h OK | 1d FALHA | {daily_errors.get(asset, 'sem informação')}")
             continue
         try:
-            four_hour = resample_4h(hourly[asset])
-            h4_status = f"4h OK ({len(four_hour)} candles)"
+            weekly = resample_1w(daily[asset])
+            w1_status = f"1w OK ({len(weekly)} semanas completas)"
         except Exception as exc:
-            h4_status = f"4h FALHA ({type(exc).__name__}: {exc})"
-        icon = "🟢" if "FALHA" not in h4_status else "🟠"
-        d1_status = f"1d OK ({len(daily[asset])} candles)" if asset in daily else f"1d FALHA ({daily_errors.get(asset, 'sem informação')})"
+            w1_status = f"1w FALHA ({type(exc).__name__}: {exc})"
+        stamp4 = four_hour[asset].iloc[-1].time
+        icon = "🟢" if "FALHA" not in w1_status else "🟠"
         lines.append(
-            f"{icon} {asset}: 15m OK | 1h OK | {h4_status} | {d1_status} | "
-            f"último candle 15m: {_format_brasilia(stamp, '%d/%m %H:%M Brasília')} | "
-            f"US$ {float(frames[asset].iloc[-1].close):,.4f}"
+            f"{icon} {asset}: 4h OK ({len(four_hour[asset])} candles) | "
+            f"1d OK ({len(daily[asset])} candles) | {w1_status} | "
+            f"último candle 4h: {_format_brasilia(stamp4, '%d/%m %H:%M Brasília')} | "
+            f"US$ {float(four_hour[asset].iloc[-1].close):,.4f}"
         )
     health = source_health()
     for asset in ("SOL", "HYPE", "BTC"):
         checks = []
-        for interval in ("15m", "1h"):
+        for interval in ("4h", "1d"):
             item = health.get(f"{asset}_{interval}", {})
             if item.get("status") == "OK":
                 detail = f"{interval}: máx. {item.get('max_divergence_pct', 0):.3f}% | último {item.get('latest_divergence_pct', 0):.3f}%"

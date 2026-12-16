@@ -40,4 +40,4 @@ def indicators(data):
 
 def inspect(asset):
     from .market import candles
-    return indicators(candles(asset, interval="15m", limit=250))
+    return indicators(candles(asset, interval="4h", limit=250))

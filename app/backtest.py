@@ -2,7 +2,7 @@
 
 The simulator mirrors the PAPER trade-management lifecycle: next-bar entries,
 stop-first OHLC handling, 35% partial at +1R, break-even protection, ATR trailing
-after +1.5R, and mandatory Day Trade liquidation before the Brasília day boundary.
+after +1.5R, with Swing Trade and Position Trade horizons only; Day Trade is retired.
 Results remain per-unit research metrics, not portfolio returns.
 """
 from __future__ import annotations
@@ -54,7 +54,17 @@ def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0, diagnostics=None
     slip = max(0.0, float(slippage_bps)) / 10000.0
     while i < len(fast) - 1:
         signal_time = fast.iloc[i].time
-        slow_cut = slow.loc[slow.time <= signal_time]
+        fast_duration = pd.Timedelta(hours=4) if mode == "SWING" else pd.Timedelta(days=1)
+        signal_close_time = signal_time + fast_duration
+        # slow is the higher-timeframe confirmation: daily candles in Swing
+        # are usable only after their close; weekly candles are timestamped at
+        # their close boundary by resample_1w. confirm is the decision frame
+        # itself and is cut at the current bar's open timestamp to avoid
+        # accidentally admitting the next bar at the close boundary.
+        if mode == "SWING":
+            slow_cut = slow.loc[(slow.time + pd.Timedelta(days=1)) <= signal_close_time]
+        else:
+            slow_cut = slow.loc[slow.time <= signal_close_time]
         confirm_cut = confirm.loc[confirm.time <= signal_time]
         if len(slow_cut) < min_bars or len(confirm_cut) < min_bars:
             i += 1
@@ -73,7 +83,7 @@ def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0, diagnostics=None
         entry_bar = fast.iloc[i + 1]
         entry = float(entry_bar.open) * (1 + slip)
         atr = float(result["fast"]["atr"])
-        stop_multiple = 2.0 if mode == "DAY" else 2.8
+        stop_multiple = 2.8
         stop = entry - stop_multiple * atr
         if stop <= 0 or stop >= entry:
             i += 1
@@ -142,13 +152,6 @@ def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0, diagnostics=None
                 remaining = 0.0
                 break
 
-            if mode == "DAY" and _day_trade_close_due(bar.time):
-                exit_price = _sell_fill(close, slip)
-                realized += remaining * (exit_price * (1 - FEE) - entry * (1 + FEE))
-                reason, exit_index = "DAY_CLOSE_2345_BRT", j
-                remaining = 0.0
-                break
-
             if not partial_taken and high >= entry + one_r:
                 partial_qty = 0.35
                 partial_fill = _sell_fill(max(entry + one_r, opn), slip)
@@ -207,7 +210,15 @@ def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0, diagnostics=None
             "mae_r": mae_price / risk_unit if risk_unit > 0 else float("nan"),
             "bars_to_mfe": mfe_bars, "bars_to_mae": mae_bars,
             "time_to_mfe": mfe_time, "time_to_mae": mae_time,
-            "profit_capture_pct_of_mfe": (pnl / mfe_price * 100.0) if mfe_price > 0 else float("nan"),
+            # Capture is a bounded share of favorable excursion actually retained.
+            # Losing trades capture 0%; giveback is reported separately, avoiding
+            # misleading large negative percentages when MFE is small.
+            "profit_capture_pct_of_mfe": min(100.0, max(0.0, pnl / mfe_price * 100.0)) if mfe_price > 0 else float("nan"),
+            "mfe_giveback_pct": min(100.0, max(0.0, 100.0 - (pnl / mfe_price * 100.0))) if mfe_price > 0 else float("nan"),
+            "mfe_price_per_unit": mfe_price,
+            "net_pnl_per_unit": pnl,
+            "entry_bar_time": str(entry_bar.time),
+            "exit_bar_time": str(fast.iloc[exit_index].time),
             "counterfactual_fixed_targets": {
                 f"{multiple:g}R": scenario_state[multiple] for multiple in scenario_state
             },
@@ -378,31 +389,29 @@ def _simulate_portfolio(asset_trades, initial_cash=600.0, initial_holdings=None,
             "assumptions": "Inventário inicial marcado ao primeiro preço de entrada disponível; sem vendas discricionárias da carteira inicial; sem mark-to-market intraperíodo; sinais gerados independentemente por ativo/estratégia."}
 
 
-def walk_forward(frames_15m, frames_1h, frames_4h, frames_1d, slippage_bps=10.0):
-    """Run independent DAY and SWING walk-forward simulations for each asset."""
+def walk_forward(frames_4h, frames_1d, frames_1w, slippage_bps=10.0):
+    """Run Swing (4h/1d) and Position (1d/1w) walk-forward simulations only."""
     report = {}
     portfolio_trades = {}
-    for asset in sorted(set(frames_15m) & set(frames_1h) & set(frames_4h) & set(frames_1d)):
-        day_diag, swing_diag = {}, {}
-        day = _simulate_one(frames_15m[asset], frames_1h[asset], frames_4h[asset],
-                            "DAY", slippage_bps, day_diag)
-        # SWING uses 4h as decision horizon and 1d as its sole independent confirmation.
+    for asset in sorted(set(frames_4h) & set(frames_1d) & set(frames_1w)):
+        swing_diag, position_diag = {}, {}
         swing = _simulate_one(frames_4h[asset], frames_1d[asset], frames_4h[asset],
                               "SWING", slippage_bps, swing_diag)
-        portfolio_trades[asset] = sorted(day + swing, key=lambda trade: trade["entry_time"])
+        position = _simulate_one(frames_1d[asset], frames_1w[asset], frames_1d[asset],
+                                 "POSITION", slippage_bps, position_diag)
+        portfolio_trades[asset] = sorted(swing + position, key=lambda trade: trade["entry_time"])
         report[asset] = {
-            "DAY": _metrics(day), "SWING": _metrics(swing),
-            "trade_diagnostics": {"DAY": trade_diagnostics(day), "SWING": trade_diagnostics(swing)},
-            "diagnostics": {"DAY": day_diag, "SWING": swing_diag},
+            "SWING": _metrics(swing), "POSITION": _metrics(position),
+            "trade_diagnostics": {"SWING": trade_diagnostics(swing), "POSITION": trade_diagnostics(position)},
+            "diagnostics": {"SWING": swing_diag, "POSITION": position_diag},
         }
     initial_prices = {
         asset: float(frame.iloc[0].close)
-        for asset, frame in frames_15m.items()
+        for asset, frame in frames_4h.items()
         if frame is not None and len(frame) and float(frame.iloc[0].close) > 0
     }
     report["_PORTFOLIO"] = _simulate_portfolio(portfolio_trades, initial_prices=initial_prices)
     return report
-
 
 def _exit_scenario_summary(trades):
     summary = {}
@@ -443,6 +452,7 @@ def _metrics(trades):
             "avg_bars_to_mfe": (sum(int(t.get("bars_to_mfe", 0)) for t in trades) / len(trades)) if trades else 0.0,
             "avg_bars_to_mae": (sum(int(t.get("bars_to_mae", 0)) for t in trades) / len(trades)) if trades else 0.0,
             "avg_profit_capture_pct_of_mfe": (sum(float(t.get("profit_capture_pct_of_mfe", 0.0)) for t in trades if math.isfinite(float(t.get("profit_capture_pct_of_mfe", 0.0)))) / max(1, sum(math.isfinite(float(t.get("profit_capture_pct_of_mfe", 0.0))) for t in trades))) if trades else 0.0,
+            "avg_mfe_giveback_pct": (sum(float(t.get("mfe_giveback_pct", 0.0)) for t in trades if math.isfinite(float(t.get("mfe_giveback_pct", 0.0)))) / max(1, sum(math.isfinite(float(t.get("mfe_giveback_pct", 0.0))) for t in trades))) if trades else 0.0,
             "exit_scenarios": _exit_scenario_summary(trades),
             "partial_trades": sum(bool(t.get("partial_taken")) for t in trades),
             "trailing_updates": sum(int(t.get("trailing_updates", 0)) for t in trades),
