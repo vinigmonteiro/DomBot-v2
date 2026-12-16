@@ -5,7 +5,7 @@ import logging
 from zoneinfo import ZoneInfo
 from .config import TOKEN,ALLOWED,DAILY_HOUR,RISK,MAX_POS,RR,MAX_ALLOCATION
 from .store import (init,balances,paused,set_paused,history,open_positions,performance,
-                    equity,FEE,get,score_history,score_statistics,opportunity_status,opportunity_events,strategy_performance,wallet_liquidation_summary,wallet_realized_pnl_summary)
+                    equity,FEE,get,score_history,score_statistics,opportunity_status,opportunity_events,strategy_performance,wallet_liquidation_summary,wallet_realized_pnl_summary,latest_opportunity_scan)
 from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map, binance_market_map, source_health, COINBASE_PRODUCTS
 from .engine import cycle, minute_monitor
 from .strategy import evaluate, resample_4h, resample_1w, select_strategy_candidate
@@ -200,28 +200,43 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
         lines += ["📂 4. POSIÇÕES ABERTAS PELO BOT", "ℹ️ Nenhuma posição aberta pelo robô neste momento."]
 
     lines += ["━━━━━━━━━━━━━━━━━━━━", "📈 5. ANÁLISE TÉCNICA — SWING TRADE + POSITION TRADE"]
-    adaptive = _adaptive_snapshot()
+    scan = latest_opportunity_scan()
+    scan_results = scan.get("results", {})
+    complete_scan = len(scan_results) == 3 and all({"SWING", "POSITION"}.issubset(modes) for modes in scan_results.values())
+    lines.append(f"⏱️ Snapshot técnico compartilhado: {_format_brasilia(scan.get('ts')) if scan.get('ts') else 'indisponível'}")
+    adaptive = {}
+    if complete_scan:
+        for symbol, modes in scan_results.items():
+            try:
+                mode, selected = select_strategy_candidate([("SWING", modes["SWING"]), ("POSITION", modes["POSITION"])])
+                selected["strategy_mode"] = mode
+                selected["timeframe"] = "1m/4h/1d" if mode == "SWING" else "1d/1w"
+                adaptive[symbol] = selected
+            except Exception as exc:
+                adaptive[symbol] = {"error": f"snapshot inválido: {type(exc).__name__}: {exc}"}
+    else:
+        adaptive = {symbol: {"error": "snapshot automático incompleto; aguardando próximo ciclo"} for symbol in ("SOL", "HYPE", "BTC")}
     for asset in ("SOL", "HYPE", "BTC"):
         result = adaptive.get(asset, {"error": "sem resultado"})
         if "error" in result:
             lines.append(f"\n🔸 {asset}: 🔴 análise adaptativa indisponível ({result['error']}).")
             continue
-        sig, slow = result["fast"], result["slow"]
+        sig, slow, decision = result["fast"], result["slow"], result["four"]
         trend = result["regime"]
         mode = result.get("strategy_mode", "SWING")
+        fast_tf = "1m" if mode == "SWING" else "1d"
         decision_tf = "4h" if mode == "SWING" else "1d"
         confirm_tf = "1d" if mode == "SWING" else "1w"
-        confirm_positive = result.get("trend_daily", False) if mode == "SWING" else result.get("trend_weekly", False)
         macd_state = "🟢 positivo" if sig["macd"] > sig["signal"] else "🔴 negativo"
         lines += [
             f"\n🔸 {asset} | Cotação: US$ {sig['close']:,.4f} | Regime: {trend}",
             f"🎯 Horizonte: {mode} ({result.get('timeframe')}) | Score: {result['score']}/100 | Estratégia: {result['strategy']} | Entrada: {_entry_state(result)}",
             *([f"⛔ Bloqueios: {'; '.join(result.get('blockers', []))}"] if result['score'] >= 75 and not result['eligible'] else []),
-            f"{decision_tf} — RSI: {sig['rsi']:.1f} | EMA9: US$ {sig['ema9']:,.4f} | EMA21: US$ {sig['ema21']:,.4f}",
-            f"{decision_tf} — SMA20: US$ {sig['sma20']:,.4f} | SMA50: US$ {sig['sma50']:,.4f} | MACD: {macd_state}",
-            f"{decision_tf} — ATR: US$ {sig['atr']:,.4f} ({result['atr_pct']:.2f}%) | Volume: {sig['vol_ratio']:.4f}x média",
+            f"{fast_tf} — RSI: {sig['rsi']:.1f} | EMA9: US$ {sig['ema9']:,.4f} | EMA21: US$ {sig['ema21']:,.4f}",
+            f"{fast_tf} — SMA20: US$ {sig['sma20']:,.4f} | SMA50: US$ {sig['sma50']:,.4f} | MACD: {macd_state}",
+            f"{fast_tf} — ATR: US$ {sig['atr']:,.4f} ({result['atr_pct']:.2f}%) | Volume: {sig['vol_ratio']:.4f}x média",
             f"{confirm_tf} — EMA9 {'acima' if slow['ema9'] > slow['ema21'] else 'abaixo'} da EMA21 | preço {'acima' if slow['close'] > slow['sma20'] else 'abaixo'} da SMA20",
-            f"{decision_tf} — estrutura decisória: {'POSITIVA' if result['trend_4h'] else ('NEGATIVA' if result['four']['ema9'] < result['four']['ema21'] and result['four']['close'] < result['four']['sma20'] else 'NEUTRA')}",
+            f"{decision_tf} — estrutura decisória: {'POSITIVA' if result['trend_4h'] else ('NEGATIVA' if decision['ema9'] < decision['ema21'] and decision['close'] < decision['sma20'] else 'NEUTRA')}",
             "🔎 Diagnóstico: " + "; ".join(result["reasons"]),
             "📊 Scores: " + " | ".join(f"{name} {value:.0f}" for name, value in result["scores"].items()),
         ]
@@ -296,10 +311,37 @@ def _opportunity_age(state):
 
 async def oportunidades(u, c):
     if not await guard(u): return
-    results = _adaptive_snapshot()
-    auto_scan_at = get("opportunity_monitor_last_at", "")
+    scan = latest_opportunity_scan()
+    scan_at = scan.get("ts")
+    snapshots = scan.get("results", {})
     lines = ["🎯 OPORTUNIDADES — DOMBOT", "🧪 PAPER | Swing (1m momentum + 4h/1d confirmação) + Position (1d/1w) | Day Trade desativado | Score mínimo: 75/100",
-             f"⏱️ Último ciclo automático de oportunidades: {_format_brasilia(auto_scan_at) if auto_scan_at else 'ainda não executado'} | intervalo configurado: 60s"]
+             f"⏱️ Snapshot compartilhado do monitor: {_format_brasilia(scan_at) if scan_at else 'ainda não disponível'} | idade: {_age_label(scan_at) if scan_at else 'N/D'} | intervalo configurado: 60s"]
+    if not scan_at:
+        lines.append("Aguardando o primeiro ciclo automático completo. Os comandos não farão uma consulta independente para evitar scores divergentes.")
+        await u.message.reply_text("\n".join(lines))
+        return
+    if scan_at and _age_label(scan_at).startswith("há"):
+        try:
+            stamp = datetime.fromisoformat(str(scan_at).replace("Z", "+00:00"))
+            if stamp.tzinfo is None: stamp = stamp.replace(tzinfo=__import__("datetime").timezone.utc)
+            if (datetime.now(stamp.tzinfo) - stamp).total_seconds() > 180:
+                lines.append("⚠️ Snapshot desatualizado há mais de 3 minutos; os dados serão identificados como antigos e não serão recalculados por este comando.")
+        except (TypeError, ValueError):
+            pass
+    if len(snapshots) != 3 or any(not {"SWING", "POSITION"}.issubset(modes) for modes in snapshots.values()):
+        lines.append("⚠️ Snapshot incompleto: aguardando o próximo ciclo completo; não serão misturados dados de horários diferentes.")
+        await u.message.reply_text("\n".join(lines))
+        return
+    results = {}
+    for asset, modes in snapshots.items():
+        try:
+            mode, selected = select_strategy_candidate([("SWING", modes["SWING"]), ("POSITION", modes["POSITION"])])
+            selected["strategy_mode"] = mode
+            selected["timeframe"] = "1m/4h/1d" if mode == "SWING" else "1d/1w"
+            selected["alternatives"] = modes
+            results[asset] = selected
+        except Exception as exc:
+            results[asset] = {"error": f"snapshot inválido: {type(exc).__name__}: {exc}"}
     for asset, r in results.items():
         if "error" in r:
             lines.append(f"\n🔴 {asset}: {r['error']}"); continue
@@ -358,37 +400,63 @@ async def estrategia(u, c):
 
 async def diagnostico(u, c):
     if not await guard(u): return
-    results = _adaptive_snapshot()
-    lines = ["🔎 DIAGNÓSTICO DE ENTRADAS"]
-    for asset, r in results.items():
-        if "error" in r: lines.append(f"🔴 {asset}: {r['error']}"); continue
-        f, h = r["fast"], r["slow"]
-        mode = r.get("strategy_mode", "SWING")
-        decision_tf = "4h" if mode == "SWING" else "1d"
-        confirm_tf = "1d" if mode == "SWING" else "1w"
-        checks = [
-            (f"EMA9 > EMA21 ({decision_tf})", f["ema9"] > f["ema21"]),
-            (f"Preço > SMA20 ({decision_tf})", f["close"] > f["sma20"]),
-            (f"MACD > sinal ({decision_tf})", f["macd"] > f["signal"]),
-            (f"Confirmação {confirm_tf} positiva", r.get("trend_daily", False) if mode == "SWING" else r.get("trend_weekly", False)),
-            (f"Estrutura decisória {decision_tf} positiva", r["trend_4h"]),
-            ("RSI abaixo de 75", f["rsi"] < 75),
-        ]
-        lines.append(f"\n{asset} | {mode} ({r.get('timeframe')}) | {r['score']}/100 | {r['regime']} | {r['strategy']}")
-        lines.extend(("🟢 " if ok else "🟡 ") + label for label, ok in checks)
-        lines.append(f"Volume relativo: {f['vol_ratio']:.4f}x | mínimo de elegibilidade: {'0,75x' if r['strategy'] == 'TENDÊNCIA' else ('1,20x' if r['strategy'] == 'ROMPIMENTO' else 'condição técnica de reversão')}")
-        lines.append(f"MACD: {'acima' if f['macd'] > f['signal'] else 'abaixo'} da linha de sinal | histograma: {'positivo' if r['momentum'].get('histogram', 0) > 0 else 'negativo'}")
-        lines.append("Pontuação por fator: " + " | ".join(f"{k} {v}" for k,v in r["score_parts"][r["strategy"]].items()))
-        lines.append("Estado da entrada: " + _entry_state(r))
-        if r["score"] >= 75 and not r["eligible"]:
-            lines.append("Bloqueios obrigatórios: " + "; ".join(r.get("blockers", []) or ["condição técnica adicional não satisfeita"]))
-        lines.append("Pendências: " + ("; ".join(r["blockers"]) if r["blockers"] else ("score abaixo de 75" if r["score"] < 75 else "nenhuma")))
-        lines.append(f"Momentum: {_momentum_description(r['momentum'])} | histograma {r['momentum']['histogram']:+.6f} | aceleração {r['momentum']['acceleration']:+.3f} ATR")
-        lines.append("Divergência altista RSI: " + ("DETECTADA" if r["bullish_divergence"] else "não detectada (sem sinal)") )
-        lines.append("Pré-entrada: " + ("SIM — " + "; ".join(r["pre_entry_reasons"]) if r["pre_entry"] else "não"))
-        decision = "elegível para avaliação de entrada" if r["eligible"] and r["score"] >= 75 else ("score mínimo atingido, mas entrada bloqueada pelos filtros obrigatórios" if r["score"] >= 75 else "aguardar; score/condições ainda insuficientes")
-        lines.append("Decisão: " + decision)
-    await u.message.reply_text("\n".join(lines))
+    scan = latest_opportunity_scan()
+    scan_at = scan.get("ts")
+    snapshots = scan.get("results", {})
+    lines = ["🔎 DIAGNÓSTICO DE ENTRADAS — SNAPSHOT COMPARTILHADO",
+             f"⏱️ Avaliação: {_format_brasilia(scan_at) if scan_at else 'indisponível'} (Brasília) | idade: {_age_label(scan_at) if scan_at else 'N/D'}"]
+    if not scan_at:
+        lines.append("Aguardando o primeiro ciclo automático completo. Nenhuma nova consulta independente foi feita.")
+        await u.message.reply_text("\n".join(lines)); return
+    if scan_at:
+        try:
+            stamp = datetime.fromisoformat(str(scan_at).replace("Z", "+00:00"))
+            if stamp.tzinfo is None: stamp = stamp.replace(tzinfo=__import__("datetime").timezone.utc)
+            if (datetime.now(stamp.tzinfo) - stamp).total_seconds() > 180:
+                lines.append("⚠️ Snapshot desatualizado há mais de 3 minutos; nenhum recálculo independente foi feito.")
+        except (TypeError, ValueError):
+            pass
+    if len(snapshots) != 3 or any(not {"SWING", "POSITION"}.issubset(modes) for modes in snapshots.values()):
+        lines.append("⚠️ Snapshot incompleto. Aguardando o próximo ciclo para evitar comparar horários diferentes.")
+        await u.message.reply_text("\n".join(lines)); return
+    for asset in ("SOL", "HYPE", "BTC"):
+        modes = snapshots.get(asset, {})
+        if not modes:
+            lines.append(f"\n🔴 {asset}: sem dados no snapshot."); continue
+        for mode in ("SWING", "POSITION"):
+            r = modes[mode]
+            fast = r["fast"]
+            fast_tf = "1m" if mode == "SWING" else "1d"
+            decision_tf = "4h" if mode == "SWING" else "1d"
+            confirm_tf = "1d" if mode == "SWING" else "1w"
+            confirm_ok = bool(r.get("trend_daily")) if mode == "SWING" else bool(r.get("trend_weekly"))
+            decision_ok = bool(r.get("trend_4h"))
+            checks = [
+                (f"EMA9 > EMA21 ({fast_tf})", fast["ema9"] > fast["ema21"]),
+                (f"Preço > SMA20 ({fast_tf})", fast["close"] > fast["sma20"]),
+                (f"MACD > sinal ({fast_tf})", fast["macd"] > fast["signal"]),
+                (f"Confirmação {confirm_tf} positiva", confirm_ok),
+                (f"Estrutura decisória {decision_tf} positiva", decision_ok),
+                (f"RSI abaixo de 75 ({fast_tf})", fast["rsi"] < 75),
+            ]
+            lines.append(f"\n{asset} | {mode} ({'1m/4h/1d' if mode == 'SWING' else '1d/1w'}) | {r['score']}/100 | {r['regime']} | {r['strategy']}")
+            lines.extend(("🟢 " if ok else "🟡 ") + label for label, ok in checks)
+            min_volume = "0,75x" if r["strategy"] == "TENDÊNCIA" else ("1,20x" if r["strategy"] == "ROMPIMENTO" else "critério próprio de reversão")
+            lines.append(f"Volume relativo ({fast_tf}): {fast['vol_ratio']:.4f}x | referência: {min_volume}")
+            lines.append(f"MACD: {'acima' if fast['macd'] > fast['signal'] else 'abaixo'} do sinal | histograma: {'positivo' if r['momentum'].get('histogram', 0) > 0 else 'negativo'}")
+            lines.append("Pontuação por fator: " + " | ".join(f"{k} {v}" for k,v in r["score_parts"][r["strategy"]].items()))
+            lines.append("Scores das estratégias: " + " | ".join(f"{k} {v}" for k,v in r["scores"].items()))
+            lines.append("Estado da entrada: " + _entry_state(r))
+            if r.get("blockers"):
+                lines.append("Bloqueios/pendências: " + "; ".join(r["blockers"]))
+            elif r.get("eligible") and r.get("score", 0) >= 75:
+                lines.append("Bloqueios/pendências: nenhum — setup elegível no scanner; ciclo de execução ainda aplica risco e validações finais.")
+            else:
+                lines.append("Bloqueios/pendências: score ou condições técnicas insuficientes.")
+            if r.get("pre_entry"):
+                lines.append("Pré-entrada: " + "; ".join(r.get("pre_entry_reasons", [])))
+    lines.append("\nℹ️ Os dois comandos leem o mesmo lote persistido pelo scanner de 60s. O snapshot informa elegibilidade técnica; o motor de execução ainda aplica risco, saldo e validações finais.")
+    await send_report_chunks(u.message.reply_text, "\n".join(lines))
 
 
 async def macro(u, c):

@@ -1,4 +1,5 @@
 import sqlite3
+import json
 from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
@@ -65,6 +66,8 @@ def init():
         score_columns = {row[1] for row in c.execute("PRAGMA table_info(score_snapshots)").fetchall()}
         if "strategy_mode" not in score_columns:
             c.execute("ALTER TABLE score_snapshots ADD COLUMN strategy_mode TEXT NOT NULL DEFAULT 'SWING'")
+        if "details_json" not in score_columns:
+            c.execute("ALTER TABLE score_snapshots ADD COLUMN details_json TEXT NOT NULL DEFAULT ''")
         # A partir da 2.8.2 cada horizonte tem sua própria observação por candle.
         c.execute("DROP INDEX IF EXISTS uq_score_snapshots_symbol_ts")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_score_snapshots_symbol_ts_mode ON score_snapshots(symbol, ts, strategy_mode)")
@@ -412,15 +415,17 @@ def record_score_snapshot(result, ts=None, update_lifecycle=True):
         snapshot_cursor = c.execute(
             """INSERT INTO score_snapshots(
                 ts,symbol,score,strategy,regime,score_gap,eligible,pre_entry,
-                volume_ratio,momentum_acceleration,bullish_divergence,trend_1h,trend_4h,strategy_mode
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                volume_ratio,momentum_acceleration,bullish_divergence,trend_1h,trend_4h,strategy_mode,details_json
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT DO NOTHING""",
             (ts, result["asset"], int(result["score"]), result["strategy"],
              result["regime"], int(result.get("score_gap", 0)), int(bool(result.get("eligible"))),
              int(bool(result.get("pre_entry"))), float(fast.get("vol_ratio", 0)),
              float(momentum.get("acceleration", 0)), int(bool(result.get("bullish_divergence"))),
              int(bool(result.get("trend_1h"))), int(bool(result.get("trend_4h"))),
-             str(result.get("strategy_mode", "SWING")).upper()),
+             str(result.get("strategy_mode", "SWING")).upper(),
+             json.dumps(result, ensure_ascii=False, separators=(",", ":"),
+                        default=lambda value: value.item() if hasattr(value, "item") else str(value))),
         )
         # Both strategy horizons are persisted independently. Only the selected
         # candidate updates the single per-symbol opportunity lifecycle.
@@ -452,6 +457,28 @@ def record_score_snapshot(result, ts=None, update_lifecycle=True):
             status=excluded.status,since_ts=excluded.since_ts,last_ts=excluded.last_ts,
             score=excluded.score,strategy=excluded.strategy,regime=excluded.regime,details=excluded.details""",
             (symbol, status, since_ts, ts, score, result["strategy"], result["regime"], details))
+
+
+def latest_opportunity_scan():
+    """Return the newest complete persisted monitor batch, including full diagnostics."""
+    with db() as c:
+        latest = c.execute("SELECT MAX(ts) AS ts FROM score_snapshots WHERE details_json <> ''").fetchone()
+        scan_ts = latest["ts"] if latest else None
+        if not scan_ts:
+            return {"ts": None, "results": {}}
+        rows = c.execute(
+            "SELECT symbol,strategy_mode,details_json FROM score_snapshots WHERE ts=? AND details_json <> '' ORDER BY symbol,strategy_mode",
+            (scan_ts,),
+        ).fetchall()
+    results = {}
+    for row in rows:
+        try:
+            details = json.loads(row["details_json"])
+            details["strategy_mode"] = str(row["strategy_mode"]).upper()
+            results.setdefault(str(row["symbol"]).upper(), {})[details["strategy_mode"]] = details
+        except (TypeError, ValueError, KeyError):
+            continue
+    return {"ts": scan_ts, "results": results}
 
 
 def score_history(symbol=None, limit=30):
