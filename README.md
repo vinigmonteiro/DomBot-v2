@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.10.2 — Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.10.3 — Swing & Position / PAPER ONLY
 
 ## Escopo operacional
 - **Swing Trade:** decisão em candles fechados de 4h, com confirmação diária (1d).
@@ -8,9 +8,9 @@
 - Ativos operacionais: SOL, HYPE e BTC.
 
 ## Risco e limites
-- Risco planejado por operação: **7%** do patrimônio antes dos redutores macro e correlação (`RISK_PER_TRADE=0.07`).
+- Risco planejado máximo por operação: **10%** do patrimônio antes dos redutores macro e correlação (`RISK_PER_TRADE=0.10`).
 - Alocação máxima por operação: 15% do patrimônio (`MAX_ALLOCATION_PER_TRADE`, limite de código 15%).
-- Risco agregado máximo: 5% do patrimônio por padrão (`MAX_AGGREGATE_RISK=0.05`). Esse teto pode reduzir o risco efetivo de uma nova operação abaixo dos 7% planejados.
+- Risco agregado máximo: 5% do patrimônio por padrão (`MAX_AGGREGATE_RISK=0.05`). Esse teto pode reduzir o risco efetivo de uma nova operação abaixo dos 10% planejados. Portanto, 10% é o orçamento-base planejado, não uma garantia de exposição efetiva.
 - Até cinco posições simultâneas; spot, sem alavancagem; RR mínimo 2:1.
 - Parcial de 35% em +1R, proteção no preço de entrada e trailing após +1,5R.
 
@@ -25,14 +25,16 @@
 - Preserve o Persistent Disk montado em `/data` e `DB_PATH=/data/dombot.sqlite3`.
 - Faça backup do SQLite antes do deploy. Não remova nem recrie o disco persistente.
 - Preserve `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS` e `BEA_API_KEY` no painel do Render.
-- `render.yaml` define `RISK_PER_TRADE=0.07`; confirme também o valor no painel, pois variáveis já existentes no serviço podem prevalecer sobre o arquivo.
+- `render.yaml` define `RISK_PER_TRADE=0.10`; o comando `/risco` informa a origem do valor carregado. Variáveis já existentes no serviço Render podem prevalecer sobre o arquivo e devem ser conferidas no painel.
 - O ZIP não inclui banco de dados nem credenciais.
 
 ## Verificação após deploy
-1. `/saude` — confirmar versão 2.10.2, PAPER e fontes.
+1. `/saude` — confirmar versão 2.10.3, PAPER e fontes.
 2. `/carteira` e `/operacoes` — comparar saldos e histórico com o backup.
 3. `/risco` — confirmar os limites ativos.
 4. `/desempenho` — confirmar uma única linha de Position Trade.
 5. `/backtest` — confirmar somente Swing e Position.
+6. `/risco` — confirmar risco planejado de 10%, origem do parâmetro e teto agregado de 5%.
+7. `/desempenho` — conferir separadamente as liquidações do inventário inicial, que não integram o P&L das estratégias.
 
 **PAPER ONLY. Não habilite execução real.**

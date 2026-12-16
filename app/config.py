@@ -4,7 +4,9 @@ load_dotenv()
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 ALLOWED = {int(x) for x in os.getenv("TELEGRAM_ALLOWED_USER_IDS","").split(",") if x.strip().isdigit()}
 DB = os.getenv("DB_PATH","./data/dombot.sqlite3")
-RISK = float(os.getenv("RISK_PER_TRADE", "0.07"))
+RISK_ENV_VALUE = os.getenv("RISK_PER_TRADE")
+RISK_SOURCE = "variável de ambiente RISK_PER_TRADE" if RISK_ENV_VALUE is not None else "padrão do código"
+RISK = float(RISK_ENV_VALUE if RISK_ENV_VALUE is not None else "0.10")
 if not 0 < RISK <= 0.20:
     raise ValueError("RISK_PER_TRADE deve estar entre 0 e 0.20.")
 # O limite máximo de posições é uma regra fixa do projeto: nunca acima de cinco.

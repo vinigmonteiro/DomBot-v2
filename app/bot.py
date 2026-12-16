@@ -462,6 +462,7 @@ async def desempenho(u, c):
         sells = [r for r in rows if str(r["side"]).upper() == "SELL"]
         stats = score_statistics()
         mode_pnl = strategy_performance(p)
+        wallet_net_proceeds, wallet_fees = wallet_liquidation_summary()
         lines = ["📊 DESEMPENHO PAPER", portfolio(p),
                  f"P&L realizado: US$ {realized:,.2f}",
                  f"P&L não realizado estimado: US$ {unrealized:,.2f}",
@@ -469,7 +470,8 @@ async def desempenho(u, c):
                  "📈 RESULTADO POR ESTRATÉGIA",
                  f"SWING TRADE — realizado US$ {mode_pnl['SWING']['realized']:,.2f} | não realizado US$ {mode_pnl['SWING']['unrealized']:,.2f}",
                  f"POSITION TRADE — realizado US$ {mode_pnl['POSITION']['realized']:,.2f} | não realizado US$ {mode_pnl['POSITION']['unrealized']:,.2f}",
-                 f"CARTEIRA INICIAL (custo zero) — realizado US$ {mode_pnl['WALLET']['realized']:,.2f}",
+                 f"CARTEIRA INICIAL (custo zero) — P&L de estratégia US$ {mode_pnl['WALLET']['realized']:,.2f}",
+                 f"LIQUIDAÇÕES DA CARTEIRA INICIAL (fora do P&L das estratégias) — líquido US$ {wallet_net_proceeds:,.2f} | taxas US$ {wallet_fees:,.2f}",
                  "📈 EVOLUÇÃO DAS OPORTUNIDADES — amostras registradas por estratégia"]
         for asset in ("SOL", "HYPE", "BTC"):
             item = stats.get(asset)
@@ -773,7 +775,7 @@ async def resultado(u,c):
     )
 async def risco(u,c):
     if not await guard(u): return
-    from .config import RISK, MAX_POS, RR, MAX_ALLOCATION, MAX_AGGREGATE_RISK
+    from .config import RISK, RISK_SOURCE, MAX_POS, RR, MAX_ALLOCATION, MAX_AGGREGATE_RISK
     positions = open_positions()
     marks = prices()
     total_equity = equity(marks)
@@ -786,10 +788,10 @@ async def risco(u,c):
         aggregate_stop_risk += max(0.0, (entry - stop) * qty + fee_remaining + qty * stop * FEE)
     aggregate_pct = aggregate_stop_risk / total_equity * 100 if total_equity > 0 else 0.0
     await u.message.reply_text(
-        f"🛡️ PERFIL DE RISCO — MODERADO-AGRESSIVO\n🎯 Risco planejado máximo: {RISK:.1%} por operação | "
+        f"🛡️ PERFIL DE RISCO — MODERADO-AGRESSIVO\n🎯 Risco planejado máximo: {RISK:.1%} por operação | origem: {RISK_SOURCE} | "
         f"alocação máxima {MAX_ALLOCATION:.0%} do patrimônio por operação | até {MAX_POS} posições | "
         f"RR mínimo {RR:.1f}:1 | spot sem alavancagem; PAPER somente Swing Trade (4h/1d) + Position Trade (1d/1w). Day Trade desativado.\n"
-        f"\n📌 Posições abertas: {len(positions)}.\n📉 Risco agregado estimado até os stops: US$ {aggregate_stop_risk:,.2f} ({aggregate_pct:.2f}% do patrimônio). Teto para novas entradas: {MAX_AGGREGATE_RISK:.1%}.\n"
+        f"\n📌 Posições abertas: {len(positions)}.\n📉 Risco agregado estimado até os stops: US$ {aggregate_stop_risk:,.2f} ({aggregate_pct:.2f}% do patrimônio). Teto agregado para novas entradas: {MAX_AGGREGATE_RISK:.1%}. Esse teto pode limitar o risco efetivo de uma operação abaixo do risco planejado.\n"
         f"💵 Caixa inicial da carteira 2.8.0: US$ 600 + 5 SOL + 5 HYPE + 0,01 BTC.\n🔓 Saldos iniciais podem ser vendidos pela estratégia."
     )
 async def pausar(u,c):
