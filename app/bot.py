@@ -5,7 +5,7 @@ import logging
 from zoneinfo import ZoneInfo
 from .config import TOKEN,ALLOWED,DAILY_HOUR,RISK,MAX_POS,RR,MAX_ALLOCATION
 from .store import (init,balances,paused,set_paused,history,open_positions,performance,
-                    equity,FEE,get,score_history,score_statistics,opportunity_status,opportunity_events)
+                    equity,FEE,get,score_history,score_statistics,opportunity_status,opportunity_events,strategy_performance)
 from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map, binance_market_map, source_health
 from .engine import cycle
 from .analysis import inspect
@@ -444,15 +444,25 @@ async def desempenho(u, c):
         rows = history(500)
         sells = [r for r in rows if str(r["side"]).upper() == "SELL"]
         stats = score_statistics()
+        mode_pnl = strategy_performance(p)
         lines = ["📊 DESEMPENHO PAPER", portfolio(p),
                  f"P&L realizado: US$ {realized:,.2f}",
                  f"P&L não realizado estimado: US$ {unrealized:,.2f}",
                  f"Execuções de saída: {len(sells)} | posições abertas: {len(open_positions())}",
-                 "📈 EVOLUÇÃO DAS OPORTUNIDADES — amostras registradas"]
+                 "📈 RESULTADO POR ESTRATÉGIA",
+                 f"DAY TRADE — realizado US$ {mode_pnl['DAY']['realized']:,.2f} | não realizado US$ {mode_pnl['DAY']['unrealized']:,.2f}",
+                 f"SWING TRADE — realizado US$ {mode_pnl['SWING']['realized']:,.2f} | não realizado US$ {mode_pnl['SWING']['unrealized']:,.2f}",
+                 f"CARTEIRA INICIAL (custo zero) — realizado US$ {mode_pnl['WALLET']['realized']:,.2f}",
+                 "📈 EVOLUÇÃO DAS OPORTUNIDADES — amostras registradas por estratégia"]
         for asset in ("SOL", "HYPE", "BTC"):
             item = stats.get(asset)
             if item:
-                lines.append(f"{asset}: {item['samples']} amostras | pico {item['peak']}/100 | >=60: {item['near_entry']} | >=75: {item['threshold_hits']} | elegíveis: {item['eligible_samples']}")
+                lines.append(f"{asset}: {item['samples']} amostras totais | pico {item['peak']}/100 | >=60: {item['near_entry']} | >=75: {item['threshold_hits']} | elegíveis: {item['eligible_samples']}")
+                for mode in ("DAY", "SWING"):
+                    detail = item.get("by_mode", {}).get(mode)
+                    if detail:
+                        label = "DAY TRADE" if mode == "DAY" else "SWING TRADE"
+                        lines.append(f"  {label}: {detail['samples']} amostras | pico {detail['peak']}/100 | >=75: {detail['threshold_hits']} | elegíveis: {detail['eligible_samples']}")
             else:
                 lines.append(f"{asset}: aguardando primeiras amostras do ciclo automático.")
         if len(sells) < 10:
@@ -549,11 +559,22 @@ async def risco(u,c):
     if not await guard(u): return
     from .config import RISK, MAX_POS, RR, MAX_ALLOCATION
     positions = open_positions()
+    marks = prices()
+    total_equity = equity(marks)
+    aggregate_stop_risk = 0.0
+    for pos in positions:
+        qty = float(pos["qty"])
+        entry = float(pos["entry_price"])
+        stop = float(pos["stop"])
+        fee_remaining = float(pos["entry_fee_remaining"])
+        aggregate_stop_risk += max(0.0, (entry - stop) * qty + fee_remaining + qty * stop * FEE)
+    aggregate_pct = aggregate_stop_risk / total_equity * 100 if total_equity > 0 else 0.0
     await u.message.reply_text(
         f"🛡️ PERFIL DE RISCO — MODERADO-AGRESSIVO\n🎯 Risco planejado máximo: {RISK:.1%} por operação | "
         f"alocação máxima {MAX_ALLOCATION:.0%} do patrimônio por operação | até {MAX_POS} posições | "
         f"RR mínimo {RR:.1f}:1 | spot sem alavancagem; PAPER híbrido Day Trade + Swing Trade.\n"
-        f"\n📌 Posições abertas: {len(positions)}.\n💵 Caixa inicial da carteira 2.8.0: US$ 600 + 5 SOL + 5 HYPE + 0,01 BTC.\n🔓 Saldos iniciais podem ser vendidos pela estratégia."
+        f"\n📌 Posições abertas: {len(positions)}.\n📉 Risco agregado estimado até os stops: US$ {aggregate_stop_risk:,.2f} ({aggregate_pct:.2f}% do patrimônio).\n"
+        f"💵 Caixa inicial da carteira 2.8.0: US$ 600 + 5 SOL + 5 HYPE + 0,01 BTC.\n🔓 Saldos iniciais podem ser vendidos pela estratégia."
     )
 async def pausar(u,c):
     if await guard(u): set_paused(True); await u.message.reply_text("⏸️ Novas entradas pausadas. O monitoramento de stops permanece ativo.")

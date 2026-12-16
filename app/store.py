@@ -55,6 +55,9 @@ def init():
             momentum_acceleration REAL, bullish_divergence INTEGER NOT NULL DEFAULT 0,
             trend_1h INTEGER NOT NULL DEFAULT 0, trend_4h INTEGER NOT NULL DEFAULT 0
         )""")
+        score_columns = {row[1] for row in c.execute("PRAGMA table_info(score_snapshots)").fetchall()}
+        if "strategy_mode" not in score_columns:
+            c.execute("ALTER TABLE score_snapshots ADD COLUMN strategy_mode TEXT NOT NULL DEFAULT 'SWING'")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_score_snapshots_symbol_ts ON score_snapshots(symbol, ts)")
         c.execute("""CREATE TABLE IF NOT EXISTS opportunity_state (
             symbol TEXT PRIMARY KEY, status TEXT NOT NULL, since_ts TEXT NOT NULL,
@@ -262,13 +265,27 @@ def trade_count():
 
 
 def performance(prices):
-    """Return realized and estimated unrealized P&L for bot-owned positions only."""
+    """Return realized PAPER P&L, including zero-basis initial-wallet sales."""
     with db() as c:
         reset_at = c.execute("SELECT v FROM state WHERE k='portfolio_reset_at'").fetchone()
         if reset_at:
-            realized = float(c.execute("SELECT COALESCE(SUM(realized_pnl),0) AS v FROM positions WHERE opened_at>=?", (reset_at["v"],)).fetchone()["v"])
+            cutoff = reset_at["v"]
+            position_realized = float(c.execute(
+                "SELECT COALESCE(SUM(realized_pnl),0) AS v FROM positions WHERE opened_at>=?", (cutoff,)
+            ).fetchone()["v"])
+            # Initial inventory has zero acquisition basis by explicit portfolio policy.
+            wallet_realized = float(c.execute(
+                "SELECT COALESCE(SUM(qty*price-fee),0) AS v FROM trades "
+                "WHERE status='WALLET_SELL' AND ts>=?", (cutoff,)
+            ).fetchone()["v"])
         else:
-            realized = float(c.execute("SELECT COALESCE(SUM(realized_pnl),0) AS v FROM positions").fetchone()["v"])
+            position_realized = float(c.execute(
+                "SELECT COALESCE(SUM(realized_pnl),0) AS v FROM positions"
+            ).fetchone()["v"])
+            wallet_realized = float(c.execute(
+                "SELECT COALESCE(SUM(qty*price-fee),0) AS v FROM trades WHERE status='WALLET_SELL'"
+            ).fetchone()["v"])
+        realized = position_realized + wallet_realized
         rows = c.execute("SELECT * FROM positions WHERE status='OPEN'").fetchall()
     unrealized = 0.0
     for pos in rows:
@@ -277,6 +294,34 @@ def performance(prices):
         unrealized += (price - float(pos["entry_price"])) * qty
         unrealized -= float(pos["entry_fee_remaining"]) + qty * price * FEE
     return realized, unrealized
+
+
+def strategy_performance(prices):
+    """Return realized/unrealized P&L separated by DAY, SWING and initial wallet."""
+    result = {"DAY": {"realized": 0.0, "unrealized": 0.0},
+              "SWING": {"realized": 0.0, "unrealized": 0.0},
+              "WALLET": {"realized": 0.0, "unrealized": 0.0}}
+    with db() as c:
+        reset_at = c.execute("SELECT v FROM state WHERE k='portfolio_reset_at'").fetchone()
+        cutoff = reset_at["v"] if reset_at else ""
+        rows = c.execute("SELECT strategy_mode, realized_pnl FROM positions WHERE status<>'ARCHIVED' AND opened_at>=?", (cutoff,)).fetchall() if cutoff else c.execute("SELECT strategy_mode, realized_pnl FROM positions WHERE status<>'ARCHIVED'").fetchall()
+        open_rows = c.execute("SELECT * FROM positions WHERE status='OPEN'").fetchall()
+        wallet_sql = "SELECT COALESCE(SUM(qty*price-fee),0) AS v FROM trades WHERE status='WALLET_SELL'"
+        wallet = c.execute(wallet_sql + (" AND ts>=?" if cutoff else ""), (cutoff,) if cutoff else ()).fetchone()["v"]
+    for row in rows:
+        mode = str(row["strategy_mode"] or "SWING").upper()
+        if mode in result:
+            result[mode]["realized"] += float(row["realized_pnl"] or 0.0)
+    result["WALLET"]["realized"] = float(wallet or 0.0)
+    for pos in open_rows:
+        mode = str(pos["strategy_mode"] or "SWING").upper()
+        if mode not in result:
+            mode = "SWING"
+        qty = float(pos["qty"])
+        mark = float(prices[pos["symbol"]])
+        result[mode]["unrealized"] += (mark - float(pos["entry_price"])) * qty
+        result[mode]["unrealized"] -= float(pos["entry_fee_remaining"]) + qty * mark * FEE
+    return result
 
 
 def update_position_management(position_id, stop=None, partial_taken=None):
@@ -300,14 +345,15 @@ def record_score_snapshot(result, ts=None):
         snapshot_cursor = c.execute(
             """INSERT INTO score_snapshots(
                 ts,symbol,score,strategy,regime,score_gap,eligible,pre_entry,
-                volume_ratio,momentum_acceleration,bullish_divergence,trend_1h,trend_4h
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                volume_ratio,momentum_acceleration,bullish_divergence,trend_1h,trend_4h,strategy_mode
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT DO NOTHING""",
             (ts, result["asset"], int(result["score"]), result["strategy"],
              result["regime"], int(result.get("score_gap", 0)), int(bool(result.get("eligible"))),
              int(bool(result.get("pre_entry"))), float(fast.get("vol_ratio", 0)),
              float(momentum.get("acceleration", 0)), int(bool(result.get("bullish_divergence"))),
-             int(bool(result.get("trend_1h"))), int(bool(result.get("trend_4h")))),
+             int(bool(result.get("trend_1h"))), int(bool(result.get("trend_4h"))),
+             str(result.get("strategy_mode", "SWING")).upper()),
         )
         # A closed 15m candle is the unit of observation. Repeated cycles for
         # the same candle must not create duplicate lifecycle transitions.
@@ -362,7 +408,21 @@ def score_statistics():
                       SUM(CASE WHEN eligible=1 THEN 1 ELSE 0 END) AS eligible_samples
                FROM score_snapshots GROUP BY symbol"""
         ).fetchall()
-    return {row["symbol"]: dict(row) for row in rows}
+    result = {row["symbol"]: dict(row) for row in rows}
+    with db() as c:
+        mode_rows = c.execute(
+            """SELECT symbol, strategy_mode, COUNT(*) AS samples, MAX(score) AS peak,
+                      SUM(CASE WHEN score>=60 THEN 1 ELSE 0 END) AS near_entry,
+                      SUM(CASE WHEN score>=75 THEN 1 ELSE 0 END) AS threshold_hits,
+                      SUM(CASE WHEN eligible=1 THEN 1 ELSE 0 END) AS eligible_samples
+               FROM score_snapshots GROUP BY symbol, strategy_mode"""
+        ).fetchall()
+    for row in mode_rows:
+        result.setdefault(row["symbol"], {"samples": 0, "peak": 0, "near_entry": 0, "threshold_hits": 0, "eligible_samples": 0})
+        result[row["symbol"]].setdefault("by_mode", {})[str(row["strategy_mode"]).upper()] = {
+            key: row[key] for key in ("samples", "peak", "near_entry", "threshold_hits", "eligible_samples")
+        }
+    return result
 
 
 def opportunity_status(symbol=None):

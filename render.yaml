@@ -11,6 +11,8 @@ services:
     envVars:
       - key: DB_PATH
         value: /data/dombot.sqlite3
+      - key: RISK_PER_TRADE
+        value: "0.10"
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_ALLOWED_USER_IDS

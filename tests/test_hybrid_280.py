@@ -42,6 +42,30 @@ class Hybrid280Tests(unittest.TestCase):
                 self.assertAlmostEqual(store.balances()["SOL"], 3.0)
                 self.assertAlmostEqual(store.balances()["USD"], 799.8)
 
+    def test_zero_basis_wallet_sale_counts_as_realized_profit_net_of_fee(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "paper.sqlite3"
+            with patch.object(store, "DB", str(db_path)):
+                store.init()
+                self.assertTrue(store.sell_wallet_inventory("SOL", 5.0, 55.3120, "zero basis test"))
+                realized, unrealized = store.performance({"SOL": 55.3120, "HYPE": 63.866, "BTC": 43916.0})
+                self.assertAlmostEqual(realized, 5.0 * 55.3120 * (1 - store.FEE), places=6)
+                self.assertEqual(unrealized, 0.0)
+
+    def test_score_statistics_separate_day_and_swing_samples(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "paper.sqlite3"
+            with patch.object(store, "DB", str(db_path)):
+                store.init()
+                base = {"asset": "HYPE", "score": 80, "strategy": "TREND", "regime": "ALTA",
+                        "eligible": True, "fast": {"vol_ratio": 1.0}, "momentum": {"acceleration": 0.1}}
+                store.record_score_snapshot({**base, "strategy_mode": "DAY"}, ts="2026-12-16T10:00:00+00:00")
+                store.record_score_snapshot({**base, "strategy_mode": "SWING"}, ts="2026-12-16T10:15:00+00:00")
+                stats = store.score_statistics()["HYPE"]
+                self.assertEqual(stats["samples"], 2)
+                self.assertEqual(stats["by_mode"]["DAY"]["samples"], 1)
+                self.assertEqual(stats["by_mode"]["SWING"]["samples"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
