@@ -17,7 +17,7 @@ HEADERS = {"User-Agent": "DomBot-Intelligence/2.6.2-paper", "Content-Type": "app
 HYPERLIQUID_URL = "https://api.hyperliquid.xyz/info"
 BINANCE_DATA_URL = "https://data-api.binance.vision"
 COINBASE_DATA_URL = "https://api.exchange.coinbase.com"
-MARKET_PROVIDER = "Hyperliquid Spot + Binance Spot (validação cruzada) + Coinbase (contingência automática)"
+MARKET_PROVIDER = "Hyperliquid Spot + Binance Spot (validação cruzada) + Coinbase (contingência e diagnóstico independente de volume)"
 GRANULARITY = {"1m": 60, "3m": 180, "5m": 300, "15m": 900,
                "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400,
                "8h": 28800, "12h": 43200, "1d": 86400}
@@ -44,6 +44,8 @@ _binance_info_loaded_at = 0.0
 _market_meta_lock = Lock()
 _status_lock = Lock()
 _last_source_status = {}
+_coinbase_volume_cache = {}
+_coinbase_volume_lock = Lock()
 
 
 def _post_info(payload):
@@ -280,6 +282,80 @@ def _coinbase_candles(asset, interval, limit):
         asset, interval, pd.to_datetime(start_ts, unit="s", utc=True),
         pd.to_datetime(end_ts, unit="s", utc=True))
     return _closed_and_fresh(frame, interval).tail(limit).reset_index(drop=True), product
+
+
+def _volume_profile(frame):
+    """Volume of latest closed candle versus the mean of the prior 20 candles."""
+    x = frame.sort_values("time").drop_duplicates("time").copy()
+    x["volume"] = pd.to_numeric(x["volume"], errors="coerce")
+    baseline = x["volume"].shift(1).rolling(20, min_periods=20).mean()
+    if len(x) < 21 or pd.isna(baseline.iloc[-1]) or float(baseline.iloc[-1]) <= 0:
+        raise RuntimeError("menos de 20 candles anteriores válidos para referência de volume")
+    current = float(x.iloc[-1]["volume"])
+    average = float(baseline.iloc[-1])
+    if current < 0 or not pd.notna(current):
+        raise RuntimeError("volume atual inválido")
+    return {"current": current, "average_previous_20": average,
+            "ratio": current / average,
+            "zero_candles": int((x["volume"] == 0).sum()),
+            "candle_at": x.iloc[-1]["time"].isoformat()}
+
+
+def volume_validation(asset, interval, primary_frame):
+    """Read-only Hyperliquid-vs-Coinbase relative-volume comparison.
+
+    Ratios are calculated independently on synchronized candles. Raw venue
+    volumes are never added or compared directly. Failure is diagnostic only
+    and never relaxes or blocks an entry by itself.
+    """
+    asset = str(asset).upper()
+    if interval not in {"1m", "4h", "1d"}:
+        return {"status": "NOT_SUPPORTED", "interval": interval}
+    if primary_frame is None or primary_frame.empty:
+        return {"status": "PRIMARY_UNAVAILABLE", "interval": interval}
+    ttl = 60 if interval == "1m" else 900
+    key = (asset, interval)
+    now = time.monotonic()
+    with _coinbase_volume_lock:
+        cached = _coinbase_volume_cache.get(key)
+    if cached and now - cached["cached_at"] < ttl:
+        cb_frame, product, cached_error = cached["frame"], cached["product"], cached["error"]
+    else:
+        cb_frame, product, cached_error = None, COINBASE_PRODUCTS.get(asset), None
+        try:
+            cb_frame, product = _coinbase_candles(asset, interval, 30)
+        except Exception as exc:
+            cached_error = f"{type(exc).__name__}: {exc}"
+        with _coinbase_volume_lock:
+            _coinbase_volume_cache[key] = {"cached_at": now, "frame": cb_frame,
+                                           "product": product, "error": cached_error}
+    if cached_error or cb_frame is None:
+        return {"status": "COINBASE_UNAVAILABLE", "interval": interval,
+                "product": product, "error": cached_error or "sem candles Coinbase"}
+    left = primary_frame[["time", "volume"]].copy().tail(80)
+    right = cb_frame[["time", "volume"]].copy().tail(80)
+    common = left.merge(right, on="time", how="inner", suffixes=("_hl", "_cb")).sort_values("time")
+    if len(common) < 21:
+        return {"status": "INSUFFICIENT_COMMON_CANDLES", "interval": interval,
+                "product": product, "common_candles": len(common)}
+    hl_profile = _volume_profile(common[["time", "volume_hl"]].rename(columns={"volume_hl": "volume"}))
+    cb_profile = _volume_profile(common[["time", "volume_cb"]].rename(columns={"volume_cb": "volume"}))
+    hl_latest = pd.Timestamp(primary_frame.iloc[-1].time)
+    cb_latest = pd.Timestamp(cb_frame.iloc[-1].time)
+    common_latest = pd.Timestamp(common.iloc[-1].time)
+    aligned = hl_latest == cb_latest == common_latest
+    hl_ratio, cb_ratio = hl_profile["ratio"], cb_profile["ratio"]
+    delta_pct = (abs(hl_ratio / cb_ratio - 1.0) * 100.0
+                 if cb_ratio > 0 else None)
+    status = "MISALIGNED" if not aligned else ("DIVERGENCE" if delta_pct is not None and delta_pct > 50.0 else "AGREEMENT")
+    return {
+        "status": status, "interval": interval, "product": product,
+        "common_candles": int(len(common)), "aligned": bool(aligned),
+        "candle_at": common_latest.isoformat(),
+        "hyperliquid": hl_profile, "coinbase": cb_profile,
+        "ratio_delta_pct": delta_pct,
+        "interpretation": "diagnostic_only_no_score_or_entry_change",
+    }
 
 
 def _coinbase_audit_text(primary, secondary, asset, interval, error):

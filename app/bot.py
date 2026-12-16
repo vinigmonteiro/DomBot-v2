@@ -77,6 +77,19 @@ def _entry_state(result):
     return "🟡 EM OBSERVAÇÃO"
 
 
+def _volume_validation_line(label, audit):
+    audit = audit or {}
+    status = audit.get("status", "NOT_CHECKED")
+    hl = audit.get("hyperliquid", {}).get("ratio")
+    cb = audit.get("coinbase", {}).get("ratio")
+    if hl is None or cb is None:
+        detail = audit.get("error") or audit.get("common_candles")
+        return f"Volume HL/Coinbase {label}: {status}" + (f" ({detail})" if detail else "")
+    delta = audit.get("ratio_delta_pct")
+    delta_text = f" | diferença {delta:.1f}%" if delta is not None else ""
+    return f"Volume HL/Coinbase {label}: HL {hl:.3f}x | CB {cb:.3f}x | {status}{delta_text}"
+
+
 def portfolio(prices_snapshot=None, balances_snapshot=None):
     p = prices_snapshot if prices_snapshot is not None else prices()
     b = balances_snapshot if balances_snapshot is not None else balances()
@@ -362,6 +375,19 @@ async def oportunidades(u, c):
                   f"MACD: {'acima' if r['fast']['macd'] > r['fast']['signal'] else 'abaixo'} da linha de sinal | histograma: {'positivo' if r['momentum'].get('histogram', 0) > 0 else 'negativo'}",
                   f"Volume exigido: {'0,75x' if r['strategy'] == 'TENDÊNCIA' else ('1,20x' if r['strategy'] == 'ROMPIMENTO' else 'ponderado; reversão não usa corte fixo de elegibilidade')} | atual: {r['fast']['vol_ratio']:.4f}x",
                   f"Divergência altista RSI: {'SIM' if r['bullish_divergence'] else 'não detectada'}"]
+        swing_alt = alternatives.get("SWING", {})
+        execution_preview = swing_alt.get("execution_preview", {}) if isinstance(swing_alt, dict) else {}
+        if execution_preview:
+            lines.append(
+                f"Swing EXECUÇÃO (4h/1d): {execution_preview['score']}/100 | "
+                f"{_entry_state(execution_preview)} | estratégia {execution_preview['strategy']}"
+            )
+            if execution_preview.get("blockers"):
+                lines.append("Bloqueios da execução Swing: " + "; ".join(execution_preview["blockers"]))
+        volume_audits = swing_alt.get("volume_validation", {}) if isinstance(swing_alt, dict) else {}
+        for label, key in (("1m", "momentum_1m"), ("4h", "structure_4h"), ("1d", "confirmation_1d")):
+            if key in volume_audits:
+                lines.append(_volume_validation_line(label, volume_audits[key]))
         lifecycle = opportunity_status(asset)
         if lifecycle:
             lines.append(f"Ciclo da oportunidade: {lifecycle['status']} há {_opportunity_age(lifecycle)} | última amostra: {_format_brasilia(lifecycle['last_ts'])}")
@@ -371,7 +397,7 @@ async def oportunidades(u, c):
             lines.append("⛔ BLOQUEIOS DE ENTRADA: " + "; ".join(r.get("blockers", []) or ["condição técnica adicional não satisfeita"]))
         if r.get("pre_entry"):
             lines.append("Pré-entrada: " + "; ".join(r["pre_entry_reasons"]))
-    lines.append("\nℹ️ Score é classificação heurística, não probabilidade de lucro. Volume é ponderado por estratégia. Nenhuma ordem real é enviada.")
+    lines.append("\nℹ️ Score é classificação heurística, não probabilidade de lucro. Swing 1m é alerta; a prévia de execução usa 4h/1d. Volume Coinbase é validação independente, nunca somado ao Hyperliquid e não altera score/entrada. Nenhuma ordem real é enviada.")
     await send_report_chunks(u.message.reply_text, "\n".join(lines))
 
 
@@ -387,7 +413,7 @@ async def estrategia(u, c):
         "• Pré-entrada: identifica scores de 60 a 74 e lista as confirmações pendentes; não autoriza ordem.\n"
         "• Correlação: reduz o risco dimensionado quando uma nova posição tem alta correlação com posições abertas.\n"
         "• Monitor de oportunidades: reavalia scores a cada 60 segundos; Swing usa momentum 1m com estrutura 4h e confirmação 1d.\n"
-        "• Entradas Swing continuam exigindo confirmação estratégica em candles fechados de 4h/1d; score 1m é alerta e não autoriza sozinho uma operação.\n"
+        "• Scanner Swing 1m é alerta de momentum; o motor de execução decide em 4h com confirmação 1d. O relatório mostra os dois scores separadamente.\n"
         "• Position Trade: reavalia em 1d com confirmação semanal (1w), usando somente semanas completas.\n"
         "• Day Trade foi desativado: não gera sinais nem novas posições.\n"
         "• Seleção automática somente entre Swing Trade e Position Trade conforme score e elegibilidade.\n"
@@ -455,7 +481,24 @@ async def diagnostico(u, c):
                 lines.append("Bloqueios/pendências: score ou condições técnicas insuficientes.")
             if r.get("pre_entry"):
                 lines.append("Pré-entrada: " + "; ".join(r.get("pre_entry_reasons", [])))
-    lines.append("\nℹ️ Os dois comandos leem o mesmo lote persistido pelo scanner de 60s. O snapshot informa elegibilidade técnica; o motor de execução ainda aplica risco, saldo e validações finais.")
+            if mode == "SWING":
+                execution_preview = r.get("execution_preview", {})
+                if execution_preview:
+                    lines.append(
+                        f"Prévia do motor Swing (4h/1d): {execution_preview['score']}/100 | "
+                        f"{_entry_state(execution_preview)} | {execution_preview['strategy']}"
+                    )
+                    if execution_preview.get("blockers"):
+                        lines.append("Bloqueios da prévia 4h/1d: " + "; ".join(execution_preview["blockers"]))
+                audits = r.get("volume_validation", {})
+                for label, key in (("1m", "momentum_1m"), ("4h", "structure_4h"), ("1d", "confirmation_1d")):
+                    if key in audits:
+                        lines.append(_volume_validation_line(label, audits[key]))
+            else:
+                audits = r.get("volume_validation", {})
+                if "decision_1d" in audits:
+                    lines.append(_volume_validation_line("1d Position", audits["decision_1d"]))
+    lines.append("\nℹ️ O scanner Swing 1m é alerta de momentum. A prévia 4h/1d reproduz a avaliação técnica usada pelo ciclo de execução; o ciclo ainda aplica risco, saldo, macro e qualidade de execução. Coinbase valida volume separadamente, sem somar volumes ou alterar critérios de entrada.")
     await send_report_chunks(u.message.reply_text, "\n".join(lines))
 
 
@@ -892,7 +935,7 @@ async def risco(u,c):
     await u.message.reply_text(
         f"🛡️ PERFIL DE RISCO — MODERADO-AGRESSIVO\n🎯 Risco planejado máximo: {RISK:.1%} por operação | origem: {RISK_SOURCE} | "
         f"alocação máxima {MAX_ALLOCATION:.0%} do patrimônio por operação | até {MAX_POS} posições | "
-        f"RR mínimo {RR:.1f}:1 | spot sem alavancagem; PAPER somente Swing Trade (4h/1d) + Position Trade (1d/1w). Day Trade desativado.\n"
+        f"RR mínimo {RR:.1f}:1 | spot sem alavancagem; PAPER somente Swing (decisão 4h/confirmação 1d; alerta 1m) + Position (1d/1w). Day Trade desativado.\n"
         f"\n📌 Posições abertas: {len(positions)}.\n📉 Risco agregado estimado até os stops: US$ {aggregate_stop_risk:,.2f} ({aggregate_pct:.2f}% do patrimônio). Teto agregado para novas entradas: {MAX_AGGREGATE_RISK:.1%}. Esse teto pode limitar o risco efetivo de uma operação abaixo do risco planejado.\n"
         f"💵 Carteira inicial PAPER 2.11.0: US$ 500 + 19,08 HYPE (custo médio US$ 37,89); SOL e BTC iniciam zerados.\n🔓 SOL, HYPE e BTC podem ser comprados e vendidos pela estratégia."
     )

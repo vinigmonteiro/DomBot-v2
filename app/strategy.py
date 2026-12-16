@@ -150,10 +150,10 @@ def select_strategy_candidate(candidates):
 
 
 def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
-    """Evaluate a long-only horizon; 2.10.3 operates Swing (4h/1d) and Position (1d/1w)."""
+    """Evaluate a long-only horizon; 2.11.6 evaluates Swing and Position PAPER horizons."""
     mode = str(mode or "SWING").upper()
     if mode not in {"SWING", "POSITION"}:
-        raise ValueError(f"Modo indisponível na versão 2.10.3: {mode}. Use SWING ou POSITION.")
+        raise ValueError(f"Modo indisponível na versão 2.11.6: {mode}. Use SWING ou POSITION.")
     fast = indicators(frame_15m)
     slow = indicators(frame_1h)
     four = indicators(frame_4h if frame_4h is not None else resample_4h(frame_1h))
@@ -232,7 +232,25 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
 
     parts = {'TENDÊNCIA': trend_parts, 'ROMPIMENTO': breakout_parts, 'REVERSÃO': reversal_parts}
     scores = {name: _clamp(sum(values.values())) for name, values in parts.items()}
-    strategy, score = max(scores.items(), key=lambda item: item[1])
+
+    # Evaluate each strategy's hard conditions independently. A high score in
+    # one setup must not hide another setup that is both valid and above 75.
+    common_confirmation_ok = not bearish_1h and not bearish_4h
+    strategy_checks = {
+        'TENDÊNCIA': fast['vol_ratio'] >= 0.75 and common_confirmation_ok,
+        'ROMPIMENTO': breakout and fast['vol_ratio'] >= 1.2 and trend_1h and not bearish_4h,
+        'REVERSÃO': (fast['rsi'] <= 45 and recovery and
+                     (rsi_rising or momentum_improving) and common_confirmation_ok),
+    }
+    strategy_eligibility = {
+        name: bool(scores[name] >= 75 and strategy_checks[name] and atr > 0 and fast['rsi'] < 75)
+        for name in scores
+    }
+    # Prefer an actually eligible setup over a higher-scoring but blocked one.
+    # If none is eligible, retain the highest-scoring strategy for diagnostics.
+    strategy = max(scores, key=lambda name: (strategy_eligibility[name], scores[name]))
+    score = scores[strategy]
+    strategy_ok = strategy_checks[strategy]
     regime = 'ALTA' if trend_1h and trend_4h else ('BAIXA' if bearish_1h and bearish_4h else ('LATERAL' if range_regime else 'TRANSIÇÃO'))
     if high_vol:
         regime += ' / VOLATILIDADE ELEVADA'
@@ -260,15 +278,7 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
     if score < 75:
         blockers.append(f'score abaixo do mínimo por {75 - int(round(score))} pontos')
 
-    strategy_ok = True
-    if strategy == 'TENDÊNCIA':
-        strategy_ok = fast['vol_ratio'] >= 0.75 and not bearish_1h and not bearish_4h
-    elif strategy == 'ROMPIMENTO':
-        strategy_ok = breakout and fast['vol_ratio'] >= 1.2 and trend_1h and not bearish_4h
-    else:
-        strategy_ok = fast['rsi'] <= 45 and recovery and (rsi_rising or momentum_improving) and not bearish_1h and not bearish_4h
-
-    eligible = score >= 75 and strategy_ok and atr > 0 and fast['rsi'] < 75
+    eligible = strategy_eligibility[strategy]
     pre_entry = 60 <= score < 75 and atr > 0 and fast['rsi'] < 75
     pre_entry_reasons = []
     if pre_entry:
@@ -298,7 +308,7 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
         'asset': asset, 'fast': fast, 'slow': slow, 'four': four,
         'candle_time': str(frame_15m.iloc[-1].time) if 'time' in frame_15m.columns else None,
         'regime': regime, 'strategy': strategy, 'score': int(round(score)),
-        'scores': scores, 'score_parts': parts, 'eligible': eligible,
+        'scores': scores, 'score_parts': parts, 'strategy_eligibility': strategy_eligibility, 'eligible': eligible,
         'reasons': list(dict.fromkeys(reasons)), 'blockers': blockers,
         'breakout': breakout, 'atr_pct': atr_pct,
         'score_gap': max(0, 75 - int(round(score))),

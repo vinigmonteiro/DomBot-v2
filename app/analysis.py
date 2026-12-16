@@ -27,7 +27,9 @@ def indicators(data):
     prev = c.shift()
     tr = pd.concat([x.high - x.low, (x.high - prev).abs(), (x.low - prev).abs()], axis=1).max(axis=1)
     x["atr"] = tr.rolling(14, min_periods=14).mean()
-    avg_volume = x.volume.rolling(20, min_periods=20).mean()
+    # Compare the current closed candle with the 20 PREVIOUS closed candles.
+    # Including the current candle in its own baseline dampens volume spikes.
+    avg_volume = x.volume.shift(1).rolling(20, min_periods=20).mean()
     x["vol_ratio"] = x.volume.div(avg_volume.where(avg_volume > 0))
     last = x.iloc[-1]
     result = {k: float(last[k]) for k in INDICATOR_COLUMNS}
