@@ -1,4 +1,13 @@
-# DomBot Intelligence 2.12.2 — Backtest Parity / Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.12.3 — Backtest Accounting Audit / Swing & Position / PAPER ONLY
+
+
+## Correções de auditoria do backtest (2.12.3)
+- Normaliza todos os candles em ordem cronológica antes de determinar o preço inicial do inventário e o mark-to-market; não depende da ordem retornada pelo provedor.
+- Exibe quantidade, preço e timestamp do primeiro candle usado para valorar o inventário inicial, separando esse valor do custo médio histórico (HYPE: US$ 37,89; custo total US$ 722,9412).
+- Trades `FIM_DA_AMOSTRA` permanecem abertos e deixam de entrar em taxa de acerto, Profit Factor, P&L realizado e métricas de trades encerrados.
+- Parciais de 35% são creditadas no instante da parcial; apenas a quantidade remanescente fica aberta e marcada a mercado.
+- O relatório reconcilia a variação patrimonial com P&L realizado, P&L não realizado e variação a mercado do inventário inicial; informa eventual resíduo.
+- Nenhum parâmetro de entrada, stop, parcial, trailing, risco, alocação ou universo de ativos foi alterado.
 
 ## Escopo operacional
 - **Swing Trade:** decisão em candles fechados de 4h, com confirmação diária (1d).

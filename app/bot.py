@@ -757,13 +757,19 @@ async def backtest(u, c):
             for mode, label in (("SWING", "SWING TRADE"), ("POSITION", "POSITION TRADE")):
                 stats = modes[mode]
                 lines.append(f"📌 {label}")
-                if not stats["trades"]:
+                if not stats["trades"] and not stats.get("open_trades", 0):
                     lines.append("   Sem operações no período.")
                 else:
                     lines.append(
-                        f"   Operações: {stats['trades']} | acerto: {stats['win_rate_pct']:.1f}% | "
+                        f"   Operações encerradas: {stats['trades']} | acerto: {stats['win_rate_pct']:.1f}% | "
                         f"PF: {pf_text(stats['profit_factor'])}"
                     )
+                    if stats.get("open_trades", 0):
+                        lines.append(
+                            f"   Posições abertas ao fim da amostra: {stats['open_trades']} | "
+                            f"P&L não realizado/un.: ${stats.get('open_unrealized_pnl_per_unit', 0.0):.4f} "
+                            "(excluídas das métricas de trades encerrados)"
+                        )
                     lines.append(
                         f"   P&L/unidade: ${stats['net_pnl_per_unit']:.4f} | "
                         f"DD máx./unidade: ${stats['max_drawdown_per_unit']:.4f}"
@@ -841,16 +847,29 @@ async def backtest(u, c):
             "━━━━━━━━━━━━━━━━━━━━",
             "4. SIMULAÇÃO DE CARTEIRA COMPARTILHADA",
             "━━━━━━━━━━━━━━━━━━━━",
-            f"Patrimônio inicial estimado: ${portfolio_stats.get('starting_equity', 0.0):,.2f}",
-            f"Patrimônio final estimado: ${portfolio_stats.get('ending_equity', 0.0):,.2f}",
-            f"P&L realizado simulado: ${portfolio_stats.get('realized_pnl', 0.0):,.2f} | "
-            f"variação patrimonial: {portfolio_stats.get('return_pct', 0.0):+.2f}%",
+            f"Patrimônio inicial a mercado: ${portfolio_stats.get('starting_equity', 0.0):,.2f}",
+            f"Patrimônio final a mercado: ${portfolio_stats.get('ending_equity', 0.0):,.2f}",
+            f"P&L realizado das operações: ${portfolio_stats.get('realized_pnl', 0.0):,.2f} | "
+            f"P&L não realizado das posições: ${portfolio_stats.get('unrealized_pnl', 0.0):,.2f}",
+            f"Variação a mercado do inventário inicial: ${portfolio_stats.get('inventory_market_change', 0.0):,.2f}",
+            f"Variação patrimonial total: {portfolio_stats.get('return_pct', 0.0):+.2f}% | "
+            f"resíduo de reconciliação: ${portfolio_stats.get('reconciliation_residual', 0.0):,.6f}",
+            "Inventário inicial (quantidade × primeiro candle cronológico): " + "; ".join(
+                f"{asset}: {item.get('quantity', 0):g} × ${item.get('price', 0):,.4f} "
+                f"= ${item.get('market_value', 0):,.2f} ({item.get('time') or 'sem timestamp'})"
+                for asset, item in portfolio_stats.get('initial_inventory_marks', {}).items()
+                if item.get('quantity', 0)
+            ),
+            "Custo histórico conhecido do HYPE inicial: " + (
+                f"${portfolio_stats.get('initial_inventory_cost_basis', {}).get('HYPE'):,.4f}"
+                if portfolio_stats.get('initial_inventory_cost_basis', {}).get('HYPE') is not None else "N/D"
+            ),
+            f"Patrimônio inicial pelo custo histórico conhecido: ${portfolio_stats.get('initial_cash', 0.0) + sum(v for v in portfolio_stats.get('initial_inventory_cost_basis', {}).values() if v is not None):,.2f}",
             f"Operações aceitas: {portfolio_stats.get('accepted_trades', 0)} | "
             f"rejeitadas por caixa/limites: {portfolio_stats.get('rejected_trades', 0)} | "
             f"abertas no fim: {portfolio_stats.get('open_at_end', 0)}",
             f"⚙️ Parâmetros replay: risco {portfolio_stats.get('risk_fraction', 0):.1%} | alocação {portfolio_stats.get('allocation_fraction', 0):.1%} | posições máx. {portfolio_stats.get('max_positions', 0)} | limite agregado {portfolio_stats.get('aggregate_risk_limit', 'N/D')}",
             f"🌐 Macro histórico: {portfolio_stats.get('macro_replay', 'N/D')}.",
-            f"P&L não realizado estimado das posições abertas: ${portfolio_stats.get('unrealized_pnl', 0.0):,.2f}",
             "⚠️ " + portfolio_stats.get("assumptions", "Premissas indisponíveis."),
             "",
             "━━━━━━━━━━━━━━━━━━━━",
