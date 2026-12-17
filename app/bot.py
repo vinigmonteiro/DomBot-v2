@@ -3,7 +3,6 @@ from telegram.ext import Application,CommandHandler,ContextTypes
 from datetime import time, datetime, timedelta
 import logging
 import json
-import asyncio
 import threading
 from zoneinfo import ZoneInfo
 from .config import TOKEN,ALLOWED,DAILY_HOUR,RISK,MAX_POS,RR,MAX_ALLOCATION
@@ -16,7 +15,6 @@ from .version import APP_VERSION, BUILD_COMMIT, PROCESS_ID
 
 logger = logging.getLogger(__name__)
 _ENGINE_MONITOR_LOCK = threading.Lock()
-_POSITION_MANAGEMENT_LOCK = asyncio.Lock()
 ENGINE_CYCLE_INTERVAL_SECONDS = 900
 PRICE_SNAPSHOT_MAX_AGE_SECONDS = 180
 
@@ -539,7 +537,7 @@ async def macro(u, c):
     from .store import record_macro_events, put
     try:
         previous_snapshot = last_snapshot()
-        data = await asyncio.to_thread(collect, force=False)
+        data = collect(force=False)
         reused_snapshot = previous_snapshot is data
         record_macro_events(data.get("items", []))
         # Mantém o resumo persistido nas chaves já existentes, sem alterar o esquema do banco.
@@ -610,7 +608,7 @@ async def noticias(u, c):
 async def desempenho(u, c):
     if not await guard(u): return
     try:
-        p = await asyncio.to_thread(prices)
+        p = prices()
         realized, unrealized = performance(p)
         rows = history(500)
         sells = [r for r in rows if str(r["side"]).upper() == "SELL"]
@@ -674,7 +672,7 @@ async def evolucao(u, c):
 
 async def correlacao(u, c):
     if not await guard(u): return
-    frames, errors = await asyncio.to_thread(market_snapshot, interval="15m", limit=100)
+    frames, errors = market_snapshot(interval="15m", limit=100)
     if errors or len(frames) != 3:
         await u.message.reply_text("Correlação indisponível: " + "; ".join(f"{a}: {e}" for a,e in errors.items())); return
     import pandas as pd
@@ -938,13 +936,9 @@ async def start(u,c):
     put("chat_id",u.effective_chat.id)
     await u.message.reply_text("🤖 DOMBOT INTELLIGENCE\n🧪 Modo PAPER ativo — nenhuma ordem real é enviada.\nDigite /status para consultar a carteira ou /relatorio para receber o relatório completo.")
 async def status(u,c):
-    if not await guard(u): return
-    p = await asyncio.to_thread(prices)
-    await u.message.reply_text(("⏸️ DOMBOT PAUSADO\n" if paused() else "🟢 DOMBOT ATIVO\n") + "\n" + portfolio(prices_snapshot=p))
+    if await guard(u): await u.message.reply_text(("⏸️ DOMBOT PAUSADO\n" if paused() else "🟢 DOMBOT ATIVO\n")+"\n"+portfolio())
 async def carteira(u,c):
-    if not await guard(u): return
-    p = await asyncio.to_thread(prices)
-    await u.message.reply_text("💼 CARTEIRA — DOMBOT\n" + portfolio(prices_snapshot=p))
+    if await guard(u): await u.message.reply_text("💼 CARTEIRA — DOMBOT\n"+portfolio())
 async def mercado(u,c):
     if not await guard(u): return
     import json
@@ -955,7 +949,7 @@ async def mercado(u,c):
     for asset in ("SOL", "HYPE", "BTC"):
         try:
             data = json.loads(get(f"minute_market_{asset}", "{}"))
-            if data.get("status") not in {"OK", "OK_WITH_FALLBACK", "OK_WITH_THREE_SOURCE_CONSENSUS"} or not data.get("price"):
+            if data.get("status") not in {"OK", "OK_WITH_FALLBACK"} or not data.get("price"):
                 lines.append(f"🔴 {asset}: leitura indisponível — {data.get('error', 'aguardando próxima consulta')}.")
                 continue
             stamp = datetime.fromisoformat(str(data.get("read_at", "")).replace("Z", "+00:00"))
@@ -985,7 +979,7 @@ async def operacoes(u,c):
     rows=history(); await u.message.reply_text("🧾 HISTÓRICO DE OPERAÇÕES\n\n"+"\n\n".join(f"{'🟢' if r['side']=='BUY' else '🔴'} #{r['id']} {r['side']} {r['qty']:.5f} {r['symbol']} @ US$ {r['price']:.4f} [{r['status']}]\n🧠 Racional: {r['rationale']}" for r in rows) if rows else "🧾 HISTÓRICO DE OPERAÇÕES\nℹ️ Nenhuma operação registrada.")
 async def resultado(u,c):
     if not await guard(u): return
-    p = await asyncio.to_thread(prices)
+    p = prices()
     realized, unrealized = performance(p)
     await u.message.reply_text(
         "📊 RESULTADO DO DOMBOT\n" + portfolio(prices_snapshot=p) + f"\n{'🟢' if realized >= 0 else '🔴'} P&L realizado: US$ {realized:,.2f}"
@@ -996,7 +990,7 @@ async def risco(u,c):
     if not await guard(u): return
     from .config import RISK, RISK_SOURCE, MAX_POS, RR, MAX_ALLOCATION
     positions = open_positions()
-    marks = await asyncio.to_thread(prices)
+    marks = prices()
     total_equity = equity(marks)
     aggregate_stop_risk = 0.0
     for pos in positions:
@@ -1045,9 +1039,7 @@ async def _monitor_locked(c):
         chat = get("chat_id")
         before_stats = score_statistics()
         before_samples = sum(int(item.get("samples") or 0) for item in before_stats.values())
-        # Serialize strategic position management with the 1m stop/partial monitor.
-        async with _POSITION_MANAGEMENT_LOCK:
-            msgs = await asyncio.to_thread(cycle)
+        msgs = cycle()
         after_stats = score_statistics()
         after_samples = sum(int(item.get("samples") or 0) for item in after_stats.values())
         snapshots_added = max(0, after_samples - before_samples)
@@ -1099,20 +1091,13 @@ async def saude(u, c):
     """Diagnóstico operacional, incluindo execução do motor e snapshots."""
     if not await guard(u):
         return
-    status_message = await u.message.reply_text("🩺 Consultando saúde operacional do DomBot. As consultas de mercado estão sendo executadas sem bloquear o Telegram...")
-    four_result, daily_result = await asyncio.gather(
-        asyncio.to_thread(market_snapshot, interval="4h", limit=250),
-        asyncio.to_thread(market_snapshot, interval="1d", limit=600),
-    )
-    four_hour, four_errors = four_result
-    daily, daily_errors = daily_result
+    four_hour, four_errors = market_snapshot(interval="4h", limit=250)
+    daily, daily_errors = market_snapshot(interval="1d", limit=600)
     from .strategy import resample_1w
     lines = ["🩺 SAÚDE OPERACIONAL — DOMBOT", f"🧩 Versão: {APP_VERSION} | build: {BUILD_COMMIT[:12] if BUILD_COMMIT != 'unknown' else 'não informado'} | processo: {PROCESS_ID}", "🧪 Ambiente: PAPER | Swing + Position | Day Trade desativado", f"📡 Fontes paralelas: {MARKET_PROVIDER}"]
     try:
-        hl_pairs, bn_pairs = await asyncio.gather(
-            asyncio.to_thread(spot_market_map),
-            asyncio.to_thread(binance_market_map),
-        )
+        hl_pairs = spot_market_map()
+        bn_pairs = binance_market_map()
         lines.append("🔎 Hyperliquid: " + " | ".join(f"{a}: {hl_pairs[a]}" for a in ("SOL", "HYPE", "BTC")))
         lines.append("🔎 Binance: " + " | ".join(f"{a}: {bn_pairs[a]}" for a in ("SOL", "HYPE", "BTC")))
         lines.append("🔎 Coinbase (contingência automática): " + " | ".join(
@@ -1144,16 +1129,11 @@ async def saude(u, c):
         checks = []
         for interval in ("1m", "4h", "1d"):
             item = health.get(f"{asset}_{interval}", {})
-            if item.get("status") in {"OK", "OK_WITH_FALLBACK", "OK_WITH_THREE_SOURCE_CONSENSUS"}:
+            if item.get("status") in {"OK", "OK_WITH_FALLBACK"}:
                 source_label = (f" | contingência: {item.get('analysis_source')} + {item.get('validation_source')} "
                                 f"(falha em {item.get('failed_source')}: {item.get('failed_source_error', 'erro não detalhado')})"
                                 if item.get("status") == "OK_WITH_FALLBACK" else "")
                 detail = f"{interval}: máx. {item.get('max_divergence_pct', 0):.3f}% | último {item.get('latest_divergence_pct', 0):.3f}%{source_label}"
-                consensus_repairs = item.get("consensus_repairs", [])
-                if consensus_repairs:
-                    repair = consensus_repairs[0]
-                    detail += (f" | ⚠️ consenso: {len(consensus_repairs)} candle(s) ajustado(s); "
-                               f"fonte discrepante {repair['outlier_source']} em {_format_brasilia(repair['time'])}")
                 quarantined = item.get("quarantined_candles", [])
                 if quarantined:
                     anomaly = quarantined[0]
@@ -1164,7 +1144,7 @@ async def saude(u, c):
                 checks.append(f"{interval}: FALHA ({item.get('error', 'sem detalhe')})")
         if checks:
             lines.append(f"🔁 {asset} validação cruzada: " + " | ".join(checks))
-    lines.append("ℹ️ Hyperliquid e Binance são as fontes operacionais primárias. Em divergência OHLC, Coinbase é consultada para consenso por candle: somente um par de fontes concordando dentro de 1,00% permite corrigir OHLC da fonte discrepante. Sem consenso inequívoco, janela idêntica ou dados completos, a análise é bloqueada. Volume nunca é combinado entre venues.")
+    lines.append("ℹ️ Hyperliquid é a fonte primária e Binance valida a série operacional. Se uma delas falhar na consulta, Coinbase é acionada automaticamente; a fonte remanescente e Coinbase precisam concordar dentro de 1,00%. Se ambas as fontes principais falharem, a análise é bloqueada. Toda contingência fica registrada por ativo e intervalo.")
     try:
         from .macro import last_snapshot
         macro_snapshot = last_snapshot()
@@ -1255,12 +1235,7 @@ async def saude(u, c):
         f"📨 Chat Telegram registrado: {'sim' if get('chat_id') else 'não'} | {'notificações habilitadas' if get('chat_id') else 'ciclo continua rodando; notificações desabilitadas'}",
         "ℹ️ O motor PAPER executa independentemente do registro do chat. O chat é necessário apenas para receber notificações e relatórios agendados."
     ]
-    report = "\n".join(lines)
-    # Telegram messages are limited; split safely while preserving the initial acknowledgement.
-    chunks = [report[i:i + 3900] for i in range(0, len(report), 3900)] or [report]
-    await status_message.edit_text(chunks[0])
-    for chunk in chunks[1:]:
-        await u.message.reply_text(chunk)
+    await u.message.reply_text("\n".join(lines))
 
 
 async def diagnostico_motor(u, c):
@@ -1318,7 +1293,7 @@ async def relatorio(u, c):
     if not await guard(u):
         return
     try:
-        report = await asyncio.to_thread(build_report, "RELATÓRIO COMPLETO SOLICITADO")
+        report = build_report("RELATÓRIO COMPLETO SOLICITADO")
         chunks = _split_telegram(report)
         for index, chunk in enumerate(chunks):
             if index == 0:
@@ -1332,10 +1307,9 @@ async def relatorio(u, c):
 
 
 async def minute_market_monitor(c):
-    """Refresh 1m quotes and serialize stop/partial management with strategy cycles."""
+    """Refresh 1m validated quotes and monitor open PAPER stops/targets."""
     try:
-        async with _POSITION_MANAGEMENT_LOCK:
-            notes = await asyncio.to_thread(minute_monitor, run_opportunities=True)
+        notes = minute_monitor(run_opportunities=True)
         events = [note for note in notes if note.startswith(("FECHAMENTO PAPER", "REALIZAÇÃO PARCIAL PAPER"))]
         if events:
             from .store import get
@@ -1356,8 +1330,7 @@ async def hourly(c):
         logger.warning("Relatório horário não enviado: chat_id ainda não foi registrado. Envie /start no Telegram.")
         return
     try:
-        report = await asyncio.to_thread(build_report, "RELATÓRIO HORÁRIO")
-        chunks = _split_telegram(report)
+        chunks = _split_telegram(build_report("RELATÓRIO HORÁRIO"))
         for chunk in chunks:
             await c.bot.send_message(int(chat), chunk)
         logger.info("Relatório horário enviado com sucesso em %s partes para chat_id=%s.", len(chunks), chat)
@@ -1374,8 +1347,7 @@ async def daily(c):
         logger.warning("Fechamento diário não enviado: chat_id não registrado.")
         return
     try:
-        report = await asyncio.to_thread(build_report, "FECHAMENTO DIÁRIO COMPLETO")
-        chunks = _split_telegram(report)
+        chunks = _split_telegram(build_report("FECHAMENTO DIÁRIO COMPLETO"))
         for chunk in chunks:
             await c.bot.send_message(int(chat), chunk)
         logger.info("Fechamento diário enviado em %s partes para chat_id=%s.", len(chunks), chat)

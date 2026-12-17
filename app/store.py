@@ -1,6 +1,5 @@
 import sqlite3
 import json
-import math
 from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
@@ -221,11 +220,10 @@ def open_position(symbol, qty, price, stop, target, rationale, strategy_mode="SW
 
 def close_position(position_id, qty, price, rationale):
     """Close all or part of one bot-owned position, never touching base holdings."""
-    if not math.isfinite(float(qty)) or not math.isfinite(float(price)) or qty <= 0 or price <= 0:
+    if qty <= 0 or price <= 0:
         return False
     now = datetime.now(timezone.utc).isoformat()
     with db() as c:
-        c.execute("BEGIN IMMEDIATE")
         pos = c.execute(
             "SELECT * FROM positions WHERE id=? AND status='OPEN'", (position_id,)
         ).fetchone()
@@ -249,14 +247,10 @@ def close_position(position_id, qty, price, rationale):
         new_fee_remaining = max(0.0, fee_remaining - allocated_entry_fee)
         new_status = "CLOSED" if remaining <= 1e-10 else "OPEN"
         realized_delta = qty * (price - float(pos["entry_price"])) - allocated_entry_fee - fee
-        claimed = c.execute(
-            "UPDATE positions SET qty=?,entry_fee_remaining=?,status=?,realized_pnl=realized_pnl+? "
-            "WHERE id=? AND status='OPEN' AND ABS(qty-?)<1e-9",
-            (0.0 if new_status == "CLOSED" else remaining, new_fee_remaining, new_status,
-             realized_delta, position_id, float(pos["qty"])),
+        c.execute(
+            "UPDATE positions SET qty=?,entry_fee_remaining=?,status=?,realized_pnl=realized_pnl+? WHERE id=?",
+            (0.0 if new_status == "CLOSED" else remaining, new_fee_remaining, new_status, realized_delta, position_id),
         )
-        if claimed.rowcount != 1:
-            raise RuntimeError(f"Posição {position_id} mudou durante o fechamento; transação cancelada.")
         c.execute(
             "INSERT INTO trades(ts,symbol,side,qty,price,fee,stop,target,rationale,status,position_id) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -273,12 +267,10 @@ def close_position(position_id, qty, price, rationale):
 def sell_wallet_inventory(symbol, qty, price, rationale):
     """Sell unreserved PAPER wallet inventory; never consumes quantity reserved by open positions."""
     symbol = str(symbol).upper()
-    if (symbol not in ("SOL", "HYPE", "BTC") or not math.isfinite(float(qty))
-            or not math.isfinite(float(price)) or qty <= 0 or price <= 0):
+    if symbol not in ("SOL", "HYPE", "BTC") or qty <= 0 or price <= 0:
         return False
     now = datetime.now(timezone.utc).isoformat()
     with db() as c:
-        c.execute("BEGIN IMMEDIATE")
         bal = c.execute("SELECT v FROM state WHERE k=?", ("bal_" + symbol,)).fetchone()
         cash = c.execute("SELECT v FROM state WHERE k='bal_USD'").fetchone()
         reserved = c.execute("SELECT COALESCE(SUM(qty),0) AS q FROM positions WHERE symbol=? AND status='OPEN'", (symbol,)).fetchone()["q"]
@@ -396,25 +388,17 @@ def strategy_performance(prices):
 
 
 def update_position_management(position_id, stop=None, partial_taken=None, last_managed_candle_at=None):
-    """Persist monotonic stop/partial/checkpoint updates under a write lock."""
+    """Persist monotonic stop updates, partial state and candle-processing checkpoint."""
     with db() as c:
-        c.execute("BEGIN IMMEDIATE")
         row = c.execute("SELECT stop, partial_taken, last_managed_candle_at FROM positions WHERE id=? AND status='OPEN'", (position_id,)).fetchone()
         if not row:
             return False
         new_stop = max(float(row["stop"]), float(stop)) if stop is not None else float(row["stop"])
-        new_partial = max(int(row["partial_taken"]), int(partial_taken)) if partial_taken is not None else int(row["partial_taken"])
-        old_checkpoint = str(row["last_managed_candle_at"] or "")
-        requested_checkpoint = str(last_managed_candle_at or "")
-        # Candle timestamps are stored as normalized ISO-8601 UTC strings; lexical
-        # ordering therefore prevents an older concurrent monitor from rewinding it.
-        checkpoint = max(old_checkpoint, requested_checkpoint)
-        updated = c.execute(
-            "UPDATE positions SET stop=?, partial_taken=?, last_managed_candle_at=? "
-            "WHERE id=? AND status='OPEN'",
-            (new_stop, new_partial, checkpoint, position_id),
-        )
-        return updated.rowcount == 1
+        new_partial = int(partial_taken) if partial_taken is not None else int(row["partial_taken"])
+        checkpoint = last_managed_candle_at if last_managed_candle_at is not None else row["last_managed_candle_at"]
+        c.execute("UPDATE positions SET stop=?, partial_taken=?, last_managed_candle_at=? WHERE id=?",
+                  (new_stop, new_partial, checkpoint or "", position_id))
+        return True
 
 
 def record_score_snapshot(result, ts=None, update_lifecycle=True):
