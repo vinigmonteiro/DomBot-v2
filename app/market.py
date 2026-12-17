@@ -1,8 +1,9 @@
-"""Read-only market adapter with three-source failover.
+"""Read-only market adapter with equal-weight, three-venue consensus.
 
-Hyperliquid is primary and Binance cross-checks it. If either query fails,
-Coinbase is fetched as a contingency source and the two surviving venues must
-agree before analysis can continue. A lone source never authorizes signals.
+Hyperliquid, Binance and Coinbase are queried concurrently. All three must
+return synchronized, valid candles and agree within tolerance; no venue is
+primary, fallback or independently authoritative. A missing source blocks
+market analysis and new PAPER entries.
 """
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -20,7 +21,7 @@ HEADERS = {"User-Agent": f"DomBot-Intelligence/{APP_VERSION}-paper", "Content-Ty
 HYPERLIQUID_URL = "https://api.hyperliquid.xyz/info"
 BINANCE_DATA_URL = "https://data-api.binance.vision"
 COINBASE_DATA_URL = "https://api.exchange.coinbase.com"
-MARKET_PROVIDER = "Hyperliquid Spot + Binance Spot (validação cruzada) + Coinbase (contingência e diagnóstico independente de volume)"
+MARKET_PROVIDER = "Hyperliquid Spot + Binance Spot + Coinbase Spot (coleta paralela, consenso com pesos iguais de 1/3)"
 GRANULARITY = {"1m": 60, "3m": 180, "5m": 300, "15m": 900,
                "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400,
                "8h": 28800, "12h": 43200, "1d": 86400}
@@ -34,7 +35,21 @@ BINANCE_SYMBOLS = {"SOL": "SOLUSDT", "HYPE": "HYPEUSDT", "BTC": "BTCUSDT"}
 COINBASE_PRODUCTS = {"SOL": "SOL-USD", "HYPE": "HYPE-USD", "BTC": "BTC-USD"}
 SPOT_META_TTL_SECONDS = 6 * 60 * 60
 BINANCE_INFO_TTL_SECONDS = 6 * 60 * 60
-MAX_CROSS_SOURCE_DIVERGENCE_PCT = 1.0
+MAX_CROSS_SOURCE_DIVERGENCE_PCT = max(0.05, min(5.0, float(os.getenv("MAX_CROSS_SOURCE_DIVERGENCE_PCT", "1.0"))))
+
+
+def _cross_source_divergence_limit(asset, interval):
+    """Per-asset/timeframe override, with a conservative shared default.
+
+    Empirical calibration can be introduced from PAPER telemetry without changing
+    strategy weights. Example env key: MAX_CROSS_SOURCE_DIVERGENCE_PCT_SOL_4H.
+    """
+    key = f"MAX_CROSS_SOURCE_DIVERGENCE_PCT_{str(asset).upper()}_{str(interval).upper()}"
+    raw = os.getenv(key, str(MAX_CROSS_SOURCE_DIVERGENCE_PCT))
+    try:
+        return max(0.05, min(5.0, float(raw)))
+    except (TypeError, ValueError):
+        return MAX_CROSS_SOURCE_DIVERGENCE_PCT
 MIN_COMMON_CANDLES = 3
 ISOLATED_OUTLIER_NEIGHBOR_TOLERANCE_PCT = 1.0
 MAX_EXECUTION_SPREAD_BPS = max(5.0, min(100.0, float(os.getenv("MAX_EXECUTION_SPREAD_BPS", "30"))))
@@ -44,9 +59,12 @@ _spot_market_cache = {}
 _spot_meta_loaded_at = 0.0
 _binance_market_cache = {}
 _binance_info_loaded_at = 0.0
-_market_meta_lock = Lock()
+_spot_meta_lock = Lock()
+_binance_meta_lock = Lock()
 _status_lock = Lock()
 _last_source_status = {}
+_last_source_frames = {}
+_last_source_frames_lock = Lock()
 _coinbase_volume_cache = {}
 _coinbase_volume_lock = Lock()
 _binance_volume_cache = {}
@@ -109,7 +127,7 @@ def _load_spot_markets(force=False):
     now = time.monotonic()
     if not force and _spot_market_cache and now - _spot_meta_loaded_at < SPOT_META_TTL_SECONDS:
         return dict(_spot_market_cache)
-    with _market_meta_lock:
+    with _spot_meta_lock:
         now = time.monotonic()
         if not force and _spot_market_cache and now - _spot_meta_loaded_at < SPOT_META_TTL_SECONDS:
             return dict(_spot_market_cache)
@@ -156,7 +174,7 @@ def _load_binance_markets(force=False):
     now = time.monotonic()
     if not force and _binance_market_cache and now - _binance_info_loaded_at < BINANCE_INFO_TTL_SECONDS:
         return dict(_binance_market_cache)
-    with _market_meta_lock:
+    with _binance_meta_lock:
         now = time.monotonic()
         if not force and _binance_market_cache and now - _binance_info_loaded_at < BINANCE_INFO_TTL_SECONDS:
             return dict(_binance_market_cache)
@@ -321,7 +339,7 @@ def _coinbase_candles_window(asset, interval, start, end):
 
 
 def _coinbase_candles(asset, interval, limit):
-    """Fetch fresh, closed Coinbase candles for contingency validation."""
+    """Fetch fresh, closed Coinbase candles as an equal-authority market source."""
     step = GRANULARITY[interval]
     now_ts = int(datetime.now(timezone.utc).timestamp())
     end_ts = (now_ts // step) * step
@@ -333,115 +351,140 @@ def _coinbase_candles(asset, interval, limit):
 
 
 def _volume_profile(frame):
-    """Volume of latest closed candle versus the mean of the prior 20 candles."""
-    x = frame.sort_values("time").drop_duplicates("time").copy()
+    """Describe one venue's latest closed candle against its own prior 20.
+
+    Raw base volume and quote-notional estimates are venue-local fields; they
+    must never be added across venues. Relative activity is calculated only
+    after the caller has verified a complete, identical timestamp window.
+    """
+    x = frame.sort_values("time").copy()
+    if x["time"].duplicated().any():
+        raise RuntimeError("timestamps duplicados na série de volume")
     x["volume"] = pd.to_numeric(x["volume"], errors="coerce")
-    baseline = x["volume"].shift(1).rolling(20, min_periods=20).mean()
-    if len(x) < 21 or pd.isna(baseline.iloc[-1]) or float(baseline.iloc[-1]) <= 0:
+    values = x["volume"]
+    if len(x) < 21 or values.tail(21).isna().any():
         raise RuntimeError("menos de 20 candles anteriores válidos para referência de volume")
-    current = float(x.iloc[-1]["volume"])
+    if (values.tail(21) < 0).any():
+        raise RuntimeError("volume negativo na série")
+    baseline = values.shift(1).rolling(20, min_periods=20).mean()
+    if pd.isna(baseline.iloc[-1]) or float(baseline.iloc[-1]) <= 0:
+        raise RuntimeError("média dos 20 candles anteriores inválida ou igual a zero")
+    current = float(values.iloc[-1])
     average = float(baseline.iloc[-1])
-    if current < 0 or not pd.notna(current):
-        raise RuntimeError("volume atual inválido")
-    return {"current": current, "average_previous_20": average,
-            "ratio": current / average,
-            "zero_candles": int((x["volume"] == 0).sum()),
-            "candle_at": x.iloc[-1]["time"].isoformat()}
+    result = {"current": current, "average_previous_20": average,
+              "ratio": current / average,
+              "zero_candles_previous_20": int((values.iloc[-21:-1] == 0).sum()),
+              "candle_at": x.iloc[-1]["time"].isoformat(),
+              "volume_unit": "base_asset_units"}
+    if "close" in x.columns:
+        close = pd.to_numeric(x["close"], errors="coerce")
+        if pd.notna(close.iloc[-1]) and float(close.iloc[-1]) > 0:
+            result["current_quote_notional_estimate"] = current * float(close.iloc[-1])
+            result["average_quote_notional_previous_20_estimate"] = float(
+                (close.shift(1) * values.shift(1)).rolling(20, min_periods=20).mean().iloc[-1]
+            )
+            result["quote_unit"] = "USD_or_USDT_approximation"
+    return result
+
+
+def _symmetric_delta_pct(a, b):
+    """Order-independent percentage distance between two relative-activity ratios."""
+    a, b = float(a), float(b)
+    denominator = (abs(a) + abs(b)) / 2.0
+    if denominator == 0:
+        return 0.0
+    return abs(a - b) / denominator * 100.0
 
 
 def volume_validation(asset, interval, primary_frame):
-    """Read-only three-venue relative-volume audit (HL, Binance, Coinbase).
+    """Read-only equal-weight volume audit across all three venues.
 
-    Each venue is normalized against its own previous 20 closed candles.
-    Raw volumes are never added or compared across venues. Audit failures are
-    diagnostic only and never alter scores or entry eligibility.
+    Uses the raw frames from the same successful three-source candle fetch when
+    available. Otherwise all three venues are queried concurrently. Each venue
+    is normalized against its own prior 20 candles; raw volumes are never added.
     """
     asset = str(asset).upper()
     if interval not in {"1m", "4h", "1d"}:
         return {"status": "NOT_SUPPORTED", "interval": interval}
     if primary_frame is None or primary_frame.empty:
-        return {"status": "PRIMARY_UNAVAILABLE", "interval": interval}
-    ttl = 60 if interval == "1m" else 900
+        return {"status": "CONSENSUS_UNAVAILABLE", "interval": interval}
     key = (asset, interval)
-    now = time.monotonic()
-
-    # Fetch/cached Binance and Coinbase independently so one venue failure
-    # does not hide the diagnostics from the other available venue.
-    with _binance_volume_lock:
-        cached_bn = _binance_volume_cache.get(key)
-        if cached_bn and now - cached_bn["cached_at"] < ttl:
-            bn_frame, bn_symbol, bn_error = cached_bn["frame"], cached_bn["symbol"], cached_bn["error"]
-        else:
-            bn_frame, bn_symbol, bn_error = None, BINANCE_SYMBOLS.get(asset), None
-            try:
-                bn_frame, bn_symbol = _binance_candles(asset, interval, 30)
-            except Exception as exc:
-                bn_error = f"{type(exc).__name__}: {exc}"
-            _binance_volume_cache[key] = {"cached_at": time.monotonic(), "frame": bn_frame,
-                                          "symbol": bn_symbol, "error": bn_error}
-
-    with _coinbase_volume_lock:
-        cached_cb = _coinbase_volume_cache.get(key)
-        if cached_cb and now - cached_cb["cached_at"] < ttl:
-            cb_frame, cb_product, cb_error = cached_cb["frame"], cached_cb["product"], cached_cb["error"]
-        else:
-            cb_frame, cb_product, cb_error = None, COINBASE_PRODUCTS.get(asset), None
-            try:
-                cb_frame, cb_product = _coinbase_candles(asset, interval, 30)
-            except Exception as exc:
-                cb_error = f"{type(exc).__name__}: {exc}"
-            _coinbase_volume_cache[key] = {"cached_at": time.monotonic(), "frame": cb_frame,
-                                           "product": cb_product, "error": cb_error}
-
-    left = primary_frame[["time", "volume"]].copy().tail(80).rename(columns={"volume": "volume_hl"})
-    frames = [left]
-    if bn_frame is not None and not bn_frame.empty:
-        frames.append(bn_frame[["time", "volume"]].copy().tail(80).rename(columns={"volume": "volume_binance"}))
-    if cb_frame is not None and not cb_frame.empty:
-        frames.append(cb_frame[["time", "volume"]].copy().tail(80).rename(columns={"volume": "volume_coinbase"}))
-    common = frames[0]
-    for frame in frames[1:]:
-        common = common.merge(frame, on="time", how="inner")
-    common = common.sort_values("time")
-    available = [name for name in ("volume_hl", "volume_binance", "volume_coinbase") if name in common.columns]
-    if len(available) < 2 or len(common) < 21:
-        failures = {"binance": bn_error, "coinbase": cb_error}
-        return {"status": "INSUFFICIENT_COMMON_CANDLES" if len(available) >= 2 else "PARTIAL_SOURCES",
-                "interval": interval, "binance_symbol": bn_symbol, "coinbase_product": cb_product,
-                "common_candles": int(len(common)), "errors": {k:v for k,v in failures.items() if v}}
-
+    with _last_source_frames_lock:
+        cached = _last_source_frames.get(key)
+        raw = {name: frame.copy() for name, frame in cached.items()} if cached else None
+    if raw and set(raw) == {"hyperliquid", "binance", "coinbase"}:
+        try:
+            if pd.Timestamp(raw["hyperliquid"].iloc[-1].time) != pd.Timestamp(primary_frame.iloc[-1].time):
+                raw = None
+        except Exception:
+            raw = None
+    if not raw or set(raw) != {"hyperliquid", "binance", "coinbase"}:
+        # In a standalone diagnostic, the supplied frame is the Hyperliquid
+        # observation; the other two venues are still fetched concurrently.
+        raw = {"hyperliquid": primary_frame.copy()}
+        fetchers = {"binance": _binance_candles, "coinbase": _coinbase_candles}
+        errors = {}
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="volume-source") as pool:
+            futures = {pool.submit(fn, asset, interval, 30): name for name, fn in fetchers.items()}
+            for future in as_completed(futures):
+                name = futures[future]
+                try:
+                    raw[name] = future.result()[0]
+                except Exception as exc:
+                    errors[name] = f"{type(exc).__name__}: {exc}"
+        if errors:
+            return {"status": "PARTIAL_SOURCES", "interval": interval,
+                    "common_candles": 0, "errors": errors,
+                    "interpretation": "diagnostic_only_no_score_or_entry_change"}
+    step = GRANULARITY[interval]
+    normalized = {}
+    errors = {}
+    for venue in ("hyperliquid", "binance", "coinbase"):
+        frame = raw.get(venue)
+        if frame is None or frame.empty:
+            errors[venue] = "fonte sem candles"
+            continue
+        try:
+            columns = ["time", "volume"] + (["close"] if "close" in frame.columns else [])
+            x = frame[columns].copy().sort_values("time")
+            if x["time"].duplicated().any():
+                raise RuntimeError("timestamps duplicados")
+            if len(x) < 21:
+                raise RuntimeError("menos de 21 candles")
+            x = x.tail(21).reset_index(drop=True)
+            normalized[venue] = x
+        except Exception as exc:
+            errors[venue] = f"{type(exc).__name__}: {exc}"
+    if len(normalized) != 3:
+        return {"status": "PARTIAL_SOURCES", "interval": interval,
+                "common_candles": 0, "errors": errors,
+                "interpretation": "diagnostic_only_no_score_or_entry_change"}
+    anchor = min(pd.Timestamp(x.iloc[-1]["time"]) for x in normalized.values())
+    expected = pd.date_range(end=anchor, periods=21, freq=pd.Timedelta(seconds=step))
     profiles = {}
-    for venue, column in (("hyperliquid", "volume_hl"), ("binance", "volume_binance"), ("coinbase", "volume_coinbase")):
-        if column in common.columns:
-            profiles[venue] = _volume_profile(common[["time", column]].rename(columns={column: "volume"}))
-
-    deltas = {}
+    for venue, frame in normalized.items():
+        if not pd.DatetimeIndex(frame["time"]).equals(expected):
+            errors[venue] = "21 candles não são consecutivos e idênticos"
+            continue
+        try:
+            profiles[venue] = _volume_profile(frame)
+        except Exception as exc:
+            errors[venue] = f"{type(exc).__name__}: {exc}"
+    if len(profiles) != 3:
+        status = "MISALIGNED" if any("consecutivos" in value for value in errors.values()) else "INVALID_VOLUME"
+        return {"status": status, "interval": interval, "common_candles": 0,
+                "aligned": False, "errors": errors,
+                "interpretation": "diagnostic_only_no_score_or_entry_change"}
     pairs = (("hyperliquid", "binance"), ("hyperliquid", "coinbase"), ("binance", "coinbase"))
-    for a, b in pairs:
-        if a in profiles and b in profiles:
-            ar, br = profiles[a]["ratio"], profiles[b]["ratio"]
-            deltas[f"{a}_vs_{b}_delta_pct"] = abs(ar / br - 1.0) * 100.0 if br > 0 else None
-
-    latest = pd.Timestamp(common.iloc[-1].time)
-    source_latest = {"hyperliquid": pd.Timestamp(primary_frame.iloc[-1].time)}
-    if bn_frame is not None and not bn_frame.empty: source_latest["binance"] = pd.Timestamp(bn_frame.iloc[-1].time)
-    if cb_frame is not None and not cb_frame.empty: source_latest["coinbase"] = pd.Timestamp(cb_frame.iloc[-1].time)
-    aligned = all(stamp == latest for stamp in source_latest.values()) and len(source_latest) == 3
-    pair_divergences = [v for v in deltas.values() if v is not None and v > 50.0]
-    if len(profiles) < 3:
-        status = "PARTIAL_BINANCE_UNAVAILABLE" if "binance" not in profiles else "PARTIAL_COINBASE_UNAVAILABLE"
-    elif not aligned:
-        status = "MISALIGNED"
-    else:
-        status = "DIVERGENCE" if pair_divergences else "AGREEMENT"
-
-    return {"status": status, "interval": interval, "binance_symbol": bn_symbol,
-            "coinbase_product": cb_product, "common_candles": int(len(common)),
-            "aligned": bool(aligned), "candle_at": latest.isoformat(),
-            **profiles, **deltas,
-            "errors": {k:v for k,v in {"binance":bn_error, "coinbase":cb_error}.items() if v},
-            "ratio_semantics": "cada venue normaliza seu volume atual pela própria média das 20 velas anteriores; ratios entre venues medem atividade relativa, não volume absoluto comparável",
-            "alignment_status": "ALIGNED" if aligned else "MISALIGNED",
+    deltas = {f"{a}_vs_{b}_delta_pct": _symmetric_delta_pct(profiles[a]["ratio"], profiles[b]["ratio"])
+              for a, b in pairs}
+    divergent = any(value > 50.0 for value in deltas.values())
+    return {"status": "DIVERGENCE" if divergent else "AGREEMENT",
+            "interval": interval, "common_candles": 21, "aligned": True,
+            "candle_at": expected[-1].isoformat(), **profiles, **deltas,
+            "errors": errors, "source_weights": {name: 1.0 / 3.0 for name in profiles},
+            "ratio_semantics": "cada venue normaliza volume-base atual pela própria média dos 20 candles anteriores; ratios comparam atividade relativa, não volume absoluto",
+            "comparison_method": "symmetric_percentage_difference",
             "interpretation": "diagnostic_only_no_score_or_entry_change"}
 
 
@@ -672,6 +715,113 @@ def source_health():
                 for (asset, interval), value in _last_source_status.items()}
 
 
+def source_frames(asset, interval):
+    """Return defensive copies of the latest validated raw frames per venue."""
+    with _last_source_frames_lock:
+        frames = _last_source_frames.get((str(asset).upper(), str(interval)))
+        if not frames:
+            return {}
+        return {name: frame.copy() for name, frame in frames.items()}
+
+
+def _three_source_consensus(frames, asset, interval):
+    """Build an equal-weight consensus OHLCV frame from all three venues.
+
+    Requires exact timestamp coverage and current-candle pairwise OHLC agreement
+    within the configured asset/timeframe limit. Older divergences are diagnostic.
+    OHLC values are a reference series only; strategy indicators are calculated
+    independently on each venue. Volume is
+    converted to a venue-local relative-activity index (current volume / its own
+    prior-20 mean) before taking the arithmetic mean; raw volumes are never combined.
+    """
+    required = ("hyperliquid", "binance", "coinbase")
+    if set(frames) != set(required):
+        missing = sorted(set(required) - set(frames))
+        raise RuntimeError(f"Consenso 3 fontes bloqueado para {asset} {interval}: fontes ausentes {missing}.")
+    ordered = {name: frames[name].sort_values("time").reset_index(drop=True).copy() for name in required}
+    for name, frame in ordered.items():
+        if frame.empty or frame["time"].duplicated().any():
+            raise RuntimeError(f"Consenso 3 fontes bloqueado: {name} sem candles ou com timestamps duplicados.")
+        if any(col not in frame.columns for col in ("time", "open", "high", "low", "close", "volume")):
+            raise RuntimeError(f"Consenso 3 fontes bloqueado: colunas OHLCV ausentes em {name}.")
+    reference = pd.DatetimeIndex(ordered[required[0]]["time"])
+    for name in required[1:]:
+        if not reference.equals(pd.DatetimeIndex(ordered[name]["time"])):
+            raise RuntimeError(f"Consenso 3 fontes bloqueado para {asset} {interval}: candles ausentes ou timestamps desalinhados em {name}.")
+    if len(reference) < MIN_COMMON_CANDLES:
+        raise RuntimeError(f"Consenso 3 fontes bloqueado: apenas {len(reference)} candles sincronizados; mínimo {MIN_COMMON_CANDLES}.")
+
+    divergence, latest_divergence, recent_divergence = {}, {}, {}
+    pairs = (("hyperliquid", "binance"), ("hyperliquid", "coinbase"), ("binance", "coinbase"))
+    limit_pct = _cross_source_divergence_limit(asset, interval)
+    for left_name, right_name in pairs:
+        left, right = ordered[left_name], ordered[right_name]
+        diffs = []
+        for field in ("open", "high", "low", "close"):
+            a = pd.to_numeric(left[field], errors="coerce")
+            b = pd.to_numeric(right[field], errors="coerce")
+            if a.isna().any() or b.isna().any() or (a <= 0).any() or (b <= 0).any():
+                raise RuntimeError(f"Consenso 3 fontes bloqueado: OHLC inválido em {left_name}/{right_name}.")
+            denominator = ((a.abs() + b.abs()) / 2.0).replace(0, pd.NA)
+            symmetric = ((a - b).abs() / denominator * 100.0).fillna(0.0)
+            diffs.append(symmetric.to_numpy())
+        all_values = [float(v) for values in diffs for v in values]
+        latest_values = [float(values[-1]) for values in diffs]
+        recent_values = [float(v) for values in diffs for v in values[-3:]]
+        divergence[f"{left_name}_vs_{right_name}"] = max(all_values)
+        latest_divergence[f"{left_name}_vs_{right_name}"] = max(latest_values)
+        recent_divergence[f"{left_name}_vs_{right_name}"] = max(recent_values)
+        # Only current closed-candle disagreement is a hard data-integrity veto.
+        # Older spikes remain visible for audit but cannot poison today's reading.
+        latest_pair_pct = latest_divergence[f"{left_name}_vs_{right_name}"]
+        if latest_pair_pct > limit_pct:
+            raise RuntimeError(
+                f"Consenso 3 fontes bloqueado para {asset} {interval}: fontes {left_name}/{right_name} "
+                f"divergem até {latest_pair_pct:.3f}% no candle atual (limite {limit_pct:.2f}%)."
+            )
+
+    output = pd.DataFrame({"time": reference})
+    for field in ("open", "close"):
+        output[field] = pd.concat([ordered[name][field].reset_index(drop=True) for name in required], axis=1).mean(axis=1)
+    # Conservative envelope: any venue's traded high/low remains visible to the
+    # PAPER stop/target monitor; never fabricate an average extreme.
+    output["high"] = pd.concat([ordered[name]["high"].reset_index(drop=True) for name in required], axis=1).max(axis=1)
+    output["low"] = pd.concat([ordered[name]["low"].reset_index(drop=True) for name in required], axis=1).min(axis=1)
+    relative_volumes = []
+    for name in required:
+        volume = pd.to_numeric(ordered[name]["volume"], errors="coerce")
+        if volume.isna().any() or (volume < 0).any():
+            raise RuntimeError(f"Consenso 3 fontes bloqueado: volume inválido em {name}.")
+        baseline = volume.shift(1).rolling(20, min_periods=20).mean()
+        ratio = (volume / baseline).replace([float("inf"), -float("inf")], pd.NA)
+        relative_volumes.append(ratio)
+    volume_matrix = pd.concat(relative_volumes, axis=1)
+    # A neutral index of 100 is used only during the initial 20-bar warm-up.
+    output["volume"] = volume_matrix.mean(axis=1, skipna=False).fillna(1.0) * 100.0
+    output = output[["time", "open", "high", "low", "close", "volume"]]
+    latest = output.iloc[-1]
+    status = {
+        "status": "OK", "consensus_method": "equal_weight_mean",
+        "sources": list(required), "source_weights": {name: 1.0 / 3.0 for name in required},
+        "source_count": 3, "analysis_source": "consenso_3_fontes",
+        "validation_source": "Hyperliquid+Binance+Coinbase",
+        "common_candles": len(output), "latest_candle": pd.Timestamp(latest.time).isoformat(),
+        "latest_price": float(latest.close),
+        "reference_ohlc_method": "open_close_equal_mean_high_max_low_min; strategy_indicators_per_venue",
+        "pairwise_max_ohlc_divergence_pct": divergence,
+        "latest_pairwise_ohlc_divergence_pct": latest_divergence,
+        "recent_3_candles_pairwise_ohlc_divergence_pct": recent_divergence,
+        "max_pairwise_divergence_pct": max(divergence.values()),
+        "latest_max_pairwise_divergence_pct": max(latest_divergence.values()),
+        "recent_3_candles_max_pairwise_divergence_pct": max(recent_divergence.values()),
+        "divergence_limit_pct": limit_pct,
+        "historical_divergence_is_diagnostic_only": True,
+        "volume_method": "media_aritmetica_dos_ratios_de_volume_normalizados_por_venue_com_peso_1_3; nunca soma volumes brutos",
+        "interpretation": "all_three_sources_required_equal_weight_no_fallback",
+    }
+    return output, status
+
+
 def candles(asset, interval="15m", limit=250, backtest_consensus=False):
     asset = str(asset).upper()
     if asset not in ASSETS:
@@ -680,94 +830,47 @@ def candles(asset, interval="15m", limit=250, backtest_consensus=False):
         raise ValueError(f"Intervalo não suportado: {interval}")
     limit = max(1, min(int(limit), 5000))
 
-    # Query the two normal venues concurrently. Coinbase is requested only when
-    # exactly one of them fails; the remaining venue and Coinbase must validate.
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="source") as pool:
-        hl_future = pool.submit(_hyperliquid_candles, asset, interval, limit)
-        bn_future = pool.submit(_binance_candles, asset, interval, limit)
-        try:
-            hl_result, bn_result = None, None
-            hl_error, bn_error = None, None
-            try:
-                hl_result = hl_future.result()
-            except Exception as exc:
-                hl_error = exc
-            try:
-                bn_result = bn_future.result()
-            except Exception as exc:
-                bn_error = exc
-
-            if hl_error is None and bn_error is None:
-                primary, hl_pair = hl_result
-                secondary, bn_pair = bn_result
-                analysis_source, validation_source = "Hyperliquid", "Binance"
-                try:
-                    validation = _validate_cross_source(primary, secondary, asset, interval)
-                    selected = primary
-                except RuntimeError as exc:
-                    if "Divergência entre Hyperliquid e Binance" in str(exc):
-                        if backtest_consensus:
-                            selected, validation = _backtest_consensus_repair(
-                                primary, secondary, asset, interval, exc)
-                        else:
-                            detail = _coinbase_audit_text(primary, secondary, asset, interval, exc)
-                            raise RuntimeError(f"{exc}{detail}") from exc
-                    else:
-                        raise
-                fallback_status = None
-            elif (hl_error is None) != (bn_error is None):
-                coinbase, cb_product = _coinbase_candles(asset, interval, limit)
-                if hl_error is None:
-                    primary, hl_pair = hl_result
-                    secondary = coinbase
-                    analysis_source, validation_source = "Hyperliquid", "Coinbase"
-                    failed_source, failed_error = "Binance", bn_error
-                    selected = primary
-                else:
-                    primary, bn_pair = bn_result
-                    secondary = coinbase
-                    analysis_source, validation_source = "Binance", "Coinbase"
-                    failed_source, failed_error = "Hyperliquid", hl_error
-                    selected = primary
-                validation = _validate_cross_source(
-                    primary, secondary, asset, interval,
-                    primary_name=analysis_source, secondary_name=validation_source)
-                fallback_status = {
-                    "status": "OK_WITH_FALLBACK",
-                    "failed_source": failed_source,
-                    "failed_source_error": f"{type(failed_error).__name__}: {failed_error}",
-                    "fallback_source": "Coinbase",
-                    "coinbase_pair": cb_product,
-                }
-            else:
-                raise RuntimeError(
-                    f"Hyperliquid indisponível ({type(hl_error).__name__}: {hl_error}); "
-                    f"Binance indisponível ({type(bn_error).__name__}: {bn_error}); "
-                    "contingência Coinbase não pode validar uma fonte isolada."
-                )
-        except Exception as exc:
-            _set_status(asset, interval, {"status": "FAIL", "error": f"{type(exc).__name__}: {exc}"})
-            raise
-
-    status = {
-        "status": "OK" if fallback_status is None else "OK_WITH_FALLBACK",
-        "analysis_source": analysis_source,
-        "validation_source": validation_source,
-        "hyperliquid_pair": locals().get("hl_pair"),
-        "binance_pair": locals().get("bn_pair"),
-        **validation,
+    # All three venues are always queried concurrently. A failure or divergence
+    # in any one source blocks the consensus; no fallback or source reweighting.
+    fetchers = {
+        "hyperliquid": _hyperliquid_candles,
+        "binance": _binance_candles,
+        "coinbase": _coinbase_candles,
     }
-    if fallback_status:
-        status.update({k: v for k, v in fallback_status.items() if k != "status"})
-    _set_status(asset, interval, status)
+    results, errors = {}, {}
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="equal-source") as pool:
+        futures = {pool.submit(fetcher, asset, interval, limit): name for name, fetcher in fetchers.items()}
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                results[name] = future.result()
+            except Exception as exc:
+                errors[name] = f"{type(exc).__name__}: {exc}"
+    if errors:
+        detail = " | ".join(f"{name}: {error}" for name, error in sorted(errors.items()))
+        status = {"status": "FAIL", "error": detail, "failed_sources": sorted(errors),
+                  "available_sources": sorted(results), "required_sources": list(fetchers),
+                  "consensus_method": "equal_weight_mean", "fallback_used": False}
+        _set_status(asset, interval, status)
+        raise RuntimeError(f"Consenso 3 fontes bloqueado para {asset} {interval}; todas as fontes são obrigatórias. {detail}")
 
-    # Remove any explicitly quarantined isolated historical outlier from the
-    # selected analysis series too; never feed a known suspect candle to indicators.
-    quarantined_times = {item["time"] for item in validation.get("quarantined_candles", [])}
-    if quarantined_times:
-        selected = selected.loc[~selected["time"].map(lambda value: value.isoformat()).isin(quarantined_times)].copy()
-        if len(selected) < MIN_COMMON_CANDLES:
-            raise RuntimeError(f"Após quarentena de candle anômalo, dados insuficientes para {asset} {interval}.")
+    raw_frames = {name: result[0] for name, result in results.items()}
+    try:
+        selected, validation = _three_source_consensus(raw_frames, asset, interval)
+    except Exception as exc:
+        _set_status(asset, interval, {"status": "FAIL", "error": f"{type(exc).__name__}: {exc}",
+                                     "sources": list(fetchers), "consensus_method": "equal_weight_mean",
+                                     "fallback_used": False})
+        raise
+    validation.update({
+        "hyperliquid_pair": results["hyperliquid"][1],
+        "binance_pair": results["binance"][1],
+        "coinbase_pair": results["coinbase"][1],
+        "fallback_used": False,
+    })
+    _set_status(asset, interval, validation)
+    with _last_source_frames_lock:
+        _last_source_frames[(asset, interval)] = {name: frame.copy() for name, frame in raw_frames.items()}
     return selected.tail(limit).reset_index(drop=True)
 
 
@@ -788,54 +891,108 @@ def _book_levels(levels):
     return out
 
 
-def execution_quality(asset, notional_usd, max_spread_bps=None, max_divergence_pct=None):
-    """Read-only top-of-book validation for PAPER fills; never submits orders."""
-    asset = str(asset).upper()
-    max_spread_bps = MAX_EXECUTION_SPREAD_BPS if max_spread_bps is None else float(max_spread_bps)
-    max_divergence_pct = MAX_BOOK_DIVERGENCE_PCT if max_divergence_pct is None else float(max_divergence_pct)
-    if asset not in ASSETS or float(notional_usd) <= 0:
-        raise ValueError("Ativo ou notional inválido para validação de execução.")
+def _hyperliquid_book(asset):
     pair = _load_spot_markets()[asset]
-    hl_payload = _post_info({"type": "l2Book", "coin": pair})
-    levels = hl_payload.get("levels", []) if isinstance(hl_payload, dict) else []
+    payload = _post_info({"type": "l2Book", "coin": pair})
+    levels = payload.get("levels", []) if isinstance(payload, dict) else []
     if len(levels) < 2:
         raise RuntimeError(f"Livro Hyperliquid inválido para {asset}.")
-    hl_bids, hl_asks = _book_levels(levels[0]), _book_levels(levels[1])
-    if not hl_bids or not hl_asks:
+    bids, asks = _book_levels(levels[0]), _book_levels(levels[1])
+    if not bids or not asks or bids[0][0] >= asks[0][0]:
         raise RuntimeError(f"Livro Hyperliquid sem bid/ask válido para {asset}.")
+    return {"bid": bids[0][0], "ask": asks[0][0],
+            "buy_depth_usd": asks[0][0] * asks[0][1],
+            "sell_depth_usd": bids[0][0] * bids[0][1], "pair": pair}
+
+
+def _binance_book(asset):
     symbol = _load_binance_markets()[asset]
     response = requests.get(f"{BINANCE_DATA_URL}/api/v3/ticker/bookTicker",
                             params={"symbol": symbol}, timeout=(4, 10), headers=HEADERS)
     response.raise_for_status()
     book = response.json()
-    bn_bid, bn_ask = float(book["bidPrice"]), float(book["askPrice"])
-    if min(bn_bid, bn_ask) <= 0 or bn_bid >= bn_ask:
+    bid, ask = float(book["bidPrice"]), float(book["askPrice"])
+    bid_qty, ask_qty = float(book["bidQty"]), float(book["askQty"])
+    if min(bid, ask, bid_qty, ask_qty) <= 0 or bid >= ask:
         raise RuntimeError(f"BookTicker Binance inválido para {asset}.")
-    hl_bid, hl_ask = hl_bids[0][0], hl_asks[0][0]
-    if hl_bid >= hl_ask:
-        raise RuntimeError(f"Livro Hyperliquid cruzado/inválido para {asset}.")
-    hl_mid, bn_mid = (hl_bid + hl_ask) / 2, (bn_bid + bn_ask) / 2
-    divergence = abs(hl_mid / bn_mid - 1.0) * 100.0
-    hl_spread = (hl_ask - hl_bid) / hl_mid * 10000.0
-    bn_midpoint = (bn_bid + bn_ask) / 2
-    bn_spread = (bn_ask - bn_bid) / bn_midpoint * 10000.0
-    # Conservative executable depth: only visible best-level liquidity is credited.
-    buy_depth_usd = hl_asks[0][0] * hl_asks[0][1]
-    sell_depth_usd = hl_bids[0][0] * hl_bids[0][1]
-    depth = min(buy_depth_usd, sell_depth_usd)
+    return {"bid": bid, "ask": ask, "buy_depth_usd": ask * ask_qty,
+            "sell_depth_usd": bid * bid_qty, "pair": symbol}
+
+
+def _coinbase_book(asset):
+    product = COINBASE_PRODUCTS[asset]
+    response = _coinbase_get(f"{COINBASE_DATA_URL}/products/{product}/book",
+                             params={"level": 1}, headers={"User-Agent": HEADERS["User-Agent"],
+                             "Accept": "application/json"}, timeout=(4, 10))
+    book = response.json()
+    bids, asks = _book_levels(book.get("bids", [])[:1]), _book_levels(book.get("asks", [])[:1])
+    if not bids or not asks or bids[0][0] >= asks[0][0]:
+        raise RuntimeError(f"Order book Coinbase inválido para {asset}.")
+    return {"bid": bids[0][0], "ask": asks[0][0],
+            "buy_depth_usd": asks[0][0] * asks[0][1],
+            "sell_depth_usd": bids[0][0] * bids[0][1], "pair": product}
+
+
+def execution_quality(asset, notional_usd, max_spread_bps=None, max_divergence_pct=None):
+    """Equal-weight, three-venue top-of-book validation for PAPER fills only."""
+    asset = str(asset).upper()
+    max_spread_bps = MAX_EXECUTION_SPREAD_BPS if max_spread_bps is None else float(max_spread_bps)
+    max_divergence_pct = MAX_BOOK_DIVERGENCE_PCT if max_divergence_pct is None else float(max_divergence_pct)
+    if asset not in ASSETS or float(notional_usd) <= 0:
+        raise ValueError("Ativo ou notional inválido para validação de execução.")
+    fetchers = {"hyperliquid": _hyperliquid_book, "binance": _binance_book,
+                "coinbase": _coinbase_book}
+    books, errors = {}, {}
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="book-source") as pool:
+        futures = {pool.submit(fn, asset): name for name, fn in fetchers.items()}
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                books[name] = future.result()
+            except Exception as exc:
+                errors[name] = f"{type(exc).__name__}: {exc}"
+    if errors or len(books) != 3:
+        raise RuntimeError("Qualidade de execução bloqueada: as três fontes são obrigatórias; " +
+                           " | ".join(f"{name}: {error}" for name, error in sorted(errors.items())))
+
+    metrics = {}
+    for name, book in books.items():
+        bid, ask = float(book["bid"]), float(book["ask"])
+        mid = (bid + ask) / 2.0
+        metrics[name] = {"bid": bid, "ask": ask, "mid": mid,
+                         "spread_bps": (ask - bid) / mid * 10000.0,
+                         "buy_depth_usd": float(book["buy_depth_usd"]),
+                         "sell_depth_usd": float(book["sell_depth_usd"]),
+                         "pair": book["pair"]}
+    mids = [metrics[name]["mid"] for name in fetchers]
+    consensus_mid = float(pd.Series(mids).mean())
+    pairwise_divergences = {}
+    for left, right in (("hyperliquid", "binance"), ("hyperliquid", "coinbase"), ("binance", "coinbase")):
+        pairwise_divergences[f"{left}_vs_{right}_pct"] = _symmetric_delta_pct(metrics[left]["mid"], metrics[right]["mid"])
+    divergence = max(pairwise_divergences.values())
+    spread = max(item["spread_bps"] for item in metrics.values())
+    # Require every venue to support the simulated notional at the same depth threshold.
+    depth = min(min(item["buy_depth_usd"], item["sell_depth_usd"]) for item in metrics.values())
     if divergence > max_divergence_pct:
-        raise RuntimeError(f"Divergência de preço no livro {asset}: {divergence:.3f}% > {max_divergence_pct:.2f}%.")
-    if max(hl_spread, bn_spread) > max_spread_bps:
-        raise RuntimeError(f"Spread excessivo {asset}: Hyperliquid {hl_spread:.1f} bps; Binance {bn_spread:.1f} bps; limite {max_spread_bps:.1f} bps.")
+        raise RuntimeError(f"Divergência entre livros {asset}: {divergence:.3f}% > {max_divergence_pct:.2f}%.")
+    if spread > max_spread_bps:
+        spread_detail = " | ".join(f"{name} {metrics[name]['spread_bps']:.1f} bps" for name in fetchers)
+        raise RuntimeError(f"Spread excessivo {asset}: {spread_detail}; limite {max_spread_bps:.1f} bps.")
     if depth < float(notional_usd) * MIN_TOP_BOOK_DEPTH_MULTIPLE:
-        raise RuntimeError(f"Profundidade insuficiente {asset}: melhor nível US$ {depth:.2f} para ordem simulada US$ {float(notional_usd):.2f}.")
-    # Paper execution is deliberately conservative: mid plus half the larger spread.
-    estimated_slippage_bps = max(hl_spread, bn_spread) / 2.0
-    return {"mid": hl_mid, "bid": hl_bid, "ask": hl_ask, "spread_bps": max(hl_spread, bn_spread),
-            "cross_source_divergence_pct": divergence, "top_level_depth_usd": depth,
-            "estimated_slippage_bps": estimated_slippage_bps,
-            "paper_buy_price": hl_mid * (1 + estimated_slippage_bps / 10000.0),
-            "paper_sell_price": hl_mid * (1 - estimated_slippage_bps / 10000.0)}
+        raise RuntimeError(f"Profundidade insuficiente {asset}: pior melhor-nível entre as três fontes US$ {depth:.2f} para ordem simulada US$ {float(notional_usd):.2f}.")
+    estimated_slippage_bps = spread / 2.0
+    equal_weight_ask = float(pd.Series([metrics[name]["ask"] for name in fetchers]).mean())
+    equal_weight_bid = float(pd.Series([metrics[name]["bid"] for name in fetchers]).mean())
+    return {"mid": consensus_mid, "spread_bps": spread,
+            "cross_source_divergence_pct": divergence,
+            "pairwise_divergences_pct": pairwise_divergences,
+            "top_level_depth_usd": depth, "estimated_slippage_bps": estimated_slippage_bps,
+            "equal_weight_ask": equal_weight_ask, "equal_weight_bid": equal_weight_bid,
+            "paper_buy_price": equal_weight_ask * (1 + estimated_slippage_bps / 10000.0),
+            "paper_sell_price": equal_weight_bid * (1 - estimated_slippage_bps / 10000.0),
+            "source_weights": {name: 1.0 / 3.0 for name in fetchers},
+            "sources": metrics, "consensus_method": "equal_weight_mean_mid"}
+
 
 def market_snapshot(interval="15m", limit=250):
     frames, errors = {}, {}
@@ -871,7 +1028,7 @@ def prices(max_age_seconds=180):
                 stamp = stamp.replace(tzinfo=timezone.utc)
             age = (now - stamp.astimezone(timezone.utc)).total_seconds()
             price = float(item.get("price", 0))
-            if item.get("status") not in {"OK", "OK_WITH_FALLBACK"} or price <= 0 or age < -30 or age > max_age_seconds:
+            if item.get("status") != "OK" or item.get("consensus_method") != "equal_weight_mean" or price <= 0 or age < -30 or age > max_age_seconds:
                 cache_ok = False
                 break
             cached[asset] = price
@@ -897,6 +1054,8 @@ def prices(max_age_seconds=180):
         source = statuses.get(f"{asset}_1m", {})
         payload = {
             "status": source.get("status", "OK"), "price": price,
+            "consensus_method": source.get("consensus_method", ""),
+            "source_weights": source.get("source_weights", {}),
             "high": float(latest.high), "low": float(latest.low),
             "candle_at": pd.Timestamp(latest.time).tz_convert("UTC").isoformat(),
             "read_at": read_at,

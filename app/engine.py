@@ -11,7 +11,7 @@ from .store import (balances, equity, open_position, close_position, open_positi
 from .market import market_snapshot, ASSETS, execution_quality, source_health, volume_validation
 from .news import severe_news_alerts
 from .macro import collect as collect_macro
-from .strategy import evaluate, resample_4h, resample_1w, correlation_risk, select_strategy_candidate
+from .strategy import evaluate_equal_consensus, resample_4h, resample_1w, correlation_risk, select_strategy_candidate
 from .analysis import indicators
 
 logger = logging.getLogger(__name__)
@@ -114,8 +114,8 @@ def opportunity_monitor(frames_1m=None):
         from .strategy import resample_1w
         evaluated_assets = 0
 
-        # Coinbase volume is an independent read-only diagnostic. It is never
-        # summed with Hyperliquid volume and never changes score or eligibility.
+        # The cross-venue volume comparison below is diagnostic only. Each
+        # venue's own normalized volume ratio is independently used by its scorer.
         volume_inputs = []
         for asset in ASSETS:
             f1m = frames_1m.get(asset) if frames_1m else None
@@ -149,7 +149,7 @@ def opportunity_monitor(frames_1m=None):
                 continue
             try:
                 frame_1w = resample_1w(frame_1d)
-                swing = evaluate(asset, frame_1m, frame_1d, frame_4h, mode="SWING")
+                swing = evaluate_equal_consensus(asset, "1m", "1d", "4h", mode="SWING")
                 swing["strategy_mode"] = "SWING"
                 swing["timeframe"] = "1m/4h/1d"
                 swing["volume_validation"] = {
@@ -159,7 +159,7 @@ def opportunity_monitor(frames_1m=None):
                 }
                 # The execution preview mirrors cycle(): 4h decision + 1d
                 # confirmation. The 1m score is an alert, not an order signal.
-                execution_preview = evaluate(asset, frame_4h, frame_1d, frame_4h, mode="SWING")
+                execution_preview = evaluate_equal_consensus(asset, "4h", "1d", "4h", mode="SWING")
                 execution_preview["strategy_mode"] = "SWING_EXECUTION"
                 execution_preview["timeframe"] = "4h/1d"
                 execution_preview["volume_validation"] = {
@@ -167,7 +167,7 @@ def opportunity_monitor(frames_1m=None):
                     "confirmation_1d": volume_audits.get((asset, "1d"), {"status": "NOT_CHECKED"}),
                 }
                 swing["execution_preview"] = execution_preview
-                position = evaluate(asset, frame_1d, frame_1w, frame_1d, mode="POSITION")
+                position = evaluate_equal_consensus(asset, "1d", "1w", "1d", mode="POSITION")
                 position["strategy_mode"] = "POSITION"
                 position["timeframe"] = "1d/1w"
                 position["volume_validation"] = {
@@ -244,6 +244,8 @@ def minute_monitor(run_opportunities=False):
         source = statuses.get(f"{asset}_1m", {})
         payload = {
             "status": source.get("status", "OK"),
+            "consensus_method": source.get("consensus_method", ""),
+            "source_weights": source.get("source_weights", {}),
             "price": price, "change_1m_pct": change_pct,
             "high": float(latest.high), "low": float(latest.low),
             "candle_at": pd.Timestamp(latest.time).tz_convert("UTC").isoformat(),
@@ -464,12 +466,12 @@ def cycle():
             continue
         try:
             candidates = []
-            swing_result = evaluate(asset, frames_4h[asset], frames_1d[asset], frames_4h[asset], mode="SWING")
+            swing_result = evaluate_equal_consensus(asset, "4h", "1d", "4h", mode="SWING")
             swing_result["strategy_mode"] = "SWING"; swing_result["timeframe"] = "4h/1d"
             candidates.append(("SWING", swing_result))
             position_result = None
             if asset in frames_1w:
-                position_result = evaluate(asset, frames_1d[asset], frames_1w[asset], frames_1d[asset], mode="POSITION")
+                position_result = evaluate_equal_consensus(asset, "1d", "1w", "1d", mode="POSITION")
                 position_result["strategy_mode"] = "POSITION"; position_result["timeframe"] = "1d/1w"
                 candidates.append(("POSITION", position_result))
             else:
@@ -496,6 +498,9 @@ def cycle():
             "timeframe": result.get("timeframe"), "score": int(result.get("score", 0)),
             "strategy": result.get("strategy"), "regime": result.get("regime"),
             "eligible": bool(result.get("eligible")),
+            "consensus_level": result.get("consensus_level", "LEGACY"),
+            "consensus_votes": int(result.get("consensus_votes", 0)),
+            "source_evaluations": result.get("source_evaluations", {}),
             "pre_entry": bool(result.get("pre_entry")),
             "blockers": list(result.get("blockers", []) or []),
             "reasons": list(result.get("reasons", []) or []),

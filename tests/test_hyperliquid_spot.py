@@ -48,14 +48,16 @@ class HyperliquidSpotMarketTests(unittest.TestCase):
         frame = market._closed_and_fresh(frame, "15m")
         with patch.object(market, "MIN_COMMON_CANDLES", 1), \
              patch.object(market, "_hyperliquid_candles", return_value=(frame, "@156")), \
-             patch.object(market, "_binance_candles", return_value=(frame.copy(), "SOLUSDT")):
+             patch.object(market, "_binance_candles", return_value=(frame.copy(), "SOLUSDT")), \
+             patch.object(market, "_coinbase_candles", return_value=(frame.copy(), "SOL-USD")):
             result = market.candles("SOL", interval="15m", limit=1)
         self.assertAlmostEqual(float(result.iloc[-1].close), 103.0)
-        self.assertAlmostEqual(float(result.iloc[-1].volume), 250.0)
+        self.assertAlmostEqual(float(result.iloc[-1].volume), 100.0)
         status = market.source_health()["SOL_15m"]
         self.assertEqual(status["status"], "OK")
         self.assertEqual(status["hyperliquid_pair"], "@156")
         self.assertEqual(status["binance_pair"], "SOLUSDT")
+        self.assertEqual(status["coinbase_pair"], "SOL-USD")
 
     def test_asset_whitelist_and_supported_timeframes(self):
         with self.assertRaisesRegex(ValueError, "Ativo não suportado"):
