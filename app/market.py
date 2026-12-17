@@ -841,6 +841,86 @@ def _validate_cross_source(primary, secondary, asset, interval, primary_name="Hy
     }
 
 
+
+def _three_source_consensus_repair(primary, secondary, third, asset, interval):
+    """Resolve per-candle OHLC outliers only when two venues agree within 1%.
+
+    Coinbase is an independent confirmation, not an unconditional authority.
+    All three feeds must cover the exact same consecutive timestamps. Volume is
+    kept from the primary venue because venue volumes are not interchangeable.
+    Any candle without a two-source consensus fails closed.
+    """
+    required = ("time", "open", "high", "low", "close")
+    frames = {"Hyperliquid": primary, "Binance": secondary, "Coinbase": third}
+    normalized = {}
+    for name, frame in frames.items():
+        missing = [c for c in required if c not in frame.columns]
+        if missing or frame.empty or frame[list(required)].isna().any().any():
+            raise RuntimeError(f"Consenso triplo {asset} {interval}: {name} sem dados OHLC completos.")
+        if frame.time.duplicated().any() or not frame.time.is_monotonic_increasing:
+            raise RuntimeError(f"Consenso triplo {asset} {interval}: timestamps inválidos em {name}.")
+        normalized[name] = frame.copy().reset_index(drop=True)
+    stamps = [pd.DatetimeIndex(f.time) for f in normalized.values()]
+    if not stamps[0].equals(stamps[1]) or not stamps[0].equals(stamps[2]):
+        raise RuntimeError(f"Consenso triplo {asset} {interval}: janelas/timestamps não são idênticos; sem união parcial.")
+    step = GRANULARITY[interval]
+    expected = pd.date_range(stamps[0][0], stamps[0][-1], freq=pd.Timedelta(seconds=step))
+    if not stamps[0].equals(expected) or len(expected) < MIN_COMMON_CANDLES:
+        raise RuntimeError(f"Consenso triplo {asset} {interval}: janela incompleta ou insuficiente.")
+
+    output = normalized["Hyperliquid"].copy()
+    quarantined = []
+    accepted_deltas = []
+    pair_names = (("Hyperliquid", "Binance"), ("Hyperliquid", "Coinbase"), ("Binance", "Coinbase"))
+    for idx in range(len(output)):
+        rows = {name: {f: float(frame.iloc[idx][f]) for f in ("open", "high", "low", "close")}
+                for name, frame in normalized.items()}
+        deltas = {}
+        for a, b in pair_names:
+            deltas[(a, b)] = _ohlc_consensus_pct(rows[a], rows[b])
+        agreeing = [(a, b) for (a, b), delta in deltas.items()
+                    if delta <= MAX_CROSS_SOURCE_DIVERGENCE_PCT]
+        if len(agreeing) == 3:
+            accepted_deltas.append(max(deltas.values()))
+            continue
+        if len(agreeing) != 1:
+            worst = max(deltas.values())
+            raise RuntimeError(
+                f"Consenso triplo ambíguo/sem maioria em {asset} {interval} no candle "
+                f"{output.iloc[idx].time.isoformat()}: exige um único par concordante dentro de "
+                f"{MAX_CROSS_SOURCE_DIVERGENCE_PCT:.2f}% (maior divergência {worst:.3f}%). Série bloqueada.")
+        a, b = agreeing[0]
+        chosen = "Hyperliquid" if "Hyperliquid" in (a, b) else "Binance"
+        if chosen != "Hyperliquid":
+            for field in ("open", "high", "low", "close"):
+                output.at[idx, field] = normalized[chosen].iloc[idx][field]
+        outlier = ({"Hyperliquid", "Binance", "Coinbase"} - {a, b}).pop()
+        consensus_pair = [a, b]
+        pair_delta = deltas[(a, b)]
+        accepted_deltas.append(pair_delta)
+        quarantined.append({
+            "time": output.iloc[idx].time.isoformat(),
+            "outlier_source": outlier,
+            "consensus_sources": consensus_pair,
+            "consensus_divergence_pct": float(pair_delta),
+            "reason": "OHLC da fonte discrepante substituído pelo consenso de duas fontes; volume primário preservado",
+        })
+    return output, {
+        "status": "OK_WITH_THREE_SOURCE_CONSENSUS",
+        "analysis_source": "Hyperliquid com consenso OHLC por candle",
+        "validation_source": "Binance + Coinbase",
+        "consensus_sources": ["Hyperliquid", "Binance", "Coinbase"],
+        "consensus_repaired_count": len(quarantined),
+        "consensus_repairs": quarantined,
+        "common_candles": len(output),
+        "max_divergence_pct": max(accepted_deltas, default=0.0),
+        "latest_divergence_pct": accepted_deltas[-1] if accepted_deltas else 0.0,
+        "validated_fields": ["open", "high", "low", "close"],
+        "timestamp_integrity": "complete_consecutive_three_source_window",
+        "coinbase_market_caveat": "Coinbase USD é mercado distinto; só confirma candle quando duas fontes concordam dentro do limite. Sem maioria, bloqueia.",
+    }
+
+
 def _set_status(asset, interval, status):
     with _status_lock:
         _last_source_status[(asset, interval)] = dict(status)
@@ -860,8 +940,9 @@ def candles(asset, interval="15m", limit=250, backtest_consensus=False):
         raise ValueError(f"Intervalo não suportado: {interval}")
     limit = max(1, min(int(limit), 5000))
 
-    # Query the two normal venues concurrently. Coinbase is requested only when
-    # exactly one of them fails; the remaining venue and Coinbase must validate.
+    # Query the two normal venues concurrently. Coinbase is used for an
+    # independent per-candle consensus only when the primary pair disagrees,
+    # or as contingency when exactly one primary venue is unavailable.
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix="source") as pool:
         hl_future = pool.submit(_hyperliquid_candles, asset, interval, limit)
         bn_future = pool.submit(_binance_candles, asset, interval, limit)
@@ -890,8 +971,21 @@ def candles(asset, interval="15m", limit=250, backtest_consensus=False):
                             selected, validation = _backtest_consensus_repair(
                                 primary, secondary, asset, interval, exc)
                         else:
-                            detail = _coinbase_audit_text(primary, secondary, asset, interval, exc)
-                            raise RuntimeError(f"{exc}{detail}") from exc
+                            step = GRANULARITY[interval]
+                            start = pd.Timestamp(primary.iloc[0].time)
+                            end = pd.Timestamp(primary.iloc[-1].time)
+                            try:
+                                coinbase, cb_product = _coinbase_candles_window(
+                                    asset, interval, start, end + pd.Timedelta(seconds=step))
+                                selected, validation = _three_source_consensus_repair(
+                                    primary, secondary, coinbase, asset, interval)
+                            except Exception as consensus_exc:
+                                raise RuntimeError(
+                                    f"{exc}; consenso triplo Coinbase não validado: "
+                                    f"{type(consensus_exc).__name__}: {consensus_exc}") from consensus_exc
+                            validation["coinbase_pair"] = cb_product
+                            validation["original_two_source_error"] = str(exc)
+                            validation["analysis_source"] = "Hyperliquid/Binance/Coinbase consensus"
                     else:
                         raise
                 fallback_status = None
@@ -1051,7 +1145,7 @@ def prices(max_age_seconds=180):
                 stamp = stamp.replace(tzinfo=timezone.utc)
             age = (now - stamp.astimezone(timezone.utc)).total_seconds()
             price = float(item.get("price", 0))
-            if item.get("status") not in {"OK", "OK_WITH_FALLBACK"} or price <= 0 or age < -30 or age > max_age_seconds:
+            if item.get("status") not in {"OK", "OK_WITH_FALLBACK", "OK_WITH_THREE_SOURCE_CONSENSUS"} or price <= 0 or age < -30 or age > max_age_seconds:
                 cache_ok = False
                 break
             cached[asset] = price
@@ -1085,7 +1179,7 @@ def prices(max_age_seconds=180):
             "failed_source": source.get("failed_source", ""),
             "fallback_source": source.get("fallback_source", ""),
         }
-        if payload["status"] not in {"OK", "OK_WITH_FALLBACK"}:
+        if payload["status"] not in {"OK", "OK_WITH_FALLBACK", "OK_WITH_THREE_SOURCE_CONSENSUS"}:
             raise RuntimeError(f"Validação de preço não está OK para {asset}: {payload['status']}.")
         put(f"minute_market_{asset}", json.dumps(payload, ensure_ascii=False))
         refreshed[asset] = price

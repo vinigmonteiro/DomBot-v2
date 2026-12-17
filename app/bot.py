@@ -955,7 +955,7 @@ async def mercado(u,c):
     for asset in ("SOL", "HYPE", "BTC"):
         try:
             data = json.loads(get(f"minute_market_{asset}", "{}"))
-            if data.get("status") not in {"OK", "OK_WITH_FALLBACK"} or not data.get("price"):
+            if data.get("status") not in {"OK", "OK_WITH_FALLBACK", "OK_WITH_THREE_SOURCE_CONSENSUS"} or not data.get("price"):
                 lines.append(f"🔴 {asset}: leitura indisponível — {data.get('error', 'aguardando próxima consulta')}.")
                 continue
             stamp = datetime.fromisoformat(str(data.get("read_at", "")).replace("Z", "+00:00"))
@@ -1144,11 +1144,16 @@ async def saude(u, c):
         checks = []
         for interval in ("1m", "4h", "1d"):
             item = health.get(f"{asset}_{interval}", {})
-            if item.get("status") in {"OK", "OK_WITH_FALLBACK"}:
+            if item.get("status") in {"OK", "OK_WITH_FALLBACK", "OK_WITH_THREE_SOURCE_CONSENSUS"}:
                 source_label = (f" | contingência: {item.get('analysis_source')} + {item.get('validation_source')} "
                                 f"(falha em {item.get('failed_source')}: {item.get('failed_source_error', 'erro não detalhado')})"
                                 if item.get("status") == "OK_WITH_FALLBACK" else "")
                 detail = f"{interval}: máx. {item.get('max_divergence_pct', 0):.3f}% | último {item.get('latest_divergence_pct', 0):.3f}%{source_label}"
+                consensus_repairs = item.get("consensus_repairs", [])
+                if consensus_repairs:
+                    repair = consensus_repairs[0]
+                    detail += (f" | ⚠️ consenso: {len(consensus_repairs)} candle(s) ajustado(s); "
+                               f"fonte discrepante {repair['outlier_source']} em {_format_brasilia(repair['time'])}")
                 quarantined = item.get("quarantined_candles", [])
                 if quarantined:
                     anomaly = quarantined[0]
@@ -1159,7 +1164,7 @@ async def saude(u, c):
                 checks.append(f"{interval}: FALHA ({item.get('error', 'sem detalhe')})")
         if checks:
             lines.append(f"🔁 {asset} validação cruzada: " + " | ".join(checks))
-    lines.append("ℹ️ Hyperliquid é a fonte primária e Binance valida a série operacional. Se uma delas falhar na consulta, Coinbase é acionada automaticamente; a fonte remanescente e Coinbase precisam concordar dentro de 1,00%. Se ambas as fontes principais falharem, a análise é bloqueada. Toda contingência fica registrada por ativo e intervalo.")
+    lines.append("ℹ️ Hyperliquid e Binance são as fontes operacionais primárias. Em divergência OHLC, Coinbase é consultada para consenso por candle: somente um par de fontes concordando dentro de 1,00% permite corrigir OHLC da fonte discrepante. Sem consenso inequívoco, janela idêntica ou dados completos, a análise é bloqueada. Volume nunca é combinado entre venues.")
     try:
         from .macro import last_snapshot
         macro_snapshot = last_snapshot()

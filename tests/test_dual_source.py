@@ -382,3 +382,50 @@ class CoinbaseAuditTests(unittest.TestCase):
                     hl, bn, "SOL", "15m", RuntimeError("divergência")
                 )
 
+
+class ThreeSourceConsensusTests(unittest.TestCase):
+    def setUp(self):
+        market._last_source_status = {}
+
+    def _frame(self, close=100.0, periods=30, interval="4h"):
+        seconds = market.GRANULARITY[interval]
+        base = int(datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp())
+        rows = []
+        for i in range(periods):
+            price = close
+            rows.append([base + i * seconds, price, price * 1.01, price * .99, price, 1000])
+        return market._to_frame(rows)
+
+    def test_two_of_three_consensus_replaces_only_discrepant_ohlc(self):
+        hl, bn, cb = self._frame(), self._frame(100.2), self._frame(100.3)
+        hl.loc[10, ["open", "high", "low", "close"]] = [100, 106, 99, 106]
+        repaired, status = market._three_source_consensus_repair(hl, bn, cb, "SOL", "4h")
+        self.assertEqual(status["consensus_repaired_count"], 1)
+        self.assertEqual(status["consensus_repairs"][0]["outlier_source"], "Hyperliquid")
+        self.assertAlmostEqual(float(repaired.loc[10, "close"]), 100.2)
+        self.assertEqual(float(repaired.loc[10, "volume"]), float(hl.loc[10, "volume"]))
+        self.assertEqual(float(repaired.loc[9, "close"]), float(hl.loc[9, "close"]))
+
+    def test_no_two_source_consensus_fails_closed(self):
+        hl, bn, cb = self._frame(100), self._frame(104), self._frame(108)
+        with self.assertRaisesRegex(RuntimeError, "sem maioria"):
+            market._three_source_consensus_repair(hl, bn, cb, "SOL", "4h")
+
+    def test_three_source_timestamp_mismatch_fails_closed(self):
+        hl, bn, cb = self._frame(), self._frame(), self._frame()
+        cb.loc[5, "time"] += pd.Timedelta(hours=4)
+        with self.assertRaisesRegex(RuntimeError, "timestamps"):
+            market._three_source_consensus_repair(hl, bn, cb, "SOL", "4h")
+
+    def test_candles_uses_coinbase_consensus_to_resolve_primary_outlier(self):
+        hl, bn, cb = self._frame(), self._frame(100.2), self._frame(100.3)
+        hl.loc[10, ["open", "high", "low", "close"]] = [100, 106, 99, 106]
+        hl.loc[15, ["open", "high", "low", "close"]] = [100, 106, 99, 106]
+        with patch.object(market, "_hyperliquid_candles", return_value=(hl, "SOL/USDC")), \
+             patch.object(market, "_binance_candles", return_value=(bn, "SOLUSDT")), \
+             patch.object(market, "_coinbase_candles_window", return_value=(cb, "SOL-USD")):
+            result = market.candles("SOL", "4h", 30)
+        status = market.source_health()["SOL_4h"]
+        self.assertEqual(status["status"], "OK_WITH_THREE_SOURCE_CONSENSUS")
+        self.assertEqual(status["consensus_repaired_count"], 2)
+        self.assertAlmostEqual(float(result.loc[10, "close"]), 100.2)

@@ -1,3 +1,3 @@
-# DomBot Intelligence 2.12.13
+# DomBot Intelligence 2.12.14
 
-Correções de paginação histórica Coinbase e sincronização controlada de candles de 1 minuto. Validação OHLC continua estrita, com limite de divergência de 1,00%; a auditoria de terceira fonte permanece diagnóstica e não libera operações automaticamente. Ambiente PAPER. Consulte `RELEASE_NOTES_2.12.13.md`.
+Consenso OHLC de três fontes por candle para divergências entre Hyperliquid e Binance, com confirmação independente Coinbase. Somente um par inequívoco concordando dentro de 1,00% permite corrigir OHLC; sem consenso ou alinhamento temporal completo, a análise é bloqueada. Volumes permanecem específicos por venue. Ambiente PAPER; Swing + Position; Day Trade desabilitado. Consulte `RELEASE_NOTES_2.12.14.md`.
