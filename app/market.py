@@ -49,6 +49,8 @@ _status_lock = Lock()
 _last_source_status = {}
 _coinbase_volume_cache = {}
 _coinbase_volume_lock = Lock()
+_binance_volume_cache = {}
+_binance_volume_lock = Lock()
 _coinbase_request_lock = Lock()
 _coinbase_last_request_at = 0.0
 _coinbase_rate_limit_until = 0.0
@@ -348,11 +350,11 @@ def _volume_profile(frame):
 
 
 def volume_validation(asset, interval, primary_frame):
-    """Read-only Hyperliquid-vs-Coinbase relative-volume comparison.
+    """Read-only three-venue relative-volume audit (HL, Binance, Coinbase).
 
-    Ratios are calculated independently on synchronized candles. Raw venue
-    volumes are never added or compared directly. Failure is diagnostic only
-    and never relaxes or blocks an entry by itself.
+    Each venue is normalized against its own previous 20 closed candles.
+    Raw volumes are never added or compared across venues. Audit failures are
+    diagnostic only and never alter scores or entry eligibility.
     """
     asset = str(asset).upper()
     if interval not in {"1m", "4h", "1d"}:
@@ -362,48 +364,83 @@ def volume_validation(asset, interval, primary_frame):
     ttl = 60 if interval == "1m" else 900
     key = (asset, interval)
     now = time.monotonic()
-    # Single-flight: concurrent scanner jobs for the same asset/timeframe share
-    # one result instead of multiplying Coinbase requests after cache expiry.
-    with _coinbase_volume_lock:
-        cached = _coinbase_volume_cache.get(key)
-        if cached and now - cached["cached_at"] < ttl:
-            cb_frame, product, cached_error = cached["frame"], cached["product"], cached["error"]
+
+    # Fetch/cached Binance and Coinbase independently so one venue failure
+    # does not hide the diagnostics from the other available venue.
+    with _binance_volume_lock:
+        cached_bn = _binance_volume_cache.get(key)
+        if cached_bn and now - cached_bn["cached_at"] < ttl:
+            bn_frame, bn_symbol, bn_error = cached_bn["frame"], cached_bn["symbol"], cached_bn["error"]
         else:
-            cb_frame, product, cached_error = None, COINBASE_PRODUCTS.get(asset), None
+            bn_frame, bn_symbol, bn_error = None, BINANCE_SYMBOLS.get(asset), None
             try:
-                cb_frame, product = _coinbase_candles(asset, interval, 30)
+                bn_frame, bn_symbol = _binance_candles(asset, interval, 30)
             except Exception as exc:
-                cached_error = f"{type(exc).__name__}: {exc}"
+                bn_error = f"{type(exc).__name__}: {exc}"
+            _binance_volume_cache[key] = {"cached_at": time.monotonic(), "frame": bn_frame,
+                                          "symbol": bn_symbol, "error": bn_error}
+
+    with _coinbase_volume_lock:
+        cached_cb = _coinbase_volume_cache.get(key)
+        if cached_cb and now - cached_cb["cached_at"] < ttl:
+            cb_frame, cb_product, cb_error = cached_cb["frame"], cached_cb["product"], cached_cb["error"]
+        else:
+            cb_frame, cb_product, cb_error = None, COINBASE_PRODUCTS.get(asset), None
+            try:
+                cb_frame, cb_product = _coinbase_candles(asset, interval, 30)
+            except Exception as exc:
+                cb_error = f"{type(exc).__name__}: {exc}"
             _coinbase_volume_cache[key] = {"cached_at": time.monotonic(), "frame": cb_frame,
-                                           "product": product, "error": cached_error}
-    if cached_error or cb_frame is None:
-        status = "COINBASE_UNAVAILABLE_RATE_LIMIT" if "429" in str(cached_error) or "RATE_LIMIT" in str(cached_error) else "COINBASE_UNAVAILABLE"
-        return {"status": status, "interval": interval,
-                "product": product, "error": cached_error or "sem candles Coinbase"}
-    left = primary_frame[["time", "volume"]].copy().tail(80)
-    right = cb_frame[["time", "volume"]].copy().tail(80)
-    common = left.merge(right, on="time", how="inner", suffixes=("_hl", "_cb")).sort_values("time")
-    if len(common) < 21:
-        return {"status": "INSUFFICIENT_COMMON_CANDLES", "interval": interval,
-                "product": product, "common_candles": len(common)}
-    hl_profile = _volume_profile(common[["time", "volume_hl"]].rename(columns={"volume_hl": "volume"}))
-    cb_profile = _volume_profile(common[["time", "volume_cb"]].rename(columns={"volume_cb": "volume"}))
-    hl_latest = pd.Timestamp(primary_frame.iloc[-1].time)
-    cb_latest = pd.Timestamp(cb_frame.iloc[-1].time)
-    common_latest = pd.Timestamp(common.iloc[-1].time)
-    aligned = hl_latest == cb_latest == common_latest
-    hl_ratio, cb_ratio = hl_profile["ratio"], cb_profile["ratio"]
-    delta_pct = (abs(hl_ratio / cb_ratio - 1.0) * 100.0
-                 if cb_ratio > 0 else None)
-    status = "MISALIGNED" if not aligned else ("DIVERGENCE" if delta_pct is not None and delta_pct > 50.0 else "AGREEMENT")
-    return {
-        "status": status, "interval": interval, "product": product,
-        "common_candles": int(len(common)), "aligned": bool(aligned),
-        "candle_at": common_latest.isoformat(),
-        "hyperliquid": hl_profile, "coinbase": cb_profile,
-        "ratio_delta_pct": delta_pct,
-        "interpretation": "diagnostic_only_no_score_or_entry_change",
-    }
+                                           "product": cb_product, "error": cb_error}
+
+    left = primary_frame[["time", "volume"]].copy().tail(80).rename(columns={"volume": "volume_hl"})
+    frames = [left]
+    if bn_frame is not None and not bn_frame.empty:
+        frames.append(bn_frame[["time", "volume"]].copy().tail(80).rename(columns={"volume": "volume_binance"}))
+    if cb_frame is not None and not cb_frame.empty:
+        frames.append(cb_frame[["time", "volume"]].copy().tail(80).rename(columns={"volume": "volume_coinbase"}))
+    common = frames[0]
+    for frame in frames[1:]:
+        common = common.merge(frame, on="time", how="inner")
+    common = common.sort_values("time")
+    available = [name for name in ("volume_hl", "volume_binance", "volume_coinbase") if name in common.columns]
+    if len(available) < 2 or len(common) < 21:
+        failures = {"binance": bn_error, "coinbase": cb_error}
+        return {"status": "INSUFFICIENT_COMMON_CANDLES" if len(available) >= 2 else "PARTIAL_SOURCES",
+                "interval": interval, "binance_symbol": bn_symbol, "coinbase_product": cb_product,
+                "common_candles": int(len(common)), "errors": {k:v for k,v in failures.items() if v}}
+
+    profiles = {}
+    for venue, column in (("hyperliquid", "volume_hl"), ("binance", "volume_binance"), ("coinbase", "volume_coinbase")):
+        if column in common.columns:
+            profiles[venue] = _volume_profile(common[["time", column]].rename(columns={column: "volume"}))
+
+    deltas = {}
+    pairs = (("hyperliquid", "binance"), ("hyperliquid", "coinbase"), ("binance", "coinbase"))
+    for a, b in pairs:
+        if a in profiles and b in profiles:
+            ar, br = profiles[a]["ratio"], profiles[b]["ratio"]
+            deltas[f"{a}_vs_{b}_delta_pct"] = abs(ar / br - 1.0) * 100.0 if br > 0 else None
+
+    latest = pd.Timestamp(common.iloc[-1].time)
+    source_latest = {"hyperliquid": pd.Timestamp(primary_frame.iloc[-1].time)}
+    if bn_frame is not None and not bn_frame.empty: source_latest["binance"] = pd.Timestamp(bn_frame.iloc[-1].time)
+    if cb_frame is not None and not cb_frame.empty: source_latest["coinbase"] = pd.Timestamp(cb_frame.iloc[-1].time)
+    aligned = all(stamp == latest for stamp in source_latest.values()) and len(source_latest) == 3
+    pair_divergences = [v for v in deltas.values() if v is not None and v > 50.0]
+    if len(profiles) < 3:
+        status = "PARTIAL_BINANCE_UNAVAILABLE" if "binance" not in profiles else "PARTIAL_COINBASE_UNAVAILABLE"
+    elif not aligned:
+        status = "MISALIGNED"
+    else:
+        status = "DIVERGENCE" if pair_divergences else "AGREEMENT"
+
+    return {"status": status, "interval": interval, "binance_symbol": bn_symbol,
+            "coinbase_product": cb_product, "common_candles": int(len(common)),
+            "aligned": bool(aligned), "candle_at": latest.isoformat(),
+            **profiles, **deltas,
+            "errors": {k:v for k,v in {"binance":bn_error, "coinbase":cb_error}.items() if v},
+            "interpretation": "diagnostic_only_no_score_or_entry_change"}
 
 
 def _coinbase_audit_text(primary, secondary, asset, interval, error):

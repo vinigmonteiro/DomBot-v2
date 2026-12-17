@@ -80,14 +80,23 @@ def _entry_state(result):
 def _volume_validation_line(label, audit):
     audit = audit or {}
     status = audit.get("status", "NOT_CHECKED")
-    hl = audit.get("hyperliquid", {}).get("ratio")
-    cb = audit.get("coinbase", {}).get("ratio")
-    if hl is None or cb is None:
-        detail = audit.get("error") or audit.get("common_candles")
-        return f"Volume HL/Coinbase {label}: {status}" + (f" ({detail})" if detail else "")
-    delta = audit.get("ratio_delta_pct")
-    delta_text = f" | diferença {delta:.1f}%" if delta is not None else ""
-    return f"Volume HL/Coinbase {label}: HL {hl:.3f}x | CB {cb:.3f}x | {status}{delta_text}"
+    profiles = []
+    for key, short in (("hyperliquid", "HL"), ("binance", "BN"), ("coinbase", "CB")):
+        ratio = audit.get(key, {}).get("ratio")
+        if ratio is not None:
+            profiles.append(f"{short} {ratio:.3f}x")
+    deltas = []
+    for key, short in (("hyperliquid_vs_binance_delta_pct", "HL/BN"),
+                       ("hyperliquid_vs_coinbase_delta_pct", "HL/CB"),
+                       ("binance_vs_coinbase_delta_pct", "BN/CB")):
+        value = audit.get(key)
+        if value is not None:
+            deltas.append(f"{short} {value:.1f}%")
+    if not profiles:
+        detail = audit.get("errors") or audit.get("common_candles")
+        return f"Volume HL/Binance/Coinbase {label}: {status}" + (f" ({detail})" if detail else "")
+    suffix = " | divergências: " + ", ".join(deltas) if deltas else ""
+    return f"Volume HL/Binance/Coinbase {label}: " + " | ".join(profiles) + f" | {status}{suffix}"
 
 
 def portfolio(prices_snapshot=None, balances_snapshot=None):
@@ -397,7 +406,7 @@ async def oportunidades(u, c):
             lines.append("⛔ BLOQUEIOS DE ENTRADA: " + "; ".join(r.get("blockers", []) or ["condição técnica adicional não satisfeita"]))
         if r.get("pre_entry"):
             lines.append("Pré-entrada: " + "; ".join(r["pre_entry_reasons"]))
-    lines.append("\nℹ️ Score é classificação heurística, não probabilidade de lucro. Swing 1m é alerta; a prévia de execução usa 4h/1d. Volume Coinbase é validação independente, nunca somado ao Hyperliquid e não altera score/entrada. Nenhuma ordem real é enviada.")
+    lines.append("\nℹ️ Score é classificação heurística, não probabilidade de lucro. Swing 1m é alerta; a prévia de execução usa 4h/1d. Volumes Hyperliquid, Binance e Coinbase são normalizados e comparados separadamente; nunca somados e não alteram score/entrada. Nenhuma ordem real é enviada.")
     await send_report_chunks(u.message.reply_text, "\n".join(lines))
 
 
@@ -498,7 +507,7 @@ async def diagnostico(u, c):
                 audits = r.get("volume_validation", {})
                 if "decision_1d" in audits:
                     lines.append(_volume_validation_line("1d Position", audits["decision_1d"]))
-    lines.append("\nℹ️ O scanner Swing 1m é alerta de momentum. A prévia 4h/1d reproduz a avaliação técnica usada pelo ciclo de execução; o ciclo ainda aplica risco, saldo, macro e qualidade de execução. Coinbase valida volume separadamente, sem somar volumes ou alterar critérios de entrada.")
+    lines.append("\nℹ️ O scanner Swing 1m é alerta de momentum. A prévia 4h/1d reproduz a avaliação técnica usada pelo ciclo de execução; o ciclo ainda aplica risco, saldo, macro e qualidade de execução. Hyperliquid, Binance e Coinbase validam volume separadamente, sem somar volumes ou alterar critérios de entrada.")
     await send_report_chunks(u.message.reply_text, "\n".join(lines))
 
 
@@ -920,7 +929,7 @@ async def resultado(u,c):
     )
 async def risco(u,c):
     if not await guard(u): return
-    from .config import RISK, RISK_SOURCE, MAX_POS, RR, MAX_ALLOCATION, MAX_AGGREGATE_RISK
+    from .config import RISK, RISK_SOURCE, MAX_POS, RR, MAX_ALLOCATION
     positions = open_positions()
     marks = prices()
     total_equity = equity(marks)
@@ -936,7 +945,7 @@ async def risco(u,c):
         f"🛡️ PERFIL DE RISCO — MODERADO-AGRESSIVO\n🎯 Risco planejado máximo: {RISK:.1%} por operação | origem: {RISK_SOURCE} | "
         f"alocação máxima {MAX_ALLOCATION:.0%} do patrimônio por operação | até {MAX_POS} posições | "
         f"RR mínimo {RR:.1f}:1 | spot sem alavancagem; PAPER somente Swing (decisão 4h/confirmação 1d; alerta 1m) + Position (1d/1w). Day Trade desativado.\n"
-        f"\n📌 Posições abertas: {len(positions)}.\n📉 Risco agregado estimado até os stops: US$ {aggregate_stop_risk:,.2f} ({aggregate_pct:.2f}% do patrimônio). Teto agregado para novas entradas: {MAX_AGGREGATE_RISK:.1%}. Esse teto pode limitar o risco efetivo de uma operação abaixo do risco planejado.\n"
+        f"\n📌 Posições abertas: {len(positions)}.\n📉 Risco agregado estimado até os stops (informativo): US$ {aggregate_stop_risk:,.2f} ({aggregate_pct:.2f}% do patrimônio). Limite agregado: DESATIVADO. O dimensionamento continua limitado pelo risco individual, alocação por operação, caixa disponível, correlação, ajuste macro e máximo de posições.\n"
         f"💵 Carteira inicial PAPER 2.11.0: US$ 500 + 19,08 HYPE (custo médio US$ 37,89); SOL e BTC iniciam zerados.\n🔓 SOL, HYPE e BTC podem ser comprados e vendidos pela estratégia."
     )
 async def pausar(u,c):

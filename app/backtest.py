@@ -370,9 +370,9 @@ def _simulate_portfolio(asset_trades, initial_cash=600.0, initial_holdings=None,
             rejected += 1
             continue
         equity = cash + sum(p["notional"] for p in active.values()) + inventory_value
-        open_risk = sum(p["risk_cash"] for p in active.values())
-        risk_budget = max(0.0, equity * aggregate_risk_fraction - open_risk)
-        risk_cash = min(equity * risk_fraction, risk_budget)
+        # aggregate_risk_fraction is retained only for call compatibility;
+        # 2.12.1 removes the portfolio-wide aggregate risk ceiling.
+        risk_cash = equity * risk_fraction
         qty = min(risk_cash / risk_unit, equity * allocation_fraction / price)
         notional = qty * price
         if qty <= 0 or notional > cash:

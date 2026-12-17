@@ -3,7 +3,7 @@ import json
 from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
-from .config import DB, MAX_AGGREGATE_RISK, MAX_POS
+from .config import DB, MAX_POS
 
 INITIAL = {"SOL": 0.0, "HYPE": 19.08, "BTC": 0.0, "USD": 500.0}
 INITIAL_HYPE_AVG_COST = 37.89
@@ -197,11 +197,6 @@ def open_position(symbol, qty, price, stop, target, rationale, strategy_mode="SW
             equity_value = float(equity_value)
             proposed_risk = float(qty) * float(risk_per_unit)
             if equity_value <= 0 or proposed_risk <= 0:
-                return False
-            rows = c.execute("SELECT qty,entry_price,stop,entry_fee_remaining FROM positions WHERE status='OPEN'").fetchall()
-            committed = sum(max(0.0, (float(r['entry_price'])-float(r['stop']))*float(r['qty']) +
-                                float(r['entry_fee_remaining']) + float(r['qty'])*float(r['stop'])*FEE) for r in rows)
-            if committed + proposed_risk > equity_value * MAX_AGGREGATE_RISK + 1e-8:
                 return False
         c.execute("UPDATE state SET v=? WHERE k='bal_USD'", (str(cash - notional - fee),))
         c.execute(

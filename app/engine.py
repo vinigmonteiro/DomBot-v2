@@ -5,7 +5,7 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from .config import RISK, MAX_POS, RR, MAX_ALLOCATION, MAX_AGGREGATE_RISK
+from .config import RISK, MAX_POS, RR, MAX_ALLOCATION
 from .store import (balances, equity, open_position, close_position, open_positions,
                     paused, FEE, update_position_management, record_score_snapshot, put, get, sell_wallet_inventory)
 from .market import market_snapshot, ASSETS, execution_quality, source_health, volume_validation
@@ -575,11 +575,11 @@ def cycle():
             continue
         correlation_multiplier, correlation_values = correlation_risk(asset, frames, active_symbols)
         risk_cash = eq * RISK * correlation_multiplier * macro_multiplier
-        aggregate_used = _aggregate_stop_risk(active)
-        aggregate_budget = max(0.0, eq * MAX_AGGREGATE_RISK - aggregate_used)
-        risk_cash = min(risk_cash, aggregate_budget)
+        # 2.12.1: no portfolio-wide aggregate stop-risk ceiling. Per-trade
+        # risk, allocation, cash, correlation adjustment, macro reduction,
+        # execution quality, and MAX_POS remain enforced independently.
         if risk_cash <= 0:
-            notes.append(f"{asset}: entrada bloqueada pelo teto agregado de risco de {MAX_AGGREGATE_RISK:.1%}; risco já comprometido US$ {aggregate_used:.2f}.")
+            notes.append(f"{asset}: risco efetivo por operação zerado após ajustes de macro/correlação.")
             continue
         qty_risk = risk_cash / risk_per_unit
         qty_cash = max(0.0, b["USD"] / ((1 + FEE) * px))

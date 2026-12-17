@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.12.0 — Macro Market-Relevance / Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.12.1 — Macro Market-Relevance / Swing & Position / PAPER ONLY
 
 ## Escopo operacional
 - **Swing Trade:** decisão em candles fechados de 4h, com confirmação diária (1d).
@@ -14,7 +14,15 @@
 - Quando Hyperliquid falhar, a série Binance validada pela Coinbase pode alimentar a análise; quando Binance falhar, Hyperliquid continua como série de análise, validada pela Coinbase. A contingência e a fonte que falhou são registradas em `/saude`.
 - Coinbase 4h é agregada a partir de quatro candles 1h completos; candles 1m são consultados nativamente; Position semanal continua derivada de candles diários completos.
 
-## Carteira inicial 2.11.0 (preservada na 2.12.0)
+## Auditoria independente de volume em três exchanges (2.12.1)
+- Hyperliquid, Binance Spot e Coinbase são comparadas separadamente para SOL, HYPE e BTC nos intervalos 1m, 4h e 1d.
+- Cada exchange tem seu próprio volume relativo: último candle fechado dividido pela média dos 20 candles fechados anteriores daquela mesma exchange.
+- A comparação usa timestamps comuns e informa as divergências HL/Binance, HL/Coinbase e Binance/Coinbase.
+- Volumes brutos de exchanges diferentes nunca são somados nem comparados diretamente; somente os ratios normalizados são comparados.
+- A auditoria é somente diagnóstica: divergência ou indisponibilidade de volume não altera score, elegibilidade ou critérios de entrada.
+- Resultados por exchange são armazenados em cache e uma falha parcial não oculta os dados das demais fontes.
+
+## Carteira inicial 2.11.0 (preservada na 2.12.1)
 - Caixa: **US$ 500,00**.
 - HYPE: **19,08 unidades**, custo médio **US$ 37,89** (custo total US$ 722,9412).
 - SOL: **0**; BTC: **0**.
@@ -24,11 +32,12 @@
 ## Reset único da carteira e histórico
 Na primeira inicialização da versão 2.11.0, a migração transacional limpa trades, posições, snapshots de score, estado/eventos de oportunidades e estado antigo da carteira, depois cria a nova carteira inicial. O marcador `portfolio_reset_2110_applied` impede que reinicializações futuras repitam o reset. O esquema e o arquivo SQLite são preservados; eventos macro e o chat_id do Telegram são mantidos. **O histórico anterior de operações e saldos é descartado de forma intencional e não pode ser recuperado pelo bot. Faça backup do banco antes do deploy caso precise de arquivo de auditoria.**
 
-## Risco e limites preservados
-- Risco planejado máximo por operação: **10%** (`RISK_PER_TRADE=0.10`).
-- Alocação máxima por operação: **15%**.
-- Risco agregado máximo: **5%** por padrão; pode limitar o risco efetivo de uma nova operação abaixo do risco planejado.
-- Até cinco posições simultâneas; spot, sem alavancagem; RR mínimo 2:1.
+## Risco e limites da versão 2.12.1
+- Risco planejado máximo por operação: **10%** (`RISK_PER_TRADE=0.10`), antes dos redutores de macro e correlação.
+- Alocação máxima por operação: **15%** do patrimônio.
+- **Limite de risco agregado desativado**: o risco comprometido em posições abertas não reduz automaticamente o orçamento de risco de uma nova operação.
+- Permanecem ativos: até cinco posições simultâneas, saldo disponível, limite de alocação por operação, risco individual, ajustes redutores de macro/correlação, qualidade de execução, spot sem alavancagem e RR mínimo 2:1.
+- `/risco` continua exibindo a exposição agregada estimada até os stops apenas como indicador informativo, sem impor teto global.
 - Parcial de 35% em +1R, proteção no preço de entrada e trailing após +1,5R.
 
 ## Monitoramento de um minuto, oportunidades e gestão de posições
@@ -57,7 +66,7 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 - O ZIP não inclui banco de dados nem credenciais.
 
 ## Verificação após deploy
-1. `/saude`: confirmar 2.12.0, PAPER, monitor 1m e scanner de oportunidades ativos, seis snapshots por ciclo, Swing + Position e Day Trade desativado.
+1. `/saude`: confirmar 2.12.1, PAPER, monitor 1m e scanner de oportunidades ativos, seis snapshots por ciclo, Swing + Position e Day Trade desativado.
 2. `/mercado`: confirmar horário de leitura recente e preços 1m validados para SOL, HYPE e BTC.
 3. `/carteira`: confirmar US$ 500, 19,08 HYPE, SOL 0 e BTC 0.
 4. `/risco`: confirmar 10%, alocação 15%, risco agregado 5%, até 5 posições e RR 2:1.
@@ -68,7 +77,7 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 **PAPER ONLY. Não habilite execução real.**
 
 
-## 2.12.0 — Macro Intelligence com filtro de relevância financeira
+## 2.12.1 — Macro Intelligence com filtro de relevância financeira
 - Notícias de GDELT e BBC fallback só entram no `/macro` e no histórico quando existe ligação identificável com mercados financeiros/cripto ou canal de transmissão geopolítico plausível (energia, petróleo/gás, rotas marítimas, comércio, cadeias de suprimento, sanções financeiras, juros, câmbio, bancos/liquidez, dívida soberana, regulação e criptoativos).
 - Notícias de crime local, conflitos sociais/pessoais, política local e violência sem transmissão financeira são descartadas.
 - FED, BLS e BEA continuam como fontes oficiais de política monetária e indicadores macroeconômicos; observações oficiais permanecem identificadas como dados, não como notícias.
