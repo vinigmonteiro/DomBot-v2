@@ -1,4 +1,4 @@
 import os
-APP_VERSION = "2.11.7"
+APP_VERSION = "2.12.0"
 BUILD_COMMIT = os.getenv("RENDER_GIT_COMMIT", "local")[:12]
 PROCESS_ID = os.getenv("RENDER_INSTANCE_ID", "local")

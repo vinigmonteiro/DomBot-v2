@@ -66,11 +66,41 @@ _gdelt_state_loaded = False
 _gdelt_diagnostics = {"attempts": 0, "timeout_seconds": {"connect": GDELT_CONNECT_TIMEOUT_SECONDS, "read": GDELT_READ_TIMEOUT_SECONDS}, "transport_timeout_seconds": None, "attempt_duration_seconds": None, "total_duration_seconds": None, "last_exception_type": None, "last_exception": None, "exception_chain": [], "request_host": "api.gdeltproject.org", "proxy_configured": False, "proxy_hosts": [], "connectivity_probe": None, "fallback_filter_counts": {}}
 _lock = Lock()
 
-FED_TERMS = ("fomc", "federal funds", "monetary policy", "interest rate", "policy rate", "inflation", "balance sheet")
-MACRO_TERMS = ("inflation", "consumer price", "cpi", "payroll", "employment", "unemployment", "federal reserve", "interest rate", "fomc", "treasury")
+FED_TERMS = ("fomc", "federal funds", "monetary policy", "interest rate", "policy rate", "inflation", "balance sheet", "quantitative tightening", "quantitative easing", "reserve balances", "repo operations")
+MACRO_TERMS = ("inflation", "consumer price", "cpi", "ppi", "producer price", "pce", "payroll", "employment", "unemployment", "wage", "compensation", "labor cost", "productivity", "job openings", "federal reserve", "interest rate", "fomc", "treasury", "gross domestic product", "gdp")
 GEO_TERMS = ("war", "invasion", "missile", "military", "airstrike", "attack", "conflict", "sanction", "blockade", "ceasefire", "nuclear", "coup", "strait of hormuz", "taiwan")
-HIGH_RISK_TERMS = ("invasion", "airstrike", "missile attack", "military escalation", "nuclear threat", "strait of hormuz", "major sanctions", "emergency rate hike", "unscheduled fomc")
-CAUTION_TERMS = ("war", "attack", "sanction", "blockade", "tariff", "hawkish", "rate hike", "inflation accelerates", "hotter than expected", "unemployment jumps", "banking crisis", "liquidity crisis")
+HIGH_RISK_TERMS = ("invasion", "airstrike", "missile attack", "missile strike", "military escalation", "nuclear threat", "strait of hormuz", "major sanctions", "emergency rate hike", "unscheduled fomc", "bank collapse", "sovereign default", "exchange insolvency", "exchange hack", "exchange exploit", "bank failure")
+CAUTION_TERMS = ("war", "attack", "sanction", "blockade", "tariff", "hawkish", "rate hike", "inflation accelerates", "hotter than expected", "unemployment jumps", "banking crisis", "liquidity crisis", "oil supply", "shipping disruption", "trade restriction", "export ban", "financial sanctions", "oil export ban", "energy infrastructure attack")
+
+# A geopolitical headline is retained only when it has an identifiable transmission
+# channel to financial markets. Generic violence, crime, local politics and social
+# disputes are deliberately excluded even when they contain words such as war/conflict.
+MARKET_CHANNEL_TERMS = (
+    "oil", "crude", "brent", "wti", "natural gas", "lng", "energy supply", "energy market",
+    "strait of hormuz", "red sea", "suez canal", "shipping route", "maritime trade",
+    "supply chain", "global trade", "trade route", "export ban", "trade restriction",
+    "tariff", "financial sanctions", "secondary sanctions", "central bank", "interest rate",
+    "inflation", "currency", "foreign exchange", "treasury", "bond market", "stock market",
+    "financial market", "banking system", "liquidity", "sovereign debt", "default",
+    "bitcoin", "crypto", "cryptocurrency", "digital asset", "stablecoin", "crypto exchange",
+    "etf", "sec", "cftc", "crypto regulation", "token", "blockchain", "solana", "hyperliquid",
+)
+DIRECT_MARKET_TERMS = (
+    "central bank", "fomc", "federal reserve", "interest rate", "inflation", "cpi", "ppi",
+    "pce", "payroll", "unemployment", "employment report", "gdp", "treasury yield",
+    "bond auction", "bank failure", "bank collapse", "liquidity crisis", "credit crunch",
+    "sovereign default", "debt ceiling", "financial sanctions", "tariff", "trade war",
+    "crypto regulation", "bitcoin etf", "spot etf", "stablecoin", "crypto exchange",
+    "exchange hack", "exchange exploit", "exchange insolvency", "digital asset",
+    "bitcoin", "ethereum", "solana", "hyperliquid",
+)
+GEO_ESCALATION_TERMS = (
+    "war", "invasion", "missile", "airstrike", "military escalation", "blockade",
+    "sanction", "sanctions", "troops crossed", "strait of hormuz", "red sea", "naval attack",
+    "port closed", "shipping attacked", "energy infrastructure", "oil facility", "pipeline",
+)
+BLS_RELEASE_TERMS = ("consumer price", "cpi", "producer price", "ppi", "employment situation", "payroll", "unemployment", "job openings", "wages", "compensation costs", "productivity", "labor costs", "import prices", "export prices")
+FED_EVENT_TERMS = ("statement", "decision", "rate", "projections", "minutes", "monetary policy", "balance sheet", "reserve", "repo", "discount rate", "guidance", "policy implementation")
 
 
 def _published(entry):
@@ -96,11 +126,47 @@ def _category(text, source):
     t = text.lower()
     if source == "FED" or any(x in t for x in ("fomc", "federal reserve", "interest rate", "monetary policy", "treasury")):
         return "POLÍTICA MONETÁRIA"
-    if source == "BLS" or any(x in t for x in ("cpi", "inflation", "payroll", "employment", "unemployment")):
+    if source in ("BLS", "BLS API") or any(x in t for x in ("cpi", "inflation", "payroll", "employment", "unemployment", "producer price", "pce")):
         return "INFLAÇÃO / EMPREGO"
+    if source == "BEA" or any(x in t for x in ("gross domestic product", "gdp", "pce")):
+        return "DADOS MACROECONÔMICOS"
+    if any(x in t for x in ("crypto", "cryptocurrency", "bitcoin", "digital asset", "stablecoin", "solana", "hyperliquid", "blockchain")):
+        return "MERCADO CRIPTO"
+    if any(x in t for x in ("bank", "liquidity", "credit crunch", "sovereign debt", "default", "financial sanctions")):
+        return "SISTEMA FINANCEIRO / LIQUIDEZ"
     if any(x in t for x in GEO_TERMS):
-        return "GEOPOLÍTICA"
-    return "MACROECONOMIA"
+        return "GEOPOLÍTICA / COMÉRCIO / ENERGIA"
+    return "MERCADOS FINANCEIROS"
+
+
+def is_market_relevant(item_or_text, source=None):
+    """Strict market-impact gate shared by ingestion and historical cleanup."""
+    if isinstance(item_or_text, dict):
+        item = item_or_text
+        if item.get("market_relevant") is True:
+            return True
+        text = f"{item.get('title', '')} {item.get('summary', '')}"
+        source = str(item.get("source", source or ""))
+        category = str(item.get("category", ""))
+        # Official numeric observations are retained as macro indicators, not news.
+        if source in ("BLS API", "BEA") or category in ("DADO ECONÔMICO", "PCE / PIB — DADO OFICIAL"):
+            return True
+    else:
+        text = str(item_or_text or "")
+        category = ""
+    t = text.lower()
+    src = str(source or "")
+    if src == "FED":
+        return any(term in t for term in FED_TERMS) and any(term in t for term in FED_EVENT_TERMS)
+    if src == "BLS":
+        return any(term in t for term in BLS_RELEASE_TERMS)
+    if src in ("GDELT", "BBC World RSS (fallback)"):
+        direct = any(term in t for term in DIRECT_MARKET_TERMS)
+        geopolitical = any(term in t for term in GEO_ESCALATION_TERMS)
+        transmission = any(term in t for term in MARKET_CHANNEL_TERMS)
+        return direct or (geopolitical and transmission)
+    # Unknown news sources must explicitly identify a financial/crypto market channel.
+    return any(term in t for term in DIRECT_MARKET_TERMS) or any(term in t for term in MARKET_CHANNEL_TERMS)
 
 
 def _normalize_date(value):
@@ -125,17 +191,16 @@ def _item(title, url, source, published_at=None, summary=""):
     title = re.sub(r"\s+", " ", str(title or "")).strip()[:400]
     if not title:
         return None
-    text = f"{title} {summary}".lower()
-    category = _category(text, source)
-    if source == "GDELT" and not any(term in text for term in GEO_TERMS):
+    combined = f"{title} {summary}"
+    if not is_market_relevant(combined, source):
         return None
-    if source == "FED" and not any(term in text for term in FED_TERMS):
-        return None
-    if source == "BLS" and not any(term in text for term in MACRO_TERMS):
-        return None
+    category = _category(combined, source)
     return {
         "title": title, "url": str(url or ""), "source": source,
-        "category": category, "severity": _severity(text),
+        "category": category, "severity": _severity(combined),
+        "market_relevant": True,
+        "impact_channel": category,
+        "direction": "INDEFINIDO",
         "published_at": _normalize_date(published_at),
         "fetched_at": datetime.now(timezone.utc).isoformat(),
         "summary": re.sub(r"\s+", " ", str(summary or "")).strip()[:800],
@@ -245,8 +310,8 @@ def _fetch_bls_latest():
             else:
                 summary += " Variação mensal/anual indisponível por falta de período comparável."
         out.append({"title": title, "url": "https://www.bls.gov/data/" + sid, "source": "BLS API",
-                    "category": "DADO ECONÔMICO", "severity": "INFORMATIVO",
-                    "published_at": None, "event_date": observation,
+                    "category": "DADO ECONÔMICO", "severity": "INFORMATIVO", "market_relevant": True,
+                    "impact_channel": "INFLAÇÃO / EMPREGO", "direction": "INDEFINIDO", "published_at": None, "event_date": observation,
                     "fetched_at": datetime.now(timezone.utc).isoformat(), "summary": summary})
     if not out:
         raise RuntimeError("BLS API não retornou observações mensais utilizáveis.")
@@ -390,7 +455,7 @@ def _bea_nipa_items_live():
                 if changes:
                     summary += " Variação do índice: " + "; ".join(changes) + "."
         out.append({"title": label, "url": url, "source": "BEA", "category": "PCE / PIB — DADO OFICIAL",
-                    "severity": "INFORMATIVO", "published_at": None, "event_date": period,
+                    "severity": "INFORMATIVO", "market_relevant": True, "impact_channel": "DADOS MACROECONÔMICOS", "direction": "INDEFINIDO", "published_at": None, "event_date": period,
                     "event_type": "OBSERVATION", "fetched_at": datetime.now(timezone.utc).isoformat(),
                     "summary": summary})
 
@@ -671,9 +736,9 @@ def _gdelt_cached_items():
 def _gdelt_geopolitics():
     """Fetch GDELT with persistent cooldown, no retry on 429, and stale context cache."""
     _load_gdelt_state()
-    query = '(war OR invasion OR missile OR airstrike OR sanctions OR blockade OR "military escalation" OR "strait of hormuz" OR taiwan)'
+    query = '("central bank" OR FOMC OR "interest rate" OR inflation OR CPI OR PCE OR payroll OR unemployment OR GDP OR "treasury yield" OR "bank failure" OR "liquidity crisis" OR tariff OR sanctions OR "oil supply" OR "shipping disruption" OR bitcoin OR cryptocurrency OR "digital asset" OR stablecoin OR "crypto exchange" OR "spot ETF" OR "crypto regulation" OR war OR invasion OR missile OR airstrike OR blockade OR "Strait of Hormuz" OR Taiwan)'
     params = {"query": query, "mode": "ArtList", "format": "json",
-              "timespan": "24h", "maxrecords": 25, "sort": "DateDesc"}
+              "timespan": "24h", "maxrecords": 50, "sort": "DateDesc"}
     effective_timeout = (GDELT_CONNECT_TIMEOUT_SECONDS, GDELT_READ_TIMEOUT_SECONDS)
     started_total = time.monotonic()
     _gdelt_diagnostics.update(
@@ -838,8 +903,10 @@ def _geopolitical_rss_fallback():
         if not any(term in text for term in GEO_TERMS):
             continue
         counts["geopolitical_matches"] += 1
-        # A geopolitical keyword alone is insufficient: require a concrete event/action.
+        # Require both a concrete event and a plausible transmission path to markets.
         if not any(term in text for term in GEO_EVENT_ACTION_TERMS):
+            continue
+        if not is_market_relevant(item):
             continue
         counts["action_matches"] += 1
         if not published:
@@ -989,6 +1056,8 @@ def collect(force=False):
             if fallback_items:
                 errors.append(f"GDELT: fonte primária indisponível; BBC World RSS forneceu {len(fallback_items)} notícias de contexto, sem substituir a cobertura primária")
 
+        # Final defense-in-depth gate: irrelevant headlines never reach /macro or history.
+        items = [item for item in items if is_market_relevant(item)]
         dedup, seen_exact, seen_urls, seen_titles = [], set(), set(), set()
         for item in items:
             url_key = _canonical_news_url(item.get("url"))

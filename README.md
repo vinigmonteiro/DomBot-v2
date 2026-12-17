@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.11.6 — Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.12.0 — Macro Market-Relevance / Swing & Position / PAPER ONLY
 
 ## Escopo operacional
 - **Swing Trade:** decisão em candles fechados de 4h, com confirmação diária (1d).
@@ -14,7 +14,7 @@
 - Quando Hyperliquid falhar, a série Binance validada pela Coinbase pode alimentar a análise; quando Binance falhar, Hyperliquid continua como série de análise, validada pela Coinbase. A contingência e a fonte que falhou são registradas em `/saude`.
 - Coinbase 4h é agregada a partir de quatro candles 1h completos; candles 1m são consultados nativamente; Position semanal continua derivada de candles diários completos.
 
-## Carteira inicial 2.11.0 (preservada na 2.11.6)
+## Carteira inicial 2.11.0 (preservada na 2.12.0)
 - Caixa: **US$ 500,00**.
 - HYPE: **19,08 unidades**, custo médio **US$ 37,89** (custo total US$ 722,9412).
 - SOL: **0**; BTC: **0**.
@@ -57,7 +57,7 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 - O ZIP não inclui banco de dados nem credenciais.
 
 ## Verificação após deploy
-1. `/saude`: confirmar 2.11.6, PAPER, monitor 1m e scanner de oportunidades ativos, seis snapshots por ciclo, Swing + Position e Day Trade desativado.
+1. `/saude`: confirmar 2.12.0, PAPER, monitor 1m e scanner de oportunidades ativos, seis snapshots por ciclo, Swing + Position e Day Trade desativado.
 2. `/mercado`: confirmar horário de leitura recente e preços 1m validados para SOL, HYPE e BTC.
 3. `/carteira`: confirmar US$ 500, 19,08 HYPE, SOL 0 e BTC 0.
 4. `/risco`: confirmar 10%, alocação 15%, risco agregado 5%, até 5 posições e RR 2:1.
@@ -67,6 +67,15 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 
 **PAPER ONLY. Não habilite execução real.**
 
+
+## 2.12.0 — Macro Intelligence com filtro de relevância financeira
+- Notícias de GDELT e BBC fallback só entram no `/macro` e no histórico quando existe ligação identificável com mercados financeiros/cripto ou canal de transmissão geopolítico plausível (energia, petróleo/gás, rotas marítimas, comércio, cadeias de suprimento, sanções financeiras, juros, câmbio, bancos/liquidez, dívida soberana, regulação e criptoativos).
+- Notícias de crime local, conflitos sociais/pessoais, política local e violência sem transmissão financeira são descartadas.
+- FED, BLS e BEA continuam como fontes oficiais de política monetária e indicadores macroeconômicos; observações oficiais permanecem identificadas como dados, não como notícias.
+- Eventos retidos recebem canal de impacto e direção `INDEFINIDO` quando não há evidência suficiente para atribuir direção. O classificador não presume causalidade.
+- O GDELT passou a pesquisar também eventos financeiros e cripto, além de geopolítica; BBC continua fallback de contexto e não conta como cobertura primária.
+- `/noticias` remove do histórico persistente registros antigos que não atendem à nova política. Não há alteração de esquema, carteira, trades, posições ou dados de risco.
+- O feed auxiliar usado como veto de notícias também passou a aplicar o filtro de relevância, reduzindo bloqueios por notícias locais sem relação com o ativo.
 
 ## 2.11.5 — relatórios consistentes
 - `/oportunidades`, `/diagnostico` e `/relatorio` compartilham o mesmo snapshot persistido do scanner de 60s.

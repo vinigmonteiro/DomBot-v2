@@ -14,8 +14,9 @@ import os
 
 import pandas as pd
 import requests
+from .version import APP_VERSION
 
-HEADERS = {"User-Agent": "DomBot-Intelligence/2.6.2-paper", "Content-Type": "application/json"}
+HEADERS = {"User-Agent": f"DomBot-Intelligence/{APP_VERSION}-paper", "Content-Type": "application/json"}
 HYPERLIQUID_URL = "https://api.hyperliquid.xyz/info"
 BINANCE_DATA_URL = "https://data-api.binance.vision"
 COINBASE_DATA_URL = "https://api.exchange.coinbase.com"
@@ -287,7 +288,7 @@ def _coinbase_candles_window(asset, interval, start, end):
             params={"granularity": source_seconds,
                     "start": pd.to_datetime(cursor, unit="s", utc=True).isoformat(),
                     "end": pd.to_datetime(chunk_end, unit="s", utc=True).isoformat()},
-            headers={"User-Agent": "DomBot-Intelligence/2.11.7-paper", "Accept": "application/json"},
+            headers={"User-Agent": f"DomBot-Intelligence/{APP_VERSION}-paper", "Accept": "application/json"},
             timeout=(5, 15),
         )
         payload = response.json()

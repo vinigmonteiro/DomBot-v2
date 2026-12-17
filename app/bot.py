@@ -550,7 +550,7 @@ async def macro(u, c):
         if data.get("errors"):
             lines.append("\nFontes com falha: " + " | ".join(data["errors"][:4]))
         for item in data.get("items", [])[:12]:
-            detail = f"\n[{item['severity']}] {item['category']} — {item['title']}"
+            detail = f"\n[{item['severity']}] RELEVANTE AO MERCADO | {item['category']} — {item['title']}"
             if item.get("summary"):
                 detail += f"\nDetalhe: {item['summary']}"
             detail += f"\nFonte: {item['source']} | {item['url']}"

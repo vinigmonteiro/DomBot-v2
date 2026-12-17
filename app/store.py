@@ -533,12 +533,30 @@ def opportunity_events(symbol, limit=8):
                          (symbol.upper(), int(limit))).fetchall()
 
 
+def _prune_irrelevant_macro_events(conn):
+    """Remove legacy history rows that fail the current market-relevance policy."""
+    from .macro import is_market_relevant
+    rows = conn.execute("SELECT id,source,category,severity,title,url,published_at,summary FROM macro_events").fetchall()
+    stale_ids = []
+    for row in rows:
+        item = {key: row[key] for key in row.keys()}
+        if not is_market_relevant(item):
+            stale_ids.append((int(row["id"]),))
+    if stale_ids:
+        conn.executemany("DELETE FROM macro_events WHERE id=?", stale_ids)
+    return len(stale_ids)
+
+
 def record_macro_events(items):
-    """Persist newly observed macro/geopolitical items without duplicating source URLs."""
+    """Persist only market-relevant events and prune irrelevant legacy headlines."""
+    from .macro import is_market_relevant
     now = datetime.now(timezone.utc).isoformat()
     added = 0
     with db() as c:
+        _prune_irrelevant_macro_events(c)
         for item in items or []:
+            if not is_market_relevant(item):
+                continue
             url = str(item.get("url") or "")
             if not url:
                 continue
@@ -546,11 +564,12 @@ def record_macro_events(items):
                 "INSERT OR IGNORE INTO macro_events(source,category,severity,title,url,published_at,first_seen_at,summary) VALUES(?,?,?,?,?,?,?,?)",
                 (str(item.get("source", "")), str(item.get("category", "")),
                  str(item.get("severity", "")), str(item.get("title", ""))[:400], url,
-                 str(item.get("published_at", now)), now, str(item.get("summary", ""))[:800]))
+                 str(item.get("published_at", now) or now), now, str(item.get("summary", ""))[:800]))
             added += max(0, cur.rowcount)
     return added
 
 
 def recent_macro_events(limit=20):
     with db() as c:
+        _prune_irrelevant_macro_events(c)
         return c.execute("SELECT * FROM macro_events ORDER BY first_seen_at DESC LIMIT ?", (int(limit),)).fetchall()

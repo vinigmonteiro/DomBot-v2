@@ -1,75 +1,84 @@
+"""Market-relevant RSS risk vetoes for DomBot (PAPER only)."""
 import feedparser
 import re
 import requests
 from .version import APP_VERSION
+from .macro import is_market_relevant
 
-FEEDS=[
-    "https://www.coindesk.com/arc/outboundfeeds/rss/",
-    "https://cointelegraph.com/rss",
-    "https://www.federalreserve.gov/feeds/press_all.xml",
+FEEDS = [
+    ("https://www.coindesk.com/arc/outboundfeeds/rss/", "CRYPTO RSS"),
+    ("https://cointelegraph.com/rss", "CRYPTO RSS"),
+    ("https://www.federalreserve.gov/feeds/press_all.xml", "FED"),
 ]
-TERMS=("bitcoin","btc","crypto","solana","sol","hyperliquid","hype","fed","federal reserve",
-       "interest rate","inflation","war","sanction","iran","ukraine","china","etf","treasury")
-SEVERE_RISK_TERMS=(
+SEVERE_RISK_TERMS = (
     "hack", "hacked", "exploit", "security breach", "breach", "insolvency", "bankruptcy",
     "bankrupt", "delisting", "delist", "withdrawals suspended", "withdrawal suspension",
-    "outage", "depeg", "fraud", "charges filed", "sanction", "ban", "lawsuit",
+    "outage", "depeg", "fraud", "sanction", "ban", "lawsuit", "liquidation",
 )
-ASSET_TERMS={
+ASSET_TERMS = {
     "SOL": ("solana",),
-    "HYPE": ("hyperliquid", "hype"),
+    "HYPE": ("hyperliquid",),
     "BTC": ("bitcoin", "btc"),
 }
+MARKET_WIDE_TERMS = (
+    "crypto market", "digital asset market", "stablecoin", "federal reserve",
+    "financial sanctions", "banking crisis", "liquidity crisis", "oil supply disruption",
+)
+
 
 def headlines(limit=10):
-    out=[]; seen=set()
-    for url in FEEDS:
+    """Fetch only headlines with an explicit financial/crypto market connection."""
+    out = []
+    seen = set()
+    for url, source in FEEDS:
         try:
             response = requests.get(
-                url, headers={"User-Agent": "DomBot-Intelligence/2.6.3"},
+                url,
+                headers={"User-Agent": f"DomBot-Intelligence/{APP_VERSION}-paper"},
                 timeout=(3, 5),
             )
             response.raise_for_status()
             feed = feedparser.parse(response.content)
             for entry in feed.entries:
-                title=getattr(entry,"title","")
-                summary=getattr(entry,"summary","")
-                text=(title+" "+summary).lower()
-                if not any(term in text for term in TERMS):
+                title = getattr(entry, "title", "")
+                summary = getattr(entry, "summary", "")
+                text = f"{title} {summary}"
+                if not is_market_relevant(text, source):
                     continue
-                link=getattr(entry,"link","")
+                link = getattr(entry, "link", "")
                 if link and link not in seen:
-                    seen.add(link); out.append((title,link))
+                    seen.add(link)
+                    out.append((title, link))
         except Exception:
             continue
     return out[:limit]
 
-def severe_news_alerts(items=None):
-    """Return conservative asset-specific alerts from severe RSS headline keywords.
 
-    This is a heuristic safety veto, not sentiment scoring or a source of trade signals.
-    It never creates a buy signal; it only blocks a new entry when a severe, relevant
-    risk term appears in a matching headline.
-    """
+def severe_news_alerts(items=None):
+    """Return asset-specific severe market alerts; this is a blocking veto only."""
     items = headlines(20) if items is None else items
-    alerts={asset:[] for asset in ASSET_TERMS}
-    market_wide=[]
+    alerts = {asset: [] for asset in ASSET_TERMS}
+    market_wide = []
     for title, _url in items:
-        text=title.lower()
-        matched=[term for term in SEVERE_RISK_TERMS if re.search(r"(?<![a-z])" + re.escape(term) + r"(?![a-z])", text)]
+        text = title.lower()
+        if not is_market_relevant(text, "CRYPTO RSS"):
+            continue
+        matched = [term for term in SEVERE_RISK_TERMS
+                   if re.search(r"(?<![a-z])" + re.escape(term) + r"(?![a-z])", text)]
         if not matched:
             continue
         for asset, terms in ASSET_TERMS.items():
             if any(re.search(r"(?<![a-z])" + re.escape(term) + r"(?![a-z])", text) for term in terms):
                 alerts[asset].append(title)
-        if any(re.search(r"(?<![a-z])" + re.escape(term) + r"(?![a-z])", text) for term in ("crypto market", "digital asset market", "stablecoin", "federal reserve", "sanction")):
+        if any(term in text for term in MARKET_WIDE_TERMS):
             market_wide.append(title)
     if market_wide:
         for asset in alerts:
             alerts[asset].extend(market_wide)
-    return {asset:list(dict.fromkeys(titles)) for asset,titles in alerts.items()}
+    return {asset: list(dict.fromkeys(titles)) for asset, titles in alerts.items()}
+
 
 def macro():
     return ("Radar macro: comunicados oficiais do Federal Reserve, CPI/PCE, payroll, DXY, "
-            "Treasuries, liquidez e eventos geopolíticos. RSS é contexto auxiliar e não confirmação "
-            "de causalidade nem sinal autônomo de compra.")
+            "Treasuries, liquidez, regulação e eventos geopolíticos com canal financeiro identificável. "
+            "RSS é contexto auxiliar e não confirmação de causalidade nem sinal autônomo de compra.")
