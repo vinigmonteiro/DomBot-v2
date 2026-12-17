@@ -1,3 +1,7 @@
+# DomBot Intelligence 2.12.12
+
+Correção da auditoria independente Coinbase para divergências em qualquer campo OHLC. A auditoria permanece diagnóstica e não libera sinais automaticamente. Consulte `RELEASE_NOTES_2.12.12.md`.
+
 # DomBot Intelligence 2.12.11 — Stability & Data Integrity / Swing & Position / PAPER ONLY
 
 

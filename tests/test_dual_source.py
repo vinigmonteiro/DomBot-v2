@@ -255,6 +255,22 @@ class CoinbaseAuditTests(unittest.TestCase):
         self.assertIn("Coinbase mais próxima de Binance", note)
         self.assertIn("nem libera backtest/entradas", note)
 
+    def test_coinbase_audit_runs_when_only_high_or_low_diverges(self):
+        hl = self._frame([100.0] * 5)
+        bn = self._frame([100.0] * 5)
+        cb = self._frame([100.0] * 5)
+        # Keep close identical: the operational validator still flags the wick.
+        hl.loc[2:3, "high"] = hl.loc[2:3, "high"] * 1.08
+        cb.loc[2:3, "high"] = bn.loc[2:3, "high"] * 1.001
+        with self.assertRaisesRegex(RuntimeError, "Divergência entre Hyperliquid e Binance"):
+            market._validate_cross_source(hl, bn, "SOL", "15m")
+        with patch.object(market, "_coinbase_candles_window", return_value=(cb, "SOL-USD")) as fetch:
+            note = market._coinbase_audit_text(hl, bn, "SOL", "15m", RuntimeError("OHLC divergence"))
+        fetch.assert_called_once()
+        self.assertIn("AUDITORIA COINBASE", note)
+        self.assertIn("campos divergentes HIGH", note)
+        self.assertIn("Coinbase mais próxima de Binance", note)
+
     def test_coinbase_audit_reports_no_consensus_when_all_three_differ(self):
         hl = self._frame([67.385])
         bn = self._frame([61.980])

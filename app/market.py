@@ -531,48 +531,65 @@ def volume_validation(asset, interval, primary_frame):
 
 
 def _coinbase_audit_text(primary, secondary, asset, interval, error):
-    """Compare Coinbase with both feeds at timestamps where HL/Binance disagree.
+    """Compare Coinbase against every OHLC field at discrepant timestamps.
 
-    This is diagnostic only: it never changes the selected source, quarantines a
-    candle, or unblocks the market/backtest. Two-source agreement is reported as
-    a consensus clue, not proof that either feed is correct.
+    The operational validator checks open/high/low/close. The audit must use
+    exactly the same definition; a close-only prefilter can otherwise skip
+    Coinbase when the disagreement is isolated to a wick (high/low) or open.
+    This remains diagnostic only and never selects a source or unblocks trades.
     """
     try:
-        left = primary[["time", "close"]].rename(columns={"close": "hl_close"})
-        right = secondary[["time", "close"]].rename(columns={"close": "bn_close"})
-        common = left.merge(right, on="time", how="inner").sort_values("time")
-        common["hl_bn_pct"] = (common.hl_close / common.bn_close - 1).abs() * 100
-        bad = common.loc[common.hl_bn_pct > MAX_CROSS_SOURCE_DIVERGENCE_PCT]
+        fields = ("open", "high", "low", "close")
+        left = primary[["time", *fields]].rename(
+            columns={field: f"{field}_primary" for field in fields})
+        right = secondary[["time", *fields]].rename(
+            columns={field: f"{field}_secondary" for field in fields})
+        common = left.merge(right, on="time", how="inner", validate="one_to_one").sort_values("time")
+        if common.empty:
+            return f" | Auditoria Coinbase indisponível: nenhuma timestamp comum para investigar; validação original: {error}"
+        common["ohlc_divergence_pct"] = [
+            max(_symmetric_price_delta_pct(row[f"{field}_primary"], row[f"{field}_secondary"])
+                for field in fields)
+            for _, row in common.iterrows()
+        ]
+        bad = common.loc[common.ohlc_divergence_pct > MAX_CROSS_SOURCE_DIVERGENCE_PCT]
         if bad.empty:
-            return f" | Coinbase audit não executada: {error}"
+            return (" | Auditoria Coinbase não executada: divergência OHLC não reproduzida "
+                    "na interseção de timestamps; série permanece bloqueada pela validação original.")
         step = GRANULARITY[interval]
         start = bad.time.min() - pd.Timedelta(seconds=step)
         end = bad.time.max() + pd.Timedelta(seconds=step * 2)
         cb, product = _coinbase_candles_window(asset, interval, start, end)
-        joined = bad.merge(cb[["time", "close"]].rename(columns={"close": "cb_close"}),
-                           on="time", how="left")
+        joined = bad.merge(cb[["time", *fields]].rename(
+            columns={field: f"{field}_coinbase" for field in fields}),
+            on="time", how="left", validate="one_to_one")
         details = []
         for _, row in joined.iterrows():
             stamp = row.time.isoformat()
-            if pd.isna(row.get("cb_close")):
-                details.append(f"{stamp}: Coinbase sem candle correspondente")
+            if any(pd.isna(row.get(f"{field}_coinbase")) for field in fields):
+                details.append(f"{stamp}: Coinbase sem candle OHLC correspondente")
                 continue
-            hl, bn, cbv = float(row.hl_close), float(row.bn_close), float(row.cb_close)
-            d_hc = abs(hl / cbv - 1) * 100
-            d_bc = abs(bn / cbv - 1) * 100
-            if d_hc <= MAX_CROSS_SOURCE_DIVERGENCE_PCT and d_bc > MAX_CROSS_SOURCE_DIVERGENCE_PCT:
+            primary_row = {field: float(row[f"{field}_primary"]) for field in fields}
+            secondary_row = {field: float(row[f"{field}_secondary"]) for field in fields}
+            coinbase_row = {field: float(row[f"{field}_coinbase"]) for field in fields}
+            d_pc = _ohlc_consensus_pct(primary_row, coinbase_row)
+            d_sc = _ohlc_consensus_pct(secondary_row, coinbase_row)
+            if d_pc <= MAX_CROSS_SOURCE_DIVERGENCE_PCT and d_sc > MAX_CROSS_SOURCE_DIVERGENCE_PCT:
                 clue = "Coinbase mais próxima de Hyperliquid; Binance é a discrepante no par"
-            elif d_bc <= MAX_CROSS_SOURCE_DIVERGENCE_PCT and d_hc > MAX_CROSS_SOURCE_DIVERGENCE_PCT:
+            elif d_sc <= MAX_CROSS_SOURCE_DIVERGENCE_PCT and d_pc > MAX_CROSS_SOURCE_DIVERGENCE_PCT:
                 clue = "Coinbase mais próxima de Binance; Hyperliquid é a discrepante no par"
-            elif d_hc <= MAX_CROSS_SOURCE_DIVERGENCE_PCT and d_bc <= MAX_CROSS_SOURCE_DIVERGENCE_PCT:
+            elif d_pc <= MAX_CROSS_SOURCE_DIVERGENCE_PCT and d_sc <= MAX_CROSS_SOURCE_DIVERGENCE_PCT:
                 clue = "as três fontes concordam dentro do limite neste candle"
             else:
                 clue = "sem consenso de duas fontes dentro do limite"
+            divergent_fields = [field.upper() for field in fields
+                                if _symmetric_price_delta_pct(row[f"{field}_primary"], row[f"{field}_secondary"])
+                                > MAX_CROSS_SOURCE_DIVERGENCE_PCT]
             details.append(
-                f"{stamp}: HL {hl:.8f} | Binance {bn:.8f} | Coinbase {cbv:.8f} "
-                f"(HL/CB {d_hc:.3f}%; BN/CB {d_bc:.3f}%) — {clue}"
+                f"{stamp}: campos divergentes {','.join(divergent_fields)}; "
+                f"primária/CB {d_pc:.3f}%; secundária/CB {d_sc:.3f}% — {clue}"
             )
-        return (f" | AUDITORIA COINBASE ({product}, somente leitura): " + " ; ".join(details) +
+        return (f" | AUDITORIA COINBASE ({product}, OHLC completo, somente leitura): " + " ; ".join(details) +
                 ". Diagnóstico não escolhe fonte nem libera backtest/entradas automaticamente.")
     except Exception as audit_exc:
         return f" | Auditoria Coinbase indisponível: {type(audit_exc).__name__}: {audit_exc}."
