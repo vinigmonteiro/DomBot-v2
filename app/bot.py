@@ -691,7 +691,7 @@ async def backtest(u, c):
         lines = [
             "🧪 DOMBOT — BACKTEST WALK-FORWARD",
             "🧪 Ambiente: PAPER | Sem look-ahead | Entradas no candle seguinte",
-            "🛡️ Swing (4h/1d) + Position (1d/1w) | Day Trade desativado | Stop prioritário | Taxas + slippage: 10 bps por lado",
+            "🛡️ Swing (4h/1d) + Position (1d/1w) | Day Trade desativado | Stop prioritário | Taxa: 10 bps + slippage: 10 bps por lado",
             "",
             "━━━━━━━━━━━━━━━━━━━━",
             "1. INTEGRIDADE HISTÓRICA",
@@ -739,10 +739,21 @@ async def backtest(u, c):
                 )
 
         portfolio_stats = report.get("_PORTFOLIO", {})
+        parity = report.get("_PARITY", {})
+        lines += [
+            "", "━━━━━━━━━━━━━━━━━━━━", "2. PARIDADE DOS PARÂMETROS", "━━━━━━━━━━━━━━━━━━━━",
+            f"Score mínimo: {parity.get('score_minimum', 'N/D')} | stop inicial: {parity.get('stop_atr_multiple', 'N/D')} ATR",
+            f"Parcial: {parity.get('partial_fraction', 0):.0%} em +{parity.get('partial_at_r', 0)}R | trailing: {parity.get('trailing_atr_multiple', 0)} ATR após +{parity.get('trailing_start_r', 0)}R",
+            f"Taxa: {parity.get('fee_bps_per_side', 0):.0f} bps/lado | slippage: {parity.get('slippage_bps_per_side', 0):.0f} bps/lado",
+            "Macro histórico: não reaplicado sem snapshots históricos (o macro atual não é projetado para o passado).",
+        ]
+        for asset, timeframes in parity.get("latest_candles", {}).items():
+            lines.append(f"Últimos candles {asset}: 4h {timeframes.get('4h', 'N/D')} | 1d {timeframes.get('1d', 'N/D')} | 1w {timeframes.get('1w', 'N/D')}")
+
         for asset, modes in report.items():
-            if asset == "_PORTFOLIO":
+            if asset.startswith("_"):
                 continue
-            lines += ["", "━━━━━━━━━━━━━━━━━━━━", f"2. RESULTADOS — {asset}", "━━━━━━━━━━━━━━━━━━━━"]
+            lines += ["", "━━━━━━━━━━━━━━━━━━━━", f"3. RESULTADOS — {asset}", "━━━━━━━━━━━━━━━━━━━━"]
             for mode, label in (("SWING", "SWING TRADE"), ("POSITION", "POSITION TRADE")):
                 stats = modes[mode]
                 lines.append(f"📌 {label}")
@@ -828,7 +839,7 @@ async def backtest(u, c):
         lines += [
             "",
             "━━━━━━━━━━━━━━━━━━━━",
-            "3. SIMULAÇÃO DE CARTEIRA COMPARTILHADA",
+            "4. SIMULAÇÃO DE CARTEIRA COMPARTILHADA",
             "━━━━━━━━━━━━━━━━━━━━",
             f"Patrimônio inicial estimado: ${portfolio_stats.get('starting_equity', 0.0):,.2f}",
             f"Patrimônio final estimado: ${portfolio_stats.get('ending_equity', 0.0):,.2f}",
@@ -837,10 +848,13 @@ async def backtest(u, c):
             f"Operações aceitas: {portfolio_stats.get('accepted_trades', 0)} | "
             f"rejeitadas por caixa/limites: {portfolio_stats.get('rejected_trades', 0)} | "
             f"abertas no fim: {portfolio_stats.get('open_at_end', 0)}",
+            f"⚙️ Parâmetros replay: risco {portfolio_stats.get('risk_fraction', 0):.1%} | alocação {portfolio_stats.get('allocation_fraction', 0):.1%} | posições máx. {portfolio_stats.get('max_positions', 0)} | limite agregado {portfolio_stats.get('aggregate_risk_limit', 'N/D')}",
+            f"🌐 Macro histórico: {portfolio_stats.get('macro_replay', 'N/D')}.",
+            f"P&L não realizado estimado das posições abertas: ${portfolio_stats.get('unrealized_pnl', 0.0):,.2f}",
             "⚠️ " + portfolio_stats.get("assumptions", "Premissas indisponíveis."),
             "",
             "━━━━━━━━━━━━━━━━━━━━",
-            "4. MÉTRICAS DE EXCURSÃO E RISCO",
+            "5. MÉTRICAS DE EXCURSÃO E RISCO",
             "━━━━━━━━━━━━━━━━━━━━",
             "• MFE/MAE medidos em preço, percentual e múltiplos do risco inicial (R).",
             "• Resultado em R usa P&L líquido por unidade dividido pelo risco inicial por unidade.",
@@ -848,7 +862,7 @@ async def backtest(u, c):
             "• Teste RSI >= 70 é contrafactual e não altera sinais nem operações.",
             "",
             "━━━━━━━━━━━━━━━━━━━━",
-            "5. REGRAS DA SIMULAÇÃO",
+            "6. REGRAS DA SIMULAÇÃO",
             "━━━━━━━━━━━━━━━━━━━━",
             "• Parcial: 35% em +1R; stop no breakeven após parcial.",
             "• Trailing ATR após +1,5R; stop tem prioridade no candle.",
@@ -861,7 +875,7 @@ async def backtest(u, c):
             "P&L/unidade permanece informativo e não deve ser comparado diretamente entre ativos.",
             "A carteira compartilhada é uma aproximação: sinais de cada ativo/estratégia são gerados "
             "independentemente; inventário inicial é marcado a mercado e mantido como reserva, "
-            "sem vendas discricionárias simuladas. Sem mark-to-market intraperíodo. "
+            "sem vendas discricionárias simuladas. Patrimônio marcado a mercado nos eventos do replay. "
             "Amostras pequenas não permitem conclusões estatísticas.",
         ]
         await send_report_chunks(u.message.reply_text, "\n".join(lines))
