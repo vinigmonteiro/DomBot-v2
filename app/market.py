@@ -287,7 +287,10 @@ def _coinbase_candles_window(asset, interval, start, end):
     rows = []
     # Coinbase returns [time, low, high, open, close, volume], newest first,
     # with a hard limit of 300 buckets per request.
-    while cursor < end_bound:
+    while cursor <= end_bound:
+        # Coinbase's 300-candle cap is inclusive at both time bounds in
+        # practice. Request at most 300 buckets, then advance one full bucket
+        # beyond the previous end so adjacent pages cannot repeat a boundary.
         chunk_end = min(end_bound, cursor + 299 * source_seconds)
         response = _coinbase_get(
             f"{COINBASE_DATA_URL}/products/{product}/candles",
@@ -306,7 +309,7 @@ def _coinbase_candles_window(asset, interval, start, end):
                 rows.append([int(item[0]), item[3], item[2], item[1], item[4], item[5]])
             except (IndexError, TypeError, ValueError):
                 continue
-        cursor = chunk_end
+        cursor = chunk_end + source_seconds
     if not rows:
         raise RuntimeError(f"Coinbase não retornou candles para {product}.")
     frame = _to_frame(rows)
@@ -321,7 +324,9 @@ def _coinbase_candles_window(asset, interval, start, end):
         frame = frame.loc[counts == 4].reset_index()
         frame = frame.loc[(frame.time >= pd.to_datetime(start_ts, unit="s", utc=True)) &
                           (frame.time <= pd.to_datetime(end_ts, unit="s", utc=True))]
-    return frame.sort_values("time").drop_duplicates("time").reset_index(drop=True), product
+    # Never hide duplicate timestamps: _to_frame above rejects duplicates
+    # across pages as well as duplicates within a single Coinbase response.
+    return frame.sort_values("time").reset_index(drop=True), product
 
 
 def _coinbase_candles(asset, interval, limit):
@@ -735,14 +740,19 @@ def _validate_cross_source(primary, secondary, asset, interval, primary_name="Hy
         raise RuntimeError(f"Validação cruzada: intervalo desconhecido {interval}.")
     latest_primary = pd.Timestamp(primary.iloc[-1]["time"])
     latest_secondary = pd.Timestamp(secondary.iloc[-1]["time"])
+    latest_gap_seconds = abs((latest_primary - latest_secondary).total_seconds())
     if latest_primary != latest_secondary:
-        raise RuntimeError(
-            f"Validação cruzada {asset} {interval}: último timestamp diferente "
-            f"({primary_name}={latest_primary.isoformat()}, {secondary_name}={latest_secondary.isoformat()})."
-        )
+        # One venue can publish the just-closed 1m candle slightly before the
+        # other. Validate only the common, closed window ending at the lagging
+        # venue's latest candle. Never bridge gaps or accept a larger delay.
+        if interval != "1m" or latest_gap_seconds > step:
+            raise RuntimeError(
+                f"Validação cruzada {asset} {interval}: último timestamp diferente "
+                f"({primary_name}={latest_primary.isoformat()}, {secondary_name}={latest_secondary.isoformat()})."
+            )
 
     overlap_start = max(pd.Timestamp(primary.iloc[0]["time"]), pd.Timestamp(secondary.iloc[0]["time"]))
-    overlap_end = latest_primary
+    overlap_end = min(latest_primary, latest_secondary)
     elapsed = int((overlap_end - overlap_start).total_seconds())
     if elapsed < 0 or elapsed % step != 0:
         raise RuntimeError(f"Validação cruzada {asset} {interval}: janela temporal não alinhada ao intervalo.")
@@ -825,7 +835,9 @@ def _validate_cross_source(primary, secondary, asset, interval, primary_name="Hy
         "quarantined_count": len(quarantined),
         "historical_coverage_pct": len(common) / len(expected) * 100.0,
         "validated_fields": ["open", "high", "low", "close"],
-        "timestamp_integrity": "complete_consecutive_identical_window",
+        "common_latest": overlap_end.isoformat(),
+        "latest_source_lag_seconds": float(latest_gap_seconds),
+        "timestamp_integrity": "complete_consecutive_common_window" if latest_gap_seconds else "complete_consecutive_identical_window",
     }
 
 

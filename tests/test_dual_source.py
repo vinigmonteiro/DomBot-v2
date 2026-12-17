@@ -52,6 +52,22 @@ class DualSourceTests(unittest.TestCase):
         self.assertEqual(result["common_candles"], 5)
         self.assertLess(result["max_divergence_pct"], 1.0)
 
+    def test_one_candle_publication_lag_is_aligned_only_for_one_minute(self):
+        a, b = self._frame(100, periods=25, interval="1m"), self._frame(100.2, periods=25, interval="1m")
+        b = b.copy()
+        b["time"] = b["time"] + pd.Timedelta(minutes=1)
+        result = market._validate_cross_source(a, b, "SOL", "1m")
+        self.assertEqual(result["common_candles"], 24)
+        self.assertEqual(result["latest_source_lag_seconds"], 60.0)
+        self.assertEqual(result["timestamp_integrity"], "complete_consecutive_common_window")
+
+    def test_more_than_one_minute_publication_lag_fails_closed(self):
+        a, b = self._frame(100, periods=25, interval="1m"), self._frame(100.2, periods=25, interval="1m")
+        b = b.copy()
+        b["time"] = b["time"] + pd.Timedelta(minutes=2)
+        with self.assertRaisesRegex(RuntimeError, "último timestamp diferente"):
+            market._validate_cross_source(a, b, "SOL", "1m")
+
     def test_cross_source_rejects_material_divergence(self):
         a, b = self._frame(102), self._frame(100)
         with self.assertRaisesRegex(RuntimeError, "Divergência entre Hyperliquid e Binance"):
@@ -225,6 +241,47 @@ class CoinbaseAuditTests(unittest.TestCase):
         self.assertEqual(float(frame.iloc[0].high), 102.0)
         self.assertEqual(float(frame.iloc[0].low), 99.0)
         self.assertEqual(float(frame.iloc[0].close), 101.0)
+
+    def test_coinbase_pagination_does_not_repeat_inclusive_page_boundary(self):
+        base = int(datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc).timestamp())
+        step = 900
+        end = base + 300 * step
+        calls = []
+
+        def fake_get(url, *, params=None, headers=None, timeout=None):
+            start_ts = int(pd.Timestamp(params["start"]).timestamp())
+            end_ts = int(pd.Timestamp(params["end"]).timestamp())
+            calls.append((start_ts, end_ts))
+            payload = [
+                [ts, 99, 101, 100, 100, 10]
+                for ts in range(start_ts, end_ts + 1, step)
+            ]
+            return type("Response", (), {"raise_for_status": lambda self: None,
+                                         "json": lambda self: payload})()
+
+        with patch.object(market, "_coinbase_get", side_effect=fake_get):
+            frame, product = market._coinbase_candles_window(
+                "SOL", "15m", pd.to_datetime(base, unit="s", utc=True),
+                pd.to_datetime(end, unit="s", utc=True))
+        self.assertEqual(product, "SOL-USD")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][0], calls[0][1] + step)
+        self.assertEqual(len(frame), 301)
+        self.assertFalse(frame["time"].duplicated().any())
+
+    def test_coinbase_real_duplicate_timestamps_are_not_silently_removed(self):
+        base = int(datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc).timestamp())
+        payload = [
+            [base, 99, 101, 100, 100, 10],
+            [base, 99, 101, 100, 100, 10],
+        ]
+        response = type("Response", (), {"raise_for_status": lambda self: None,
+                                         "json": lambda self: payload})()
+        with patch.object(market, "_coinbase_get", return_value=response):
+            with self.assertRaisesRegex(RuntimeError, "timestamps duplicados"):
+                market._coinbase_candles_window(
+                    "SOL", "15m", pd.to_datetime(base, unit="s", utc=True),
+                    pd.to_datetime(base + 900, unit="s", utc=True))
 
     def test_coinbase_four_hour_candles_are_built_from_four_complete_hourly_candles(self):
         base = int(datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc).timestamp())
