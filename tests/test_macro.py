@@ -147,7 +147,7 @@ class MacroClassificationTests(unittest.TestCase):
                  patch.object(macro, "_gdelt_geopolitics", return_value=[{"title": "cached", "url": "https://example.com", "source": "GDELT", "severity": "BAIXO", "category": "GEOPOLÍTICA", "stale": True}]):
                 result = macro.collect(force=True)
             self.assertEqual(result["sources_ok"], 4)
-            self.assertEqual(result["risk_multiplier"], 0.75)
+            self.assertEqual(result["risk_multiplier"], 1.0)
             self.assertEqual(result["status"], "PARCIAL")
         finally:
             macro._cache.update(old_cache)
@@ -158,8 +158,17 @@ class MacroClassificationTests(unittest.TestCase):
         self.assertEqual(_risk_policy(5, 1, 0)[0], 0.50)
         self.assertEqual(_risk_policy(0, 0, 0)[0], 0.0)
 
-    def test_partial_source_coverage_reduces_risk(self):
-        self.assertEqual(_risk_policy(4, 0, 0)[0], 0.75)
+    def test_partial_source_coverage_without_alerts_does_not_reduce_risk(self):
+        self.assertEqual(_risk_policy(4, 0, 0), (1.0, "SEM ALERTA CLASSIFICADO"))
+
+    def test_partial_source_coverage_with_moderate_alert_reduces_risk(self):
+        self.assertEqual(_risk_policy(4, 0, 1), (0.75, "CAUTELA"))
+
+    def test_partial_source_coverage_with_high_alert_uses_stronger_reduction(self):
+        self.assertEqual(_risk_policy(4, 1, 1), (0.50, "RISCO ELEVADO"))
+
+    def test_zero_primary_sources_remains_fail_closed(self):
+        self.assertEqual(_risk_policy(0, 0, 0), (0.0, "SEM DADOS — NOVAS ENTRADAS BLOQUEADAS"))
 
     def test_bls_cpi_monthly_and_annual_changes_are_computed(self):
         from unittest.mock import patch

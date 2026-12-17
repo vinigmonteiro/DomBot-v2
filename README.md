@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.12.3 — Backtest Accounting Audit / Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.12.4 — Alert-Driven Macro Risk / Swing & Position / PAPER ONLY
 
 
 ## Correções de auditoria do backtest (2.12.3)
@@ -117,3 +117,11 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 ## 2.12.2 — Backtest parity
 
 Consulte `RELEASE_NOTES_2.12.2.md` para as correções do replay de carteira, sizing, correlação, carteira-base, posições abertas no fim da amostra e limitações de replay macro histórico.
+
+
+## 2.12.4 — Multiplicador macro baseado em alertas
+- Cobertura parcial sem alertas moderados/altos: multiplicador **1,00x**.
+- Alerta moderado: **0,75x**.
+- Alerta alto: **0,50x** (prioridade sobre moderado).
+- Nenhuma fonte primária válida: novas entradas permanecem bloqueadas por segurança; isso não é tratado como alerta de mercado.
+- O fallback BBC é contextual e não substitui cobertura primária.

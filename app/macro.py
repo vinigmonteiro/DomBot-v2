@@ -945,13 +945,17 @@ def _geopolitical_rss_fallback():
 
 
 def _risk_policy(sources_ok, high_count, moderate_count):
-    """Conservative policy: macro context can only reduce planned risk."""
+    """Only classified market alerts reduce risk; source coverage alone does not.
+
+    Zero valid primary sources remains fail-closed for new entries. With at least
+    one valid source, partial coverage without a moderate/high alert is neutral.
+    """
     if int(sources_ok) <= 0:
         return 0.0, "SEM DADOS — NOVAS ENTRADAS BLOQUEADAS"
     if int(high_count) > 0:
         return 0.50, "RISCO ELEVADO"
-    if int(moderate_count) > 0 or int(sources_ok) < 5:
-        return 0.75, "CAUTELA" if int(moderate_count) > 0 else "COBERTURA PARCIAL — CAUTELA"
+    if int(moderate_count) > 0:
+        return 0.75, "CAUTELA"
     return 1.0, "SEM ALERTA CLASSIFICADO"
 
 
