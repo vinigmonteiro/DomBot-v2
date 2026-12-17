@@ -102,29 +102,29 @@ class DualSourceTests(unittest.TestCase):
     def test_single_internal_historical_outlier_is_quarantined(self):
         a, b = self._frame(100), self._frame(100)
         a["close"] = a["close"].astype(float)
-        a.loc[2, "close"] = 105.111
+        a.loc[2, ["open", "high", "low", "close"]] = [100.0, 105.111, 99.0, 105.111]
         result = market._validate_cross_source(a, b, "SOL", "15m")
         self.assertEqual(len(result["quarantined_candles"]), 1)
-        self.assertAlmostEqual(result["quarantined_candles"][0]["divergence_pct"], 5.111, places=3)
+        self.assertAlmostEqual(result["quarantined_candles"][0]["divergence_pct"], 4.983643, places=5)
         self.assertLessEqual(result["max_divergence_pct"], 1.0)
 
     def test_multiple_or_adjacent_outliers_still_fail_closed(self):
         a, b = self._frame(100), self._frame(100)
-        a.loc[2, "close"] = 105
-        a.loc[3, "close"] = 104
+        a.loc[2, ["open", "high", "low", "close"]] = [100.0, 105.0, 99.0, 105.0]
+        a.loc[3, ["open", "high", "low", "close"]] = [100.0, 104.0, 99.0, 104.0]
         with self.assertRaisesRegex(RuntimeError, "Divergência entre Hyperliquid e Binance"):
             market._validate_cross_source(a, b, "SOL", "15m")
 
     def test_boundary_outlier_is_not_quarantined(self):
         a, b = self._frame(100), self._frame(100)
-        a.loc[0, "close"] = 105
+        a.loc[0, ["open", "high", "low", "close"]] = [100.0, 105.0, 99.0, 105.0]
         with self.assertRaisesRegex(RuntimeError, "Divergência entre Hyperliquid e Binance"):
             market._validate_cross_source(a, b, "SOL", "15m")
 
     def test_candles_removes_quarantined_outlier_from_primary_analysis_frame(self):
         primary, secondary = self._frame(100), self._frame(100)
         primary["close"] = primary["close"].astype(float)
-        primary.loc[2, "close"] = 105.111
+        primary.loc[2, ["open", "high", "low", "close"]] = [100.0, 105.111, 99.0, 105.111]
         with patch.object(market, "_hyperliquid_candles", return_value=(primary, "SOL/USDC")), \
              patch.object(market, "_binance_candles", return_value=(secondary, "SOLUSDT")):
             result = market.candles("SOL", "15m", 5)
@@ -136,15 +136,15 @@ class DualSourceTests(unittest.TestCase):
     def test_quarantine_that_leaves_too_few_common_candles_fails_closed(self):
         a, b = self._frame(100, periods=3), self._frame(100, periods=3)
         a["close"] = a["close"].astype(float)
-        a.loc[1, "close"] = 105
+        a.loc[1, ["open", "high", "low", "close"]] = [100.0, 105.0, 99.0, 105.0]
         with self.assertRaisesRegex(RuntimeError, "dados insuficientes após quarentena"):
             market._validate_cross_source(a, b, "SOL", "15m")
 
     def test_multiple_separated_historical_outliers_are_quarantined_with_coverage(self):
         a, b = self._frame(100, periods=200), self._frame(100, periods=200)
         a["close"] = a["close"].astype(float)
-        a.loc[40, "close"] = 108.721
-        a.loc[120, "close"] = 104.5
+        a.loc[40, ["open", "high", "low", "close"]] = [100.0, 108.721, 99.0, 108.721]
+        a.loc[120, ["open", "high", "low", "close"]] = [100.0, 104.5, 99.0, 104.5]
         result = market._validate_cross_source(a, b, "SOL", "15m")
         self.assertEqual(result["quarantined_count"], 2)
         self.assertEqual(len(result["quarantined_candles"]), 2)
@@ -154,7 +154,7 @@ class DualSourceTests(unittest.TestCase):
     def test_latest_historical_divergence_is_never_quarantined(self):
         a, b = self._frame(100, periods=200), self._frame(100, periods=200)
         a["close"] = a["close"].astype(float)
-        a.loc[len(a) - 1, "close"] = 108.721
+        a.loc[len(a) - 1, ["open", "high", "low", "close"]] = [100.0, 108.721, 99.0, 108.721]
         with self.assertRaisesRegex(RuntimeError, "Histórico ambíguo"):
             market._validate_cross_source(a, b, "SOL", "15m")
 
@@ -163,6 +163,36 @@ class DualSourceTests(unittest.TestCase):
         a = pd.concat([a, a.iloc[[-1]]], ignore_index=True)
         with self.assertRaisesRegex(RuntimeError, "timestamps duplicados"):
             market._validate_cross_source(a, b, "SOL", "15m")
+
+    def test_cross_source_rejects_missing_timestamp_even_when_inner_overlap_is_large(self):
+        a, b = self._frame(100, periods=20), self._frame(100, periods=20)
+        b = b.drop(index=10).reset_index(drop=True)
+        with self.assertRaisesRegex(RuntimeError, "janela incompleta"):
+            market._validate_cross_source(a, b, "SOL", "15m")
+
+    def test_cross_source_rejects_high_low_divergence_when_close_matches(self):
+        a, b = self._frame(100, periods=20), self._frame(100, periods=20)
+        a["high"] = a["high"].astype(float)
+        a.loc[10, "high"] = 105.0
+        a.loc[11, "high"] = 105.0
+        with self.assertRaisesRegex(RuntimeError, "Divergência entre.*OHLC"):
+            market._validate_cross_source(a, b, "SOL", "15m")
+
+
+    def test_backtest_consensus_repair_rejects_missing_timestamp_window(self):
+        a, b = self._frame(100, periods=20), self._frame(100, periods=20)
+        b = b.drop(index=10).reset_index(drop=True)
+        with self.assertRaisesRegex(RuntimeError, "janela incompleta"):
+            market._backtest_consensus_repair(a, b, "SOL", "15m", RuntimeError("original divergence"))
+
+    def test_to_frame_rejects_duplicate_timestamps_instead_of_deduplicating(self):
+        frame = self._frame(100, periods=5)
+        rows = []
+        for row in frame.itertuples(index=False):
+            rows.append([int(row.time.timestamp()), row.open, row.high, row.low, row.close, row.volume])
+        rows.append(rows[-1])
+        with self.assertRaisesRegex(RuntimeError, "timestamps duplicados"):
+            market._to_frame(rows)
 
 
 if __name__ == "__main__":

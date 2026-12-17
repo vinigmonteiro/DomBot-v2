@@ -8,6 +8,7 @@ class ThreeVenueVolumeValidation2121Tests(unittest.TestCase):
     def setUp(self):
         market._coinbase_volume_cache.clear()
         market._binance_volume_cache.clear()
+        market._last_source_status.clear()
         self.times = pd.date_range("2026-12-01", periods=40, freq="1min", tz="UTC")
         self.primary = pd.DataFrame({"time": self.times, "volume": [100.0] * 39 + [200.0]})
 
@@ -57,6 +58,7 @@ class VolumeIntegrity2127Tests(unittest.TestCase):
     def setUp(self):
         market._coinbase_volume_cache.clear()
         market._binance_volume_cache.clear()
+        market._last_source_status.clear()
         self.times = pd.date_range("2026-12-01", periods=40, freq="1min", tz="UTC")
 
     def tearDown(self):
@@ -107,6 +109,23 @@ class VolumeIntegrity2127Tests(unittest.TestCase):
             result = market.volume_validation("SOL", "1m", primary)
         self.assertEqual(result["status"], "PARTIAL_BINANCE_UNAVAILABLE")
         self.assertIn("binance", result["errors"])
+
+
+    def test_binance_fallback_is_not_mislabeled_as_hyperliquid(self):
+        bn = self._frame()
+        hl = self._frame(volumes=[80.0] * 39 + [160.0])
+        cb = self._frame(volumes=[120.0] * 39 + [240.0])
+        market._set_status("SOL", "1m", {"status": "OK_WITH_FALLBACK", "analysis_source": "Binance", "validation_source": "Coinbase"})
+        with patch.object(market, "_binance_candles", return_value=(bn, "SOLUSDT")), \
+             patch.object(market, "_hyperliquid_candles", return_value=(hl, "SOL/USDC")), \
+             patch.object(market, "_coinbase_candles", return_value=(cb, "SOL-USD")):
+            result = market.volume_validation("SOL", "1m", bn)
+        self.assertIn("binance", result)
+        self.assertIn("hyperliquid", result)
+        self.assertIn("coinbase", result)
+        self.assertAlmostEqual(result["binance"]["ratio"], 2.0)
+        self.assertAlmostEqual(result["hyperliquid"]["ratio"], 2.0)
+        self.assertAlmostEqual(result["coinbase"]["ratio"], 2.0)
 
     def test_negative_volume_is_rejected(self):
         primary = self._frame()

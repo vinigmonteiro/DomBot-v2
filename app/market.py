@@ -191,18 +191,22 @@ def _to_frame(rows, time_unit="s"):
     for col in ("open", "high", "low", "close", "volume"):
         frame[col] = pd.to_numeric(frame[col], errors="coerce")
     frame["time"] = pd.to_datetime(frame["time"], unit=time_unit, utc=True, errors="coerce")
-    frame = frame.dropna().sort_values("time").drop_duplicates("time").reset_index(drop=True)
-    if frame.empty:
-        raise RuntimeError("Nenhum candle válido foi recebido.")
+    if frame.isna().any().any():
+        raise RuntimeError("Candles contêm timestamp ou campo OHLCV nulo/não numérico.")
+    frame = frame.sort_values("time").reset_index(drop=True)
+    if frame["time"].duplicated().any():
+        raise RuntimeError("Candles contêm timestamps duplicados; série rejeitada sem deduplicação silenciosa.")
     valid = (
         (frame[["open", "high", "low", "close"]] > 0).all(axis=1)
         & (frame["volume"] >= 0)
         & (frame["high"] >= frame[["open", "close", "low"]].max(axis=1))
         & (frame["low"] <= frame[["open", "close", "high"]].min(axis=1))
     )
-    frame = frame.loc[valid].reset_index(drop=True)
+    if not bool(valid.all()):
+        bad = int((~valid).sum())
+        raise RuntimeError(f"Candles contêm {bad} linha(s) com OHLCV inválido; série rejeitada.")
     if frame.empty:
-        raise RuntimeError("Candles recebidos com OHLCV inválido.")
+        raise RuntimeError("Nenhum candle válido foi recebido.")
     return frame
 
 
@@ -394,19 +398,27 @@ def volume_validation(asset, interval, primary_frame):
     ttl = 60 if interval == "1m" else 900
     key = (asset, interval)
     now = time.monotonic()
+    with _status_lock:
+        operational_status = dict(_last_source_status.get((asset, interval), {}))
+    primary_source = str(operational_status.get("analysis_source", "Hyperliquid")).lower()
 
     with _binance_volume_lock:
-        cached_bn = _binance_volume_cache.get(key)
-        if cached_bn and now - cached_bn["cached_at"] < ttl:
-            bn_frame, bn_symbol, bn_error = cached_bn["frame"], cached_bn["symbol"], cached_bn["error"]
+        if primary_source == "binance":
+            # The operational snapshot is already Binance; reuse it rather than
+            # issuing a duplicate request and accidentally treating it as a second venue.
+            bn_frame, bn_symbol, bn_error = primary_frame, BINANCE_SYMBOLS.get(asset), None
         else:
-            bn_frame, bn_symbol, bn_error = None, BINANCE_SYMBOLS.get(asset), None
-            try:
-                bn_frame, bn_symbol = _binance_candles(asset, interval, 30)
-            except Exception as exc:
-                bn_error = f"{type(exc).__name__}: {exc}"
-            _binance_volume_cache[key] = {"cached_at": time.monotonic(), "frame": bn_frame,
-                                          "symbol": bn_symbol, "error": bn_error}
+            cached_bn = _binance_volume_cache.get(key)
+            if cached_bn and now - cached_bn["cached_at"] < ttl:
+                bn_frame, bn_symbol, bn_error = cached_bn["frame"], cached_bn["symbol"], cached_bn["error"]
+            else:
+                bn_frame, bn_symbol, bn_error = None, BINANCE_SYMBOLS.get(asset), None
+                try:
+                    bn_frame, bn_symbol = _binance_candles(asset, interval, 30)
+                except Exception as exc:
+                    bn_error = f"{type(exc).__name__}: {exc}"
+                _binance_volume_cache[key] = {"cached_at": time.monotonic(), "frame": bn_frame,
+                                              "symbol": bn_symbol, "error": bn_error}
 
     with _coinbase_volume_lock:
         cached_cb = _coinbase_volume_cache.get(key)
@@ -421,10 +433,22 @@ def volume_validation(asset, interval, primary_frame):
             _coinbase_volume_cache[key] = {"cached_at": time.monotonic(), "frame": cb_frame,
                                            "product": cb_product, "error": cb_error}
 
-    sources = {"hyperliquid": primary_frame, "binance": bn_frame, "coinbase": cb_frame}
+    # The operational series may be Binance during the Hyperliquid-failure
+    # fallback. Never label that frame as Hyperliquid or compare Binance with itself.
+    if primary_source == "binance":
+        hl_frame = None
+        hl_error = None
+        try:
+            hl_frame, _ = _hyperliquid_candles(asset, interval, 30)
+        except Exception as exc:
+            hl_error = f"{type(exc).__name__}: {exc}"
+        sources = {"binance": primary_frame, "hyperliquid": hl_frame, "coinbase": cb_frame}
+    else:
+        hl_error = None
+        sources = {"hyperliquid": primary_frame, "binance": bn_frame, "coinbase": cb_frame}
     available = {name: frame for name, frame in sources.items()
                  if frame is not None and not frame.empty}
-    errors = {k: v for k, v in {"binance": bn_error, "coinbase": cb_error}.items() if v}
+    errors = {k: v for k, v in {"binance": bn_error, "coinbase": cb_error, "hyperliquid": hl_error}.items() if v}
     if len(available) < 2:
         return {"status": "PARTIAL_SOURCES", "interval": interval,
                 "binance_symbol": bn_symbol, "coinbase_product": cb_product,
@@ -491,7 +515,8 @@ def volume_validation(asset, interval, primary_frame):
 
     pair_divergences = [v for v in deltas.values() if v is not None and v > 50.0]
     if len(profiles) < 3:
-        status = "PARTIAL_BINANCE_UNAVAILABLE" if "binance" not in profiles else "PARTIAL_COINBASE_UNAVAILABLE"
+        missing_venues = sorted({"hyperliquid", "binance", "coinbase"} - set(profiles))
+        status = "PARTIAL_" + "_AND_".join(v.upper() for v in missing_venues) + "_UNAVAILABLE"
     else:
         status = "DIVERGENCE" if pair_divergences else "AGREEMENT"
     latest = expected[-1]
@@ -561,7 +586,7 @@ def _ohlc_consensus_pct(left_row, right_row):
         a, b = float(left_row[field]), float(right_row[field])
         if a <= 0 or b <= 0:
             raise RuntimeError(f"OHLC inválido em {field} durante consenso de fontes.")
-        values.append(abs(a / b - 1.0) * 100.0)
+        values.append(_symmetric_price_delta_pct(a, b))
     return max(values)
 
 
@@ -575,6 +600,21 @@ def _backtest_consensus_repair(primary, secondary, asset, interval, original_err
     right = secondary.copy().reset_index(drop=True)
     if left.time.duplicated().any() or right.time.duplicated().any():
         raise RuntimeError("Consenso de backtest recusado: timestamps duplicados.") from original_error
+    if not left.time.is_monotonic_increasing or not right.time.is_monotonic_increasing:
+        raise RuntimeError("Consenso de backtest recusado: timestamps fora de ordem.") from original_error
+    if left.empty or right.empty or pd.Timestamp(left.iloc[-1].time) != pd.Timestamp(right.iloc[-1].time):
+        raise RuntimeError("Consenso de backtest recusado: último timestamp ausente ou divergente.") from original_error
+    overlap_start = max(pd.Timestamp(left.iloc[0].time), pd.Timestamp(right.iloc[0].time))
+    overlap_end = pd.Timestamp(left.iloc[-1].time)
+    step_seconds = GRANULARITY[interval]
+    elapsed = int((overlap_end - overlap_start).total_seconds())
+    if elapsed < 0 or elapsed % step_seconds != 0:
+        raise RuntimeError("Consenso de backtest recusado: janela fora da grade temporal.") from original_error
+    expected_times = pd.date_range(start=overlap_start, end=overlap_end, freq=pd.Timedelta(seconds=step_seconds))
+    left_times = pd.DatetimeIndex(left.loc[left.time.between(overlap_start, overlap_end), "time"])
+    right_times = pd.DatetimeIndex(right.loc[right.time.between(overlap_start, overlap_end), "time"])
+    if not left_times.equals(expected_times) or not right_times.equals(expected_times):
+        raise RuntimeError("Consenso de backtest recusado: janela incompleta; candles ausentes não podem ser unidos silenciosamente.") from original_error
     common = left[["time", "open", "high", "low", "close"]].merge(
         right[["time", "open", "high", "low", "close"]], on="time", how="inner",
         suffixes=("_hl", "_bn")).sort_values("time").reset_index(drop=True)
@@ -639,27 +679,85 @@ def _backtest_consensus_repair(primary, secondary, asset, interval, original_err
     }
     return output, status
 
-def _validate_cross_source(primary, secondary, asset, interval, primary_name="Hyperliquid", secondary_name="Binance"):
-    """Validate synchronized closes and quarantine only sparse, isolated historical anomalies.
+def _symmetric_price_delta_pct(a, b):
+    a, b = float(a), float(b)
+    denominator = (abs(a) + abs(b)) / 2.0
+    if denominator <= 0:
+        return 0.0 if a == b else float("inf")
+    return abs(a - b) / denominator * 100.0
 
-    A mismatch is never silently assigned to either exchange. A candle is excluded
-    from the analysis series only when it is an internal, isolated timestamp, both
-    adjacent common candles agree within tolerance, the latest candle is valid, and
-    the total anomaly rate is <= 1%. Adjacent, boundary, latest, or widespread
-    divergences fail closed. Original source frames are not mutated.
+
+def _validate_cross_source(primary, secondary, asset, interval, primary_name="Hyperliquid", secondary_name="Binance"):
+    """Require complete, identical timestamps and validate every OHLC field.
+
+    Historical isolated OHLC anomalies may be quarantined under the existing
+    sparse-outlier policy. Missing/duplicate timestamps and current-candle
+    divergences always fail closed; no inner-join gap bridging is permitted.
     """
-    left = primary[["time", "close"]].rename(columns={"close": "hl_close"})
-    right = secondary[["time", "close"]].rename(columns={"close": "bn_close"})
-    if left["time"].duplicated().any() or right["time"].duplicated().any():
-        raise RuntimeError(f"Validação cruzada {asset} {interval}: timestamps duplicados na série histórica.")
-    common = left.merge(right, on="time", how="inner").sort_values("time").reset_index(drop=True)
-    if len(common) < MIN_COMMON_CANDLES:
-        raise RuntimeError(f"Validação cruzada {asset} {interval}: apenas {len(common)} candles sincronizados; mínimo {MIN_COMMON_CANDLES}.")
-    common["divergence_pct"] = (common["hl_close"] / common["bn_close"] - 1.0).abs() * 100.0
+    required = ("time", "open", "high", "low", "close")
+    for label, frame in ((primary_name, primary), (secondary_name, secondary)):
+        missing = [col for col in required if col not in frame.columns]
+        if missing:
+            raise RuntimeError(f"Validação cruzada {asset} {interval}: {label} sem colunas {missing}.")
+        if frame.empty or frame[list(required)].isna().any().any():
+            raise RuntimeError(f"Validação cruzada {asset} {interval}: {label} possui série vazia ou campos nulos.")
+        if frame["time"].duplicated().any():
+            raise RuntimeError(f"Validação cruzada {asset} {interval}: timestamps duplicados em {label}.")
+        if not frame["time"].is_monotonic_increasing:
+            raise RuntimeError(f"Validação cruzada {asset} {interval}: timestamps fora de ordem em {label}.")
+        valid = (
+            (frame[["open", "high", "low", "close"]] > 0).all(axis=1)
+            & (frame["high"] >= frame[["open", "close", "low"]].max(axis=1))
+            & (frame["low"] <= frame[["open", "close", "high"]].min(axis=1))
+        )
+        if not bool(valid.all()):
+            raise RuntimeError(f"Validação cruzada {asset} {interval}: OHLC inválido em {label}.")
+
+    step = GRANULARITY.get(interval)
+    if not step:
+        raise RuntimeError(f"Validação cruzada: intervalo desconhecido {interval}.")
+    latest_primary = pd.Timestamp(primary.iloc[-1]["time"])
+    latest_secondary = pd.Timestamp(secondary.iloc[-1]["time"])
+    if latest_primary != latest_secondary:
+        raise RuntimeError(
+            f"Validação cruzada {asset} {interval}: último timestamp diferente "
+            f"({primary_name}={latest_primary.isoformat()}, {secondary_name}={latest_secondary.isoformat()})."
+        )
+
+    overlap_start = max(pd.Timestamp(primary.iloc[0]["time"]), pd.Timestamp(secondary.iloc[0]["time"]))
+    overlap_end = latest_primary
+    elapsed = int((overlap_end - overlap_start).total_seconds())
+    if elapsed < 0 or elapsed % step != 0:
+        raise RuntimeError(f"Validação cruzada {asset} {interval}: janela temporal não alinhada ao intervalo.")
+    expected = pd.date_range(start=overlap_start, end=overlap_end, freq=pd.Timedelta(seconds=step))
+    left = primary.loc[primary["time"].between(overlap_start, overlap_end), list(required)].copy()
+    right = secondary.loc[secondary["time"].between(overlap_start, overlap_end), list(required)].copy()
+    left_stamps = pd.DatetimeIndex(left["time"])
+    right_stamps = pd.DatetimeIndex(right["time"])
+    if not left_stamps.equals(expected):
+        missing = expected.difference(left_stamps)
+        extra = left_stamps.difference(expected)
+        raise RuntimeError(f"Validação cruzada {asset} {interval}: {primary_name} possui janela incompleta; ausentes={len(missing)}, fora_grade={len(extra)}.")
+    if not right_stamps.equals(expected):
+        missing = expected.difference(right_stamps)
+        extra = right_stamps.difference(expected)
+        raise RuntimeError(f"Validação cruzada {asset} {interval}: {secondary_name} possui janela incompleta; ausentes={len(missing)}, fora_grade={len(extra)}.")
+    if len(expected) < MIN_COMMON_CANDLES:
+        raise RuntimeError(f"Validação cruzada {asset} {interval}: apenas {len(expected)} candles sincronizados; mínimo {MIN_COMMON_CANDLES}.")
+
+    left = left.rename(columns={c: f"{c}_primary" for c in ("open", "high", "low", "close")})
+    right = right.rename(columns={c: f"{c}_secondary" for c in ("open", "high", "low", "close")})
+    common = left.merge(right, on="time", how="inner", validate="one_to_one").sort_values("time").reset_index(drop=True)
+    per_field = {}
+    for field in ("open", "high", "low", "close"):
+        per_field[field] = [
+            _symmetric_price_delta_pct(a, b)
+            for a, b in zip(common[f"{field}_primary"], common[f"{field}_secondary"])
+        ]
+    common["divergence_pct"] = [max(per_field[field][i] for field in per_field) for i in range(len(common))]
     bad_indices = [int(i) for i in common.index[common["divergence_pct"] > MAX_CROSS_SOURCE_DIVERGENCE_PCT]]
     quarantined = []
     if bad_indices:
-        # Never quarantine the newest candle: it is the live safety gate.
         sparse_limit = max(1, int(len(common) * 0.01))
         isolated = len(bad_indices) <= sparse_limit and all(
             0 < idx < len(common) - 1
@@ -669,55 +767,48 @@ def _validate_cross_source(primary, secondary, asset, interval, primary_name="Hy
             for idx in bad_indices
         )
         if not isolated:
-            worst = common.loc[common["divergence_pct"].idxmax()]
+            worst_idx = int(common["divergence_pct"].idxmax())
+            worst = common.iloc[worst_idx]
             latest = common.iloc[-1]
-            preview = ", ".join(
-                f"{common.iloc[idx]['time'].isoformat()} ({float(common.iloc[idx]['divergence_pct']):.3f}%)"
-                for idx in bad_indices[:5]
-            )
+            preview = ", ".join(f"{common.iloc[idx]['time'].isoformat()} ({float(common.iloc[idx]['divergence_pct']):.3f}%)" for idx in bad_indices[:5])
             raise RuntimeError(
-                f"Divergência entre {primary_name} e {secondary_name} em {asset} {interval}: "
-                f"{len(bad_indices)} candle(s) acima de {MAX_CROSS_SOURCE_DIVERGENCE_PCT:.2f}% "
-                f"({preview}); máxima {float(worst['divergence_pct']):.3f}% em {worst['time'].isoformat()} "
-                f"({primary_name} {float(worst['hl_close']):.8f}; {secondary_name} {float(worst['bn_close']):.8f}); "
-                f"último candle {common.iloc[-1]['time'].isoformat()} = "
-                f"{float(latest['divergence_pct']):.3f}% "
-                f"({primary_name} {float(latest['hl_close']):.8f}; {secondary_name} {float(latest['bn_close']):.8f}); "
-                f"limite {MAX_CROSS_SOURCE_DIVERGENCE_PCT:.2f}%. "
-                "Histórico ambíguo: backtest/entradas bloqueados; nenhuma fonte foi presumida correta."
+                f"Divergência entre {primary_name} e {secondary_name} (OHLC) em {asset} {interval}: "
+                f"{len(bad_indices)} candle(s) acima de {MAX_CROSS_SOURCE_DIVERGENCE_PCT:.2f}% ({preview}); "
+                f"máxima {float(worst['divergence_pct']):.3f}% em {worst['time'].isoformat()}; "
+                f"último candle {float(latest['divergence_pct']):.3f}%. Histórico ambíguo: análise bloqueada."
             )
         for idx in bad_indices:
             bad = common.iloc[idx]
             quarantined.append({
                 "time": bad["time"].isoformat(),
                 "divergence_pct": float(bad["divergence_pct"]),
-                "hyperliquid_close": float(bad["hl_close"]),
-                "binance_close": float(bad["bn_close"]),
                 "primary_source": primary_name,
                 "secondary_source": secondary_name,
-                "reason": "anomalia histórica isolada; candles vizinhos sincronizados dentro do limite; excluída sem atribuir fonte correta",
+                "reason": "anomalia histórica isolada em OHLC; candle excluído sem presumir fonte correta",
             })
         common = common.drop(index=bad_indices).reset_index(drop=True)
         if len(common) < MIN_COMMON_CANDLES:
-            raise RuntimeError(f"Validação cruzada {asset} {interval}: dados insuficientes após quarentena dos candles históricos isolados.")
+            raise RuntimeError(f"Validação cruzada {asset} {interval}: dados insuficientes após quarentena de anomalias OHLC.")
+
     max_row = common.loc[common["divergence_pct"].idxmax()]
     latest = common.iloc[-1]
-    latest_left, latest_right = primary.iloc[-1].time, secondary.iloc[-1].time
-    if latest_left != latest_right or float(latest["divergence_pct"]) > MAX_CROSS_SOURCE_DIVERGENCE_PCT:
-        raise RuntimeError(f"Último candle não sincronizado ou divergente entre as fontes para {asset} {interval}.")
+    source_latest = {primary_name: latest_primary.isoformat(), secondary_name: latest_secondary.isoformat()}
     return {
         "common_candles": len(common),
         "max_divergence_pct": float(max_row["divergence_pct"]),
         "latest_divergence_pct": float(latest["divergence_pct"]),
-        "hyperliquid_latest": latest_left.isoformat(),
-        "binance_latest": latest_right.isoformat(),
+        "hyperliquid_latest": source_latest.get("Hyperliquid"),
+        "binance_latest": source_latest.get("Binance"),
+        "coinbase_latest": source_latest.get("Coinbase"),
         "primary_source": primary_name,
         "secondary_source": secondary_name,
-        "primary_latest": latest_left.isoformat(),
-        "secondary_latest": latest_right.isoformat(),
+        "primary_latest": latest_primary.isoformat(),
+        "secondary_latest": latest_secondary.isoformat(),
         "quarantined_candles": quarantined,
         "quarantined_count": len(quarantined),
-        "historical_coverage_pct": len(common) / len(left.merge(right, on="time", how="inner")) * 100.0,
+        "historical_coverage_pct": len(common) / len(expected) * 100.0,
+        "validated_fields": ["open", "high", "low", "close"],
+        "timestamp_integrity": "complete_consecutive_identical_window",
     }
 
 

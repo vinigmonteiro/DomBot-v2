@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.12.7 — Volume Data Integrity & Cross-Exchange Audit / Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.12.11 — Stability & Data Integrity / Swing & Position / PAPER ONLY
 
 
 ## Correções de auditoria do backtest (2.12.3)
@@ -156,3 +156,33 @@ Consulte `RELEASE_NOTES_2.12.2.md` para as correções do replay de carteira, si
 - Relatório distingue volume-base observado e estimativa de notional na moeda de cotação (USD/USDT aproximado), sem tratar USDT como paridade exata.
 - Falhas e divergências permanecem diagnósticas: não alteram score, elegibilidade, sizing, risco, carteira ou execução.
 - Preservados PAPER, Swing + Position, Day Trade desativado, parâmetros e persistência SQLite.
+
+
+## 2.12.11 — Stability & Data Integrity (base 2.12.7)
+
+### Integridade de mercado
+- `_to_frame()` rejeita timestamps duplicados e campos OHLCV nulos/não numéricos; não remove duplicatas silenciosamente.
+- Validação cruzada exige timestamps completos, consecutivos e idênticos na janela sobreposta; candles ausentes não são ocultados por `inner join`.
+- Validação compara Open, High, Low e Close usando divergência percentual simétrica; candle atual divergente bloqueia a análise.
+- Cobertura histórica é calculada sobre a janela esperada, descontando apenas outliers históricos isolados efetivamente colocados em quarentena.
+- A auditoria de volume identifica a fonte operacional real em fallback (inclusive Binance + Coinbase) e não rotula Binance como Hyperliquid.
+- O consenso de backtest também rejeita janelas temporais incompletas.
+
+### Ledger e concorrência
+- Fechamento total/parcial, venda do inventário inicial e atualização de gestão de posição usam `BEGIN IMMEDIATE`.
+- Fechamento valida estado/quantidade dentro da transação e falha sem mutação se a posição já tiver sido alterada.
+- Atualizações concorrentes não podem alargar stop, reverter estado de parcial nem retroceder checkpoint de candle.
+- Nenhuma alteração de esquema, reset de carteira ou migração SQLite foi adicionada nesta versão.
+
+### Responsividade
+- `/saude` envia confirmação imediata e executa snapshots e metadata em threads secundárias.
+- Consultas de mercado de `/status`, `/carteira`, `/correlacao`, `/resultado`, `/risco`, `/desempenho` e `/relatorio` não bloqueiam o event loop.
+- Coleta macro, monitor 1m, ciclo estratégico e relatórios agendados também executam tarefas bloqueantes fora do event loop.
+
+### Preservação
+- Mantidos os parâmetros, estratégias Swing/Position, universo SOL/HYPE/BTC, Day Trade desativado, fontes Hyperliquid principal + Binance validação + Coinbase contingência, e execução PAPER sem alavancagem.
+- Sem chaves, banco de dados ou credenciais no pacote.
+
+### Testes
+- 206 testes automatizados aprovados.
+- Compilação Python e integridade do ZIP aprovadas.
