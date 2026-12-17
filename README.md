@@ -1,3 +1,3 @@
-# DomBot Intelligence 2.12.14
+# DomBot Intelligence 2.12.15
 
-Consenso OHLC de três fontes por candle para divergências entre Hyperliquid e Binance, com confirmação independente Coinbase. Somente um par inequívoco concordando dentro de 1,00% permite corrigir OHLC; sem consenso ou alinhamento temporal completo, a análise é bloqueada. Volumes permanecem específicos por venue. Ambiente PAPER; Swing + Position; Day Trade desabilitado. Consulte `RELEASE_NOTES_2.12.14.md`.
+Correção do consenso OHLC de três fontes: Hyperliquid, Binance e Coinbase são alinhadas pela interseção exata de timestamps, permitindo diferenças somente nos limites das janelas. A interseção precisa ser contínua e conter candles suficientes; lacunas internas, duplicatas, dados incompletos ou ausência de consenso continuam bloqueando a série. Não há preenchimento artificial. Volume permanece específico por venue. Ambiente PAPER; Swing + Position; Day Trade desabilitado. Consulte `RELEASE_NOTES_2.12.15.md`.

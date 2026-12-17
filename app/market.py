@@ -843,12 +843,14 @@ def _validate_cross_source(primary, secondary, asset, interval, primary_name="Hy
 
 
 def _three_source_consensus_repair(primary, secondary, third, asset, interval):
-    """Resolve per-candle OHLC outliers only when two venues agree within 1%.
+    """Resolve outliers OHLC por candle com consenso de duas entre três fontes.
 
-    Coinbase is an independent confirmation, not an unconditional authority.
-    All three feeds must cover the exact same consecutive timestamps. Volume is
-    kept from the primary venue because venue volumes are not interchangeable.
-    Any candle without a two-source consensus fails closed.
+    As exchanges podem entregar janelas com limites diferentes. Alinhamos pela
+    interseção exata de timestamps (nunca por posição), exigindo uma sequência
+    comum contínua e suficientemente longa. Lacunas internas, duplicatas,
+    timestamps fora de ordem ou consenso ambíguo continuam bloqueando a série.
+    O volume permanece o da fonte primária, pois volumes de venues distintos
+    não são intercambiáveis.
     """
     required = ("time", "open", "high", "low", "close")
     frames = {"Hyperliquid": primary, "Binance": secondary, "Coinbase": third}
@@ -860,13 +862,33 @@ def _three_source_consensus_repair(primary, secondary, third, asset, interval):
         if frame.time.duplicated().any() or not frame.time.is_monotonic_increasing:
             raise RuntimeError(f"Consenso triplo {asset} {interval}: timestamps inválidos em {name}.")
         normalized[name] = frame.copy().reset_index(drop=True)
-    stamps = [pd.DatetimeIndex(f.time) for f in normalized.values()]
-    if not stamps[0].equals(stamps[1]) or not stamps[0].equals(stamps[2]):
-        raise RuntimeError(f"Consenso triplo {asset} {interval}: janelas/timestamps não são idênticos; sem união parcial.")
+
+    # Interseção por timestamp: diferenças apenas nos limites das janelas são
+    # aceitáveis; não fazemos outer join nem inventamos candles ausentes.
+    common_times = set(normalized["Hyperliquid"].time)
+    for frame in (normalized["Binance"], normalized["Coinbase"]):
+        common_times.intersection_update(set(frame.time))
+    common_index = pd.DatetimeIndex(sorted(common_times))
     step = GRANULARITY[interval]
-    expected = pd.date_range(stamps[0][0], stamps[0][-1], freq=pd.Timedelta(seconds=step))
-    if not stamps[0].equals(expected) or len(expected) < MIN_COMMON_CANDLES:
-        raise RuntimeError(f"Consenso triplo {asset} {interval}: janela incompleta ou insuficiente.")
+    if len(common_index) < MIN_COMMON_CANDLES:
+        raise RuntimeError(
+            f"Consenso triplo {asset} {interval}: interseção temporal insuficiente "
+            f"({len(common_index)} candles comuns; mínimo {MIN_COMMON_CANDLES}).")
+    expected = pd.date_range(common_index[0], common_index[-1], freq=pd.Timedelta(seconds=step))
+    if not common_index.equals(expected):
+        raise RuntimeError(
+            f"Consenso triplo {asset} {interval}: lacuna interna na interseção de timestamps; "
+            "sem preenchimento artificial.")
+
+    aligned = {}
+    for name, frame in normalized.items():
+        indexed = frame.set_index("time", drop=False)
+        aligned[name] = indexed.loc[common_index].reset_index(drop=True)
+    normalized = aligned
+    stamps = [pd.DatetimeIndex(f.time) for f in normalized.values()]
+    # Defensive assertion after reindexing; prevents accidental positional pairing.
+    if not stamps[0].equals(stamps[1]) or not stamps[0].equals(stamps[2]):
+        raise RuntimeError(f"Consenso triplo {asset} {interval}: falha interna no alinhamento temporal.")
 
     output = normalized["Hyperliquid"].copy()
     quarantined = []
@@ -913,10 +935,12 @@ def _three_source_consensus_repair(primary, secondary, third, asset, interval):
         "consensus_repaired_count": len(quarantined),
         "consensus_repairs": quarantined,
         "common_candles": len(output),
+        "source_window_candles": {name: len(frame) for name, frame in frames.items()},
+        "alignment_method": "exact_timestamp_intersection_contiguous",
         "max_divergence_pct": max(accepted_deltas, default=0.0),
         "latest_divergence_pct": accepted_deltas[-1] if accepted_deltas else 0.0,
         "validated_fields": ["open", "high", "low", "close"],
-        "timestamp_integrity": "complete_consecutive_three_source_window",
+        "timestamp_integrity": "complete_consecutive_three_source_intersection",
         "coinbase_market_caveat": "Coinbase USD é mercado distinto; só confirma candle quando duas fontes concordam dentro do limite. Sem maioria, bloqueia.",
     }
 

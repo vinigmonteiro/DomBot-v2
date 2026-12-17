@@ -411,11 +411,23 @@ class ThreeSourceConsensusTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "sem maioria"):
             market._three_source_consensus_repair(hl, bn, cb, "SOL", "4h")
 
-    def test_three_source_timestamp_mismatch_fails_closed(self):
+    def test_three_source_internal_timestamp_gap_fails_closed(self):
         hl, bn, cb = self._frame(), self._frame(), self._frame()
-        cb.loc[5, "time"] += pd.Timedelta(hours=4)
-        with self.assertRaisesRegex(RuntimeError, "timestamps"):
+        cb = cb.drop(index=5).reset_index(drop=True)
+        with self.assertRaisesRegex(RuntimeError, "lacuna interna"):
             market._three_source_consensus_repair(hl, bn, cb, "SOL", "4h")
+
+    def test_three_source_different_window_edges_aligns_exact_common_timestamps(self):
+        hl, bn, cb = self._frame(), self._frame(100.2), self._frame(100.3)
+        bn = bn.iloc[1:].reset_index(drop=True)
+        cb = cb.iloc[2:-1].reset_index(drop=True)
+        repaired, status = market._three_source_consensus_repair(hl, bn, cb, "SOL", "4h")
+        self.assertEqual(len(repaired), 27)
+        self.assertEqual(status["common_candles"], 27)
+        self.assertEqual(status["alignment_method"], "exact_timestamp_intersection_contiguous")
+        self.assertEqual(status["source_window_candles"], {"Hyperliquid": 30, "Binance": 29, "Coinbase": 27})
+        self.assertEqual(repaired.time.iloc[0], hl.time.iloc[2])
+        self.assertEqual(repaired.time.iloc[-1], hl.time.iloc[-2])
 
     def test_candles_uses_coinbase_consensus_to_resolve_primary_outlier(self):
         hl, bn, cb = self._frame(), self._frame(100.2), self._frame(100.3)
