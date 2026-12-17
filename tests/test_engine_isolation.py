@@ -23,7 +23,7 @@ class EngineIsolationTests(unittest.TestCase):
                    "checked_at": "2026-12-15T15:00:00+00:00", "sources_ok": 4, "sources_total": 5,
                    "risk_state": "CAUTELA", "status": "PARCIAL", "errors": ["GDELT timeout"]}), \
              patch("app.store.record_macro_events"), \
-             patch.object(engine, "evaluate_equal_consensus", side_effect=lambda a, *_, **__: self._result(a)), \
+             patch.object(engine, "evaluate", side_effect=lambda a, *_, **__: self._result(a)), \
              patch.object(engine, "record_score_snapshot") as snapshot, \
              patch.object(engine, "open_positions", return_value=[]), \
              patch.object(engine, "paused", return_value=False):
@@ -50,7 +50,7 @@ class EngineIsolationTests(unittest.TestCase):
              patch.object(engine, "resample_1w", side_effect=lambda f: f), \
              patch.object(engine, "collect_macro", return_value=macro), \
              patch("app.store.record_macro_events"), patch.object(engine, "put"), \
-             patch.object(engine, "evaluate_equal_consensus", side_effect=eligible), \
+             patch.object(engine, "evaluate", side_effect=eligible), \
              patch.object(engine, "record_score_snapshot"), \
              patch.object(engine, "get", side_effect=lambda key, default="": ("100" if key == "last_valid_price_SOL" else (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat() if key == "last_valid_price_SOL_at" else default)), \
              patch.object(engine, "balances", return_value={"USD": 200, "SOL": 5, "HYPE": 5, "BTC": .01}), \

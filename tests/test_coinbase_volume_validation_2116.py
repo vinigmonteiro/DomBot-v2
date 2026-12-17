@@ -8,14 +8,12 @@ class ThreeVenueVolumeValidation2121Tests(unittest.TestCase):
     def setUp(self):
         market._coinbase_volume_cache.clear()
         market._binance_volume_cache.clear()
-        market._last_source_frames.clear()
         self.times = pd.date_range("2026-12-01", periods=40, freq="1min", tz="UTC")
         self.primary = pd.DataFrame({"time": self.times, "volume": [100.0] * 39 + [200.0]})
 
     def tearDown(self):
         market._coinbase_volume_cache.clear()
         market._binance_volume_cache.clear()
-        market._last_source_frames.clear()
 
     def test_scaled_three_venue_volumes_compare_by_relative_ratio(self):
         coinbase = pd.DataFrame({"time": self.times, "volume": [1000.0] * 39 + [2000.0]})
@@ -43,9 +41,9 @@ class ThreeVenueVolumeValidation2121Tests(unittest.TestCase):
         with patch.object(market, "_coinbase_candles", return_value=(coinbase, "SOL-USD")), \
              patch.object(market, "_binance_candles", side_effect=RuntimeError("offline")):
             result = market.volume_validation("SOL", "1m", self.primary)
-        self.assertEqual(result["status"], "PARTIAL_SOURCES")
+        self.assertEqual(result["status"], "PARTIAL_BINANCE_UNAVAILABLE")
         self.assertIn("binance", result["errors"])
-        self.assertNotIn("coinbase", result)
+        self.assertIn("coinbase", result)
 
     def test_both_venue_failures_report_partial_sources(self):
         with patch.object(market, "_coinbase_candles", side_effect=RuntimeError("offline")), \
@@ -59,13 +57,11 @@ class VolumeIntegrity2127Tests(unittest.TestCase):
     def setUp(self):
         market._coinbase_volume_cache.clear()
         market._binance_volume_cache.clear()
-        market._last_source_frames.clear()
         self.times = pd.date_range("2026-12-01", periods=40, freq="1min", tz="UTC")
 
     def tearDown(self):
         market._coinbase_volume_cache.clear()
         market._binance_volume_cache.clear()
-        market._last_source_frames.clear()
 
     def _frame(self, times=None, volumes=None, close=10.0):
         times = self.times if times is None else times
@@ -109,7 +105,7 @@ class VolumeIntegrity2127Tests(unittest.TestCase):
         with patch.object(market, "_coinbase_candles", return_value=(cb, "SOL-USD")), \
              patch.object(market, "_binance_candles", return_value=(bn, "SOLUSDT")):
             result = market.volume_validation("SOL", "1m", primary)
-        self.assertEqual(result["status"], "PARTIAL_SOURCES")
+        self.assertEqual(result["status"], "PARTIAL_BINANCE_UNAVAILABLE")
         self.assertIn("binance", result["errors"])
 
     def test_negative_volume_is_rejected(self):
@@ -120,7 +116,7 @@ class VolumeIntegrity2127Tests(unittest.TestCase):
         with patch.object(market, "_coinbase_candles", return_value=(cb, "SOL-USD")), \
              patch.object(market, "_binance_candles", return_value=(bn, "SOLUSDT")):
             result = market.volume_validation("SOL", "1m", primary)
-        self.assertEqual(result["status"], "INVALID_VOLUME")
+        self.assertEqual(result["status"], "PARTIAL_BINANCE_UNAVAILABLE")
         self.assertIn("binance", result["errors"])
 
 

@@ -1,18 +1,5 @@
-# DomBot Intelligence 2.12.9 — Independent Signals & Equal Consensus / Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.12.7 — Volume Data Integrity & Cross-Exchange Audit / Swing & Position / PAPER ONLY
 
-
-
-## 2.12.9 — Independent Signals & Equal Consensus
-- Hyperliquid, Binance e Coinbase são consultadas em paralelo e calculam indicadores, regimes, scores e elegibilidade separadamente.
-- Cada exchange possui peso idêntico de 1/3. O score consolidado de cada estratégia é a média dos três scores independentes; não há redistribuição de pesos.
-- Consenso FORTE: 3/3 fontes elegíveis e score médio >=75. Consenso MODERADO: 2/3 fontes elegíveis, score médio >=80 e nenhuma divergência de regime baixista na terceira fonte. Menos de 2/3 não autoriza entrada.
-- Medianas de indicadores são apenas informativas; não são usadas para recalcular score. A referência usa abertura/fechamento médios e envelope conservador de máxima/mínima; não é a base dos indicadores estratégicos.
-- Volume relativo de cada venue (volume atual / média dos 20 candles anteriores da própria venue) participa do score independente daquela venue; volumes absolutos nunca são somados. A auditoria comparativa entre venues continua diagnóstica.
-- Divergência atual acima do limite bloqueia a leitura. Picos históricos e dos últimos três candles são diagnósticos, não bloqueios automáticos do candle atual.
-- Limites podem ser configurados por ativo/timeframe com `MAX_CROSS_SOURCE_DIVERGENCE_PCT_SOL_4H` (padrão geral 1,00% até calibração empírica por telemetria PAPER).
-- Execução PAPER valida spread e profundidade nas três exchanges. Compra simulada considera média dos asks e venda simulada média dos bids, com slippage conservador.
-- `/oportunidades`, `/diagnostico` e `/diagnostico_motor` mostram votos e indicadores/scores independentes por exchange.
-- Não houve alteração de carteira, saldos, posições, histórico, risco, alocação, universo ou estratégia de horizontes. Nenhuma ordem real é enviada.
 
 ## Correções de auditoria do backtest (2.12.3)
 - Normaliza todos os candles em ordem cronológica antes de determinar o preço inicial do inventário e o mark-to-market; não depende da ordem retornada pelo provedor.
@@ -29,13 +16,11 @@
 - **PAPER exclusivo:** nenhuma ordem real é enviada.
 - Ativos operacionais: SOL, HYPE e BTC; os três podem ser comprados e vendidos pelo motor PAPER.
 
-## Arquitetura anterior — consenso OHLC igualitário (2.12.8; substituída na 2.12.9)
-- Hyperliquid Spot, Binance Spot e Coinbase Spot são consultadas em paralelo em cada ativo e timeframe.
-- Nenhuma exchange é primária, contingência ou fonte de maior autoridade. Cada uma possui peso de 1/3 (33,33%) nas decisões.
-- Na 2.12.8, o OHLC médio também alimentava os indicadores; na 2.12.9 ele permanece apenas como referência, enquanto os indicadores são calculados independentemente em cada fonte.
-- O volume não é somado: cada exchange normaliza o volume pelo próprio histórico de 20 candles anteriores; o motor usa a média aritmética dos três índices relativos (1/3 cada).
-- Na 2.12.9, falhas, defasagem, timestamps ausentes/duplicados e divergência do candle atual acima do limite configurado bloqueiam a leitura. Divergências históricas são diagnósticas.
-- A qualidade de execução PAPER consulta os três livros em paralelo; exige qualidade mínima em todas as fontes e usa asks/bids médios igualmente ponderados para simulação.
+## Fontes de mercado e contingência automática
+- Hyperliquid Spot é a fonte primária; Binance Spot faz a validação cruzada normal.
+- Se exatamente uma dessas consultas falhar, Coinbase é acionada automaticamente como terceira fonte. A fonte principal remanescente e Coinbase precisam apresentar candles sincronizados e divergência de até 1,00%.
+- Se ambas as fontes principais falharem, se Coinbase não retornar dados válidos/frescos ou se as duas fontes sobreviventes divergirem acima de 1,00%, a análise/entrada permanece bloqueada. Coinbase sozinha nunca gera sinal.
+- Quando Hyperliquid falhar, a série Binance validada pela Coinbase pode alimentar a análise; quando Binance falhar, Hyperliquid continua como série de análise, validada pela Coinbase. A contingência e a fonte que falhou são registradas em `/saude`.
 - Coinbase 4h é agregada a partir de quatro candles 1h completos; candles 1m são consultados nativamente; Position semanal continua derivada de candles diários completos.
 
 ## Auditoria independente de volume em três exchanges (2.12.1)
@@ -65,7 +50,7 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 - Parcial de 35% em +1R, proteção no preço de entrada e trailing após +1,5R.
 
 ## Monitoramento de um minuto, oportunidades e gestão de posições
-- O monitor roda a cada 60 segundos e consulta candles fechados de 1m com consenso simultâneo e pesos iguais entre Hyperliquid, Binance e Coinbase.
+- O monitor roda a cada 60 segundos e consulta candles fechados de 1m validados por Hyperliquid + Binance, com Coinbase como contingência quando uma das fontes principais falha.
 - A cada ciclo são reavaliados seis conjuntos de oportunidades: SOL/HYPE/BTC em Swing e Position. Swing usa momentum/indicadores rápidos de 1m, mantendo estrutura fechada de 4h e confirmação diária 1d; Position usa 1d/1w completos.
 - Candles estruturais 4h/1d são armazenados em cache por até 15 minutos para reduzir chamadas de API; os candles 1m são renovados em cada ciclo.
 - O scanner grava snapshots com horário da avaliação no SQLite e atualiza o ciclo de oportunidade. `/saude` informa intervalo configurado/real, status, duração e snapshots; `/oportunidades` mostra scores por horizonte.
@@ -75,10 +60,10 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 - Day Trade continua desativado.
 - A atualização do trailing stop permanece ligada aos candles decisórios fechados de cada estratégia.
 - Cada posição mantém checkpoint de monitoramento 1m independente do checkpoint estratégico `last_managed_candle_at`; após atraso/reinício, o monitor percorre candles fechados disponíveis na janela de recuperação (até 100 minutos).
-- Se qualquer uma das três fontes não estiver válida e sincronizada, a leitura do ativo é marcada como indisponível e o monitor não usa preço antigo para executar stop/alvo.
+- Se não houver duas fontes válidas e sincronizadas, a leitura do ativo é marcada como indisponível e o monitor não usa preço antigo para executar stop/alvo.
 
 ## Agendamentos
-- Monitor de preços, stops/alvos e oportunidades Swing/Position: a cada 60 segundos (seis avaliações por ciclo), exigindo consenso simultâneo das três exchanges.
+- Monitor de preços, stops/alvos e oportunidades Swing/Position: a cada 60 segundos (seis avaliações por ciclo).
 - Ciclo separado de execução de entradas Swing/Position: a cada 900 segundos, sem alterar os horizontes de confirmação por candle.
 - Relatórios: horário e diário conforme configuração existente.
 
@@ -171,13 +156,3 @@ Consulte `RELEASE_NOTES_2.12.2.md` para as correções do replay de carteira, si
 - Relatório distingue volume-base observado e estimativa de notional na moeda de cotação (USD/USDT aproximado), sem tratar USDT como paridade exata.
 - Falhas e divergências permanecem diagnósticas: não alteram score, elegibilidade, sizing, risco, carteira ou execução.
 - Preservados PAPER, Swing + Position, Day Trade desativado, parâmetros e persistência SQLite.
-
-
-## 2.12.8 — Multi-Exchange Equal Consensus
-- Hyperliquid, Binance e Coinbase passam a ser consultadas em paralelo, sem hierarquia de fonte. Cada venue possui peso decisório fixo de 1/3.
-- A série técnica é formada por consenso OHLC via média aritmética dos três venues (1/3 cada); timestamps devem coincidir integralmente e todas as divergências par a par precisam ficar dentro de 1,00%.
-- Volume é normalizado separadamente pela média móvel dos 20 candles anteriores de cada venue; o motor usa a média dos índices relativos, sem somar volumes brutos.
-- Falha, atraso, candle ausente/duplicado, volume inválido ou divergência acima do limite em qualquer fonte bloqueia o consenso. Nenhuma fonte remanescente recebe peso adicional e não existe fallback.
-- A qualidade de execução PAPER também passa a validar os três livros em paralelo, com preço médio igualitário e critérios conservadores de spread e profundidade.
-- Snapshots antigos sem identificador do novo consenso são invalidados automaticamente e renovados; isso evita reutilizar preços da arquitetura anterior.
-- Sem alteração de estratégias Swing/Position, critérios de entrada, risco, alocação, limites, carteira, posições, histórico, banco persistente ou modo PAPER.

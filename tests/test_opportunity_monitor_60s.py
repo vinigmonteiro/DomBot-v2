@@ -43,11 +43,11 @@ class OpportunityMonitor60sTests(unittest.TestCase):
         frames_1m = {a: self._frame(100, "1min") for a in market.ASSETS}
         frames_4h = {a: self._frame(250, "4h") for a in market.ASSETS}
         frames_1d = {a: self._frame(600, "1D") for a in market.ASSETS}
-        def fake_evaluate(asset, decision_interval, confirm_interval, structure_interval, mode):
+        def fake_evaluate(asset, fast, slow, confirm, mode):
             return self._result(asset, mode)
         with patch.object(engine, "market_snapshot", side_effect=[(frames_4h, {}), (frames_1d, {})]), \
              patch.object(engine, "volume_validation", return_value={"status": "AGREEMENT"}), \
-             patch.object(engine, "evaluate_equal_consensus", side_effect=fake_evaluate) as evaluate_mock:
+             patch.object(engine, "evaluate", side_effect=fake_evaluate) as evaluate_mock:
             result = engine.opportunity_monitor(frames_1m=frames_1m)
 
         self.assertEqual(result["status"], "OK")
@@ -74,28 +74,27 @@ class OpportunityMonitor60sTests(unittest.TestCase):
         frames_4h = {a: self._frame(250, "4h") for a in market.ASSETS}
         frames_1d = {a: self._frame(600, "1D") for a in market.ASSETS}
         calls = []
-        def fake_evaluate(asset, decision_interval, confirm_interval, structure_interval, mode):
-            calls.append((asset, decision_interval, confirm_interval, structure_interval, mode))
+        def fake_evaluate(asset, fast, slow, confirm, mode):
+            calls.append((asset, len(fast), len(slow), len(confirm), mode))
             return self._result(asset, mode)
         with patch.object(engine, "market_snapshot", side_effect=[(frames_4h, {}), (frames_1d, {})]), \
              patch.object(engine, "volume_validation", return_value={"status": "AGREEMENT"}), \
-             patch.object(engine, "evaluate_equal_consensus", side_effect=fake_evaluate):
+             patch.object(engine, "evaluate", side_effect=fake_evaluate):
             engine.opportunity_monitor(frames_1m=frames_1m)
         swing_calls = [call for call in calls if call[4] == "SWING"]
         position_calls = [call for call in calls if call[4] == "POSITION"]
         self.assertEqual(len(swing_calls), 6)
-        self.assertEqual(sum(call[1:4] == ("1m", "1d", "4h") for call in swing_calls), 3)
-        self.assertEqual(sum(call[1:4] == ("4h", "1d", "4h") for call in swing_calls), 3)
+        self.assertEqual(sum(call[1] == 100 and call[2] == 600 and call[3] == 250 for call in swing_calls), 3)
+        self.assertEqual(sum(call[1] == 250 and call[2] == 600 and call[3] == 250 for call in swing_calls), 3)
         self.assertEqual(len(position_calls), 3)
-        self.assertTrue(all(call[1:4] == ("1d", "1w", "1d") for call in position_calls))
+        self.assertTrue(all(call[1] == 600 and call[2] >= 60 for call in position_calls))
 
-    def test_monitor_routes_each_horizon_through_equal_source_evaluator(self):
+    def test_real_strategy_evaluator_accepts_minute_swing_and_daily_position_frames(self):
         frames_1m = {a: self._frame(100, "1min") for a in market.ASSETS}
         frames_4h = {a: self._frame(250, "4h") for a in market.ASSETS}
         frames_1d = {a: self._frame(600, "1D") for a in market.ASSETS}
         with patch.object(engine, "market_snapshot", side_effect=[(frames_4h, {}), (frames_1d, {})]), \
-             patch.object(engine, "volume_validation", return_value={"status": "AGREEMENT"}), \
-             patch.object(engine, "evaluate_equal_consensus", side_effect=lambda a, *_args, **_kwargs: self._result(a, _kwargs.get("mode", "SWING"))):
+             patch.object(engine, "volume_validation", return_value={"status": "AGREEMENT"}):
             result = engine.opportunity_monitor(frames_1m=frames_1m)
         self.assertEqual(result["status"], "OK")
         self.assertEqual(result["snapshots"], 6)

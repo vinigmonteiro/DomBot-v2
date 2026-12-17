@@ -13,7 +13,6 @@ class DualSourceTests(unittest.TestCase):
         market._binance_market_cache = {}
         market._binance_info_loaded_at = 0.0
         market._last_source_status = {}
-        market._last_source_frames = {}
 
     def _frame(self, close=100.0, periods=5, interval="15m"):
         seconds = market.GRANULARITY[interval]
@@ -64,37 +63,39 @@ class DualSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "máxima .* último candle"):
             market._validate_cross_source(a, b, "SOL", "15m")
 
-    def test_any_single_source_failure_blocks_consensus_without_fallback(self):
-        hl, bn = self._frame(100), self._frame(100.1)
+    def test_coinbase_fallback_is_used_when_binance_query_fails(self):
+        hl = self._frame(100)
+        cb = self._frame(100.2)
         with patch.object(market, "_hyperliquid_candles", return_value=(hl, "SOL/USDC")), \
-             patch.object(market, "_binance_candles", return_value=(bn, "SOLUSDT")), \
-             patch.object(market, "_coinbase_candles", side_effect=RuntimeError("Coinbase offline")):
-            with self.assertRaisesRegex(RuntimeError, "todas as fontes são obrigatórias"):
-                market.candles("SOL", "15m", 5)
+             patch.object(market, "_binance_candles", side_effect=RuntimeError("Binance HTTP 500")), \
+             patch.object(market, "_coinbase_candles", return_value=(cb, "SOL-USD")):
+            result = market.candles("SOL", "15m", 5)
+        self.assertEqual(len(result), 5)
         status = market.source_health()["SOL_15m"]
-        self.assertEqual(status["status"], "FAIL")
-        self.assertEqual(status["failed_sources"], ["coinbase"])
-        self.assertFalse(status["fallback_used"])
+        self.assertEqual(status["status"], "OK_WITH_FALLBACK")
+        self.assertEqual(status["analysis_source"], "Hyperliquid")
+        self.assertEqual(status["validation_source"], "Coinbase")
+        self.assertEqual(status["failed_source"], "Binance")
 
-    def test_three_source_equal_weight_consensus_uses_mean(self):
-        hl, bn, cb = self._frame(100), self._frame(100.1), self._frame(99.9)
-        with patch.object(market, "_hyperliquid_candles", return_value=(hl, "SOL/USDC")), \
+    def test_coinbase_fallback_is_used_when_hyperliquid_query_fails(self):
+        bn = self._frame(100)
+        cb = self._frame(100.2)
+        with patch.object(market, "_hyperliquid_candles", side_effect=RuntimeError("HL indisponível")), \
              patch.object(market, "_binance_candles", return_value=(bn, "SOLUSDT")), \
              patch.object(market, "_coinbase_candles", return_value=(cb, "SOL-USD")):
             result = market.candles("SOL", "15m", 5)
-        self.assertAlmostEqual(float(result.iloc[-1].close), 100.0, places=6)
+        self.assertEqual(len(result), 5)
         status = market.source_health()["SOL_15m"]
-        self.assertEqual(status["status"], "OK")
-        self.assertEqual(status["source_count"], 3)
-        self.assertEqual(status["source_weights"], {"hyperliquid": 1/3, "binance": 1/3, "coinbase": 1/3})
-        self.assertEqual(status["consensus_method"], "equal_weight_mean")
-        self.assertFalse(status["fallback_used"])
+        self.assertEqual(status["status"], "OK_WITH_FALLBACK")
+        self.assertEqual(status["analysis_source"], "Binance")
+        self.assertEqual(status["validation_source"], "Coinbase")
+        self.assertEqual(status["failed_source"], "Hyperliquid")
 
-    def test_two_source_failure_still_blocks_even_when_coinbase_is_available(self):
+    def test_two_primary_source_failures_do_not_allow_coinbase_alone(self):
         with patch.object(market, "_hyperliquid_candles", side_effect=RuntimeError("HL indisponível")), \
              patch.object(market, "_binance_candles", side_effect=RuntimeError("Binance HTTP 500")), \
              patch.object(market, "_coinbase_candles", return_value=(self._frame(), "SOL-USD")):
-            with self.assertRaisesRegex(RuntimeError, "todas as fontes são obrigatórias"):
+            with self.assertRaisesRegex(RuntimeError, "contingência Coinbase não pode validar uma fonte isolada"):
                 market.candles("SOL", "15m", 5)
         self.assertEqual(market.source_health()["SOL_15m"]["status"], "FAIL")
 
@@ -120,16 +121,17 @@ class DualSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Divergência entre Hyperliquid e Binance"):
             market._validate_cross_source(a, b, "SOL", "15m")
 
-    def test_latest_outlier_in_any_venue_blocks_three_source_consensus(self):
-        hl, bn, cb = self._frame(100), self._frame(100), self._frame(100)
-        cb["close"] = cb["close"].astype(float)
-        cb.loc[len(cb) - 1, "close"] = 105
-        with patch.object(market, "_hyperliquid_candles", return_value=(hl, "SOL/USDC")), \
-             patch.object(market, "_binance_candles", return_value=(bn, "SOLUSDT")), \
-             patch.object(market, "_coinbase_candles", return_value=(cb, "SOL-USD")):
-            with self.assertRaisesRegex(RuntimeError, "divergem até"):
-                market.candles("SOL", "15m", 5)
-        self.assertEqual(market.source_health()["SOL_15m"]["status"], "FAIL")
+    def test_candles_removes_quarantined_outlier_from_primary_analysis_frame(self):
+        primary, secondary = self._frame(100), self._frame(100)
+        primary["close"] = primary["close"].astype(float)
+        primary.loc[2, "close"] = 105.111
+        with patch.object(market, "_hyperliquid_candles", return_value=(primary, "SOL/USDC")), \
+             patch.object(market, "_binance_candles", return_value=(secondary, "SOLUSDT")):
+            result = market.candles("SOL", "15m", 5)
+        self.assertEqual(len(result), len(primary) - 1)
+        health = market.source_health()["SOL_15m"]
+        self.assertEqual(health["status"], "OK")
+        self.assertEqual(len(health["quarantined_candles"]), 1)
 
     def test_quarantine_that_leaves_too_few_common_candles_fails_closed(self):
         a, b = self._frame(100, periods=3), self._frame(100, periods=3)
@@ -171,7 +173,6 @@ class CoinbaseAuditTests(unittest.TestCase):
         market._spot_market_cache = {}
         market._binance_market_cache = {}
         market._last_source_status = {}
-        market._last_source_frames = {}
 
     def _frame(self, values, interval="15m"):
         seconds = market.GRANULARITY[interval]

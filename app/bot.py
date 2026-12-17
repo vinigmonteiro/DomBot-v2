@@ -10,7 +10,7 @@ from .store import (init,balances,paused,set_paused,history,open_positions,perfo
                     equity,FEE,get,score_history,score_statistics,opportunity_status,opportunity_events,strategy_performance,wallet_liquidation_summary,wallet_realized_pnl_summary,latest_opportunity_scan)
 from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map, binance_market_map, source_health, COINBASE_PRODUCTS
 from .engine import cycle, minute_monitor
-from .strategy import evaluate_equal_consensus, resample_4h, resample_1w, select_strategy_candidate
+from .strategy import evaluate, resample_4h, resample_1w, select_strategy_candidate
 from .version import APP_VERSION, BUILD_COMMIT, PROCESS_ID
 
 logger = logging.getLogger(__name__)
@@ -326,9 +326,9 @@ def _adaptive_snapshot():
             continue
         try:
             frame1w = resample_1w(frames1d[asset])
-            swing = evaluate_equal_consensus(asset, "1m", "1d", "4h", mode="SWING")
+            swing = evaluate(asset, frames1m[asset], frames1d[asset], frames4h[asset], mode="SWING")
             swing["strategy_mode"] = "SWING"; swing["timeframe"] = "1m/4h/1d"
-            position = evaluate_equal_consensus(asset, "1d", "1w", "1d", mode="POSITION")
+            position = evaluate(asset, frames1d[asset], frame1w, frames1d[asset], mode="POSITION")
             position["strategy_mode"] = "POSITION"; position["timeframe"] = "1d/1w"
             mode, selected = select_strategy_candidate([("SWING", swing), ("POSITION", position)])
             selected["strategy_mode"] = mode
@@ -398,10 +398,6 @@ async def oportunidades(u, c):
                   f"Confirmação: {'1d' if r['strategy_mode']=='SWING' else '1w'} {'ALTA' if (r.get('trend_daily') if r['strategy_mode']=='SWING' else r.get('trend_weekly')) else 'BAIXA/NEUTRA'} | estrutura decisória {'4h' if r['strategy_mode']=='SWING' else '1d'} {h4}",
                   "Motivos: " + "; ".join(r["reasons"]),
                   "Scores: " + " | ".join(f"{k} {v:.0f}" for k,v in r["scores"].items()),
-                  f"Consenso independente: {r.get('consensus_level', 'N/D')} | votos {r.get('consensus_votes', 0)}/3 | peso 1/3 por fonte",
-                  "Fontes: " + " | ".join(
-                      f"{name} {info.get('score', 'N/D')} pts/{'elegível' if info.get('eligible') else 'não elegível'}/RSI {info.get('rsi', 0):.1f}/Vol {info.get('volume_ratio', 0):.2f}x"
-                      for name, info in r.get('source_evaluations', {}).items()),
                   "Detalhamento: " + " | ".join(f"{name} {value:.0f}" for name,value in r["score_parts"][r["strategy"]].items()),
                   f"Momentum: {_momentum_description(r['momentum'])} | aceleração normalizada: {r['momentum']['acceleration']:+.3f} ATR",
                   f"MACD: {'acima' if r['fast']['macd'] > r['fast']['signal'] else 'abaixo'} da linha de sinal | histograma: {'positivo' if r['momentum'].get('histogram', 0) > 0 else 'negativo'}",
@@ -429,7 +425,7 @@ async def oportunidades(u, c):
             lines.append("⛔ BLOQUEIOS DE ENTRADA: " + "; ".join(r.get("blockers", []) or ["condição técnica adicional não satisfeita"]))
         if r.get("pre_entry"):
             lines.append("Pré-entrada: " + "; ".join(r["pre_entry_reasons"]))
-    lines.append("\nℹ️ Score é classificação heurística, não probabilidade de lucro. Swing 1m é alerta; a prévia de execução usa 4h/1d. Cada exchange usa seu próprio volume relativo no cálculo independente dos indicadores e scores; volumes absolutos nunca são somados. Nenhuma ordem real é enviada.")
+    lines.append("\nℹ️ Score é classificação heurística, não probabilidade de lucro. Swing 1m é alerta; a prévia de execução usa 4h/1d. Volumes Hyperliquid, Binance e Coinbase são normalizados e comparados separadamente; nunca somados e não alteram score/entrada. Nenhuma ordem real é enviada.")
     await send_report_chunks(u.message.reply_text, "\n".join(lines))
 
 
@@ -449,8 +445,6 @@ async def estrategia(u, c):
         "• Position Trade: reavalia em 1d com confirmação semanal (1w), usando somente semanas completas.\n"
         "• Day Trade foi desativado: não gera sinais nem novas posições.\n"
         "• Seleção automática somente entre Swing Trade e Position Trade conforme score e elegibilidade.\n"
-        "• Consenso: indicadores e scores são calculados independentemente em Hyperliquid, Binance e Coinbase; cada fonte tem peso de 1/3.\n"
-        "• Consenso forte exige 3/3 fontes elegíveis; moderado exige 2/3, score médio mínimo 80 e ausência de regime baixista na terceira fonte.\n"
         "• Entrada: score mínimo 75/100, filtros específicos e confirmação dos respectivos horizontes.\n"
         "• Gestão: parcial de 35% em +1R; stop protegido no preço de entrada; trailing ATR após +1,5R.\n"
         "• Stop nunca é alargado. Carteira inicial é negociável; quantidades reservadas em posições abertas são protegidas.\n"
@@ -506,9 +500,6 @@ async def diagnostico(u, c):
             lines.append(f"MACD: {'acima' if fast['macd'] > fast['signal'] else 'abaixo'} do sinal | histograma: {'positivo' if r['momentum'].get('histogram', 0) > 0 else 'negativo'}")
             lines.append("Pontuação por fator: " + " | ".join(f"{k} {v}" for k,v in r["score_parts"][r["strategy"]].items()))
             lines.append("Scores das estratégias: " + " | ".join(f"{k} {v}" for k,v in r["scores"].items()))
-            lines.append(f"Consenso independente: {r.get('consensus_level', 'N/D')} | votos {r.get('consensus_votes', 0)}/3 | peso 1/3 por fonte | confirmação extra: {'OK' if r.get('consensus_additional_confirmation') else 'pendente'}")
-            for venue, detail in r.get("source_evaluations", {}).items():
-                lines.append(f"• {venue}: score {detail.get('score', 'N/D')} | {detail.get('strategy', 'N/D')} | {detail.get('regime', 'N/D')} | {'elegível' if detail.get('eligible') else 'não elegível'} | RSI {detail.get('rsi', 0):.1f} | volume {detail.get('volume_ratio', 0):.2f}x")
             lines.append("Estado da entrada: " + _entry_state(r))
             if r.get("blockers"):
                 lines.append("Bloqueios/pendências: " + "; ".join(r["blockers"]))
@@ -958,7 +949,7 @@ async def mercado(u,c):
     for asset in ("SOL", "HYPE", "BTC"):
         try:
             data = json.loads(get(f"minute_market_{asset}", "{}"))
-            if data.get("status") != "OK" or data.get("consensus_method") != "equal_weight_mean" or not data.get("price"):
+            if data.get("status") not in {"OK", "OK_WITH_FALLBACK"} or not data.get("price"):
                 lines.append(f"🔴 {asset}: leitura indisponível — {data.get('error', 'aguardando próxima consulta')}.")
                 continue
             stamp = datetime.fromisoformat(str(data.get("read_at", "")).replace("Z", "+00:00"))
@@ -970,7 +961,9 @@ async def mercado(u,c):
                 continue
             change = float(data.get("change_1m_pct", 0.0))
             icon = "🟢" if change > 0 else ("🔴" if change < 0 else "⚪")
-            source = "consenso igualitário HL/BN/CB (1/3 cada)"
+            source = f"{data.get('analysis_source', 'fonte?')} + {data.get('validation_source', 'validação?')}"
+            if data.get("failed_source"):
+                source += f" | contingência: {data.get('fallback_source') or 'não informada'} (falha {data.get('failed_source')})"
             lines.append(
                 f"{icon} {asset}: US$ {float(data['price']):,.6f} | variação 1m {change:+.3f}%\n"
                 f"   Máx./mín. candle: US$ {float(data.get('high', data['price'])):,.6f} / US$ {float(data.get('low', data['price'])):,.6f}\n"
@@ -979,7 +972,7 @@ async def mercado(u,c):
             )
         except Exception as exc:
             lines.append(f"🔴 {asset}: leitura indisponível ({type(exc).__name__}: {exc}).")
-    lines.append("ℹ️ Preços baseados no consenso de Hyperliquid, Binance e Coinbase, com pesos iguais de 1/3. Estratégias e novas entradas dependem das três fontes válidas e concordantes; PAPER somente.")
+    lines.append("ℹ️ Preços baseados no último candle de 1 minuto fechado e validado. Estratégias e novas entradas continuam condicionadas aos candles Swing/Position fechados; PAPER somente.")
     await u.message.reply_text("\n".join(lines))
 async def operacoes(u,c):
     if not await guard(u): return
@@ -1107,7 +1100,7 @@ async def saude(u, c):
         bn_pairs = binance_market_map()
         lines.append("🔎 Hyperliquid: " + " | ".join(f"{a}: {hl_pairs[a]}" for a in ("SOL", "HYPE", "BTC")))
         lines.append("🔎 Binance: " + " | ".join(f"{a}: {bn_pairs[a]}" for a in ("SOL", "HYPE", "BTC")))
-        lines.append("🔎 Coinbase (fonte de consenso): " + " | ".join(
+        lines.append("🔎 Coinbase (contingência automática): " + " | ".join(
             f"{a}: {COINBASE_PRODUCTS[a]}" for a in ("SOL", "HYPE", "BTC")))
     except Exception as exc:
         lines.append(f"⚠️ Metadata de uma das fontes indisponível: {type(exc).__name__}: {exc}")
@@ -1137,11 +1130,10 @@ async def saude(u, c):
         for interval in ("1m", "4h", "1d"):
             item = health.get(f"{asset}_{interval}", {})
             if item.get("status") in {"OK", "OK_WITH_FALLBACK"}:
-                source_label = " | consenso HL/BN/CB com pesos iguais" if item.get("source_count") == 3 else ""
-                detail = (f"{interval}: histórico {item.get('max_pairwise_divergence_pct', 0):.3f}% (diagnóstico) | "
-                          f"último {item.get('latest_max_pairwise_divergence_pct', 0):.3f}% | "
-                          f"últimos 3 {item.get('recent_3_candles_max_pairwise_divergence_pct', 0):.3f}% | "
-                          f"limite atual {item.get('divergence_limit_pct', 1.0):.2f}% | peso 1/3 por fonte{source_label}")
+                source_label = (f" | contingência: {item.get('analysis_source')} + {item.get('validation_source')} "
+                                f"(falha em {item.get('failed_source')}: {item.get('failed_source_error', 'erro não detalhado')})"
+                                if item.get("status") == "OK_WITH_FALLBACK" else "")
+                detail = f"{interval}: máx. {item.get('max_divergence_pct', 0):.3f}% | último {item.get('latest_divergence_pct', 0):.3f}%{source_label}"
                 quarantined = item.get("quarantined_candles", [])
                 if quarantined:
                     anomaly = quarantined[0]
@@ -1152,7 +1144,7 @@ async def saude(u, c):
                 checks.append(f"{interval}: FALHA ({item.get('error', 'sem detalhe')})")
         if checks:
             lines.append(f"🔁 {asset} validação cruzada: " + " | ".join(checks))
-    lines.append("ℹ️ Hyperliquid, Binance e Coinbase são consultadas em paralelo e calculam indicadores/scores separadamente, com peso decisório igual de 1/3. O consenso agrega os sinais, não mistura os candles para calcular indicadores. Divergência atual acima do limite configurado bloqueia a leitura; divergências históricas são apenas diagnósticas. Não existe fonte primária nem contingência.")
+    lines.append("ℹ️ Hyperliquid é a fonte primária e Binance valida a série operacional. Se uma delas falhar na consulta, Coinbase é acionada automaticamente; a fonte remanescente e Coinbase precisam concordar dentro de 1,00%. Se ambas as fontes principais falharem, a análise é bloqueada. Toda contingência fica registrada por ativo e intervalo.")
     try:
         from .macro import last_snapshot
         macro_snapshot = last_snapshot()
@@ -1286,7 +1278,6 @@ async def diagnostico_motor(u, c):
                 lines.append(f"• {asset}: {item.get('status', 'SEM DADO')} — {item.get('reason', '')}")
                 continue
             lines.append(f"• {asset}: {item.get('strategy_mode')} {item.get('timeframe')} | score {item.get('score')}/100 | elegível: {'sim' if item.get('eligible') else 'não'} | estratégia: {item.get('strategy')} | bloqueios: {'; '.join(item.get('blockers', [])) or 'nenhum informado'}")
-            lines.append(f"  Consenso: {item.get('consensus_level', 'N/D')} ({item.get('consensus_votes', 0)}/3) | fontes: " + " | ".join(f"{name} {detail.get('score', 'N/D')} pts/{'OK' if detail.get('eligible') else 'não elegível'}" for name, detail in item.get('source_evaluations', {}).items()))
     if decisions:
         lines.append("Resultado do fluxo de decisão:")
         for asset in ("SOL", "HYPE", "BTC"):
