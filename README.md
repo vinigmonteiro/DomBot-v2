@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.12.5 — Strict Macro News Relevance / Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.12.6 — Engine Observability & Shared Price Snapshot / Swing & Position / PAPER ONLY
 
 
 ## Correções de auditoria do backtest (2.12.3)
@@ -134,3 +134,15 @@ Consulte `RELEASE_NOTES_2.12.2.md` para as correções do replay de carteira, si
 - O fallback BBC deixa de transformar verbos genéricos de ação em alerta moderado; severidade moderada/alta exige expressões explícitas de risco econômico/geopolítico.
 - Multiplicadores macro da 2.12.4 permanecem: 1,00x sem alertas; 0,75x com alerta moderado; 0,50x com alerta alto; zero fontes primárias válidas mantém bloqueio de novas entradas.
 - PAPER exclusivo; Swing/Position mantidos; Day Trade desativado. Nenhuma migração ou alteração do SQLite, carteira, saldos, posições, histórico ou variáveis de ambiente.
+
+
+## 2.12.6 — Observabilidade do motor e snapshot único de preços
+
+- Novo `/diagnostico_motor` para verificar JobQueue, ciclo Swing/Position, avaliações por ativo e bloqueios da decisão PAPER.
+- `/saude` mostra registro do agendador estratégico, intervalo e ciclos iniciados.
+- Ciclos estratégicos serializados para evitar sobreposição na mesma instância.
+- Auditoria por ativo persiste avaliação, score, horizonte, elegibilidade e resultado da decisão.
+- Carteira, risco, resultado e relatórios reutilizam cotações 1m validadas; snapshots com mais de 180s são atualizados em conjunto ou rejeitados, sem fallback silencioso para 15m.
+- `/mercado` apresenta idade da cotação e sinaliza leituras vencidas.
+- Auditoria de volume explica que os ratios são normalizados pela média histórica de cada venue; divergência relativa não é comparação de volume absoluto.
+- Mantidos PAPER-only, spot sem alavancagem, Swing + Position, score mínimo 75, limites de risco existentes e banco SQLite persistente.

@@ -484,11 +484,48 @@ def cycle():
         except Exception as exc:
             notes.append(f"{asset}: avaliação Swing/Position indisponível ({type(exc).__name__}: {exc}).")
 
+    # Persist a compact per-asset decision audit independently of Telegram delivery.
+    evaluation_audit = {}
+    for asset in ASSETS:
+        result = evaluations.get(asset)
+        if result is None:
+            evaluation_audit[asset] = {"status": "NOT_EVALUATED", "reason": "dados ou avaliação indisponíveis"}
+            continue
+        evaluation_audit[asset] = {
+            "status": "EVALUATED", "strategy_mode": result.get("strategy_mode"),
+            "timeframe": result.get("timeframe"), "score": int(result.get("score", 0)),
+            "strategy": result.get("strategy"), "regime": result.get("regime"),
+            "eligible": bool(result.get("eligible")),
+            "pre_entry": bool(result.get("pre_entry")),
+            "blockers": list(result.get("blockers", []) or []),
+            "reasons": list(result.get("reasons", []) or []),
+            "candle_time": str(result.get("candle_time", "")),
+        }
+    try:
+        put("engine_last_evaluations", json.dumps(evaluation_audit, ensure_ascii=False))
+        put("engine_last_evaluations_at", datetime.now(timezone.utc).isoformat())
+    except Exception as exc:
+        logger.warning("Não foi possível persistir auditoria de avaliações: %s", exc)
+    decision_audit = {asset: {"status": "NOT_PROCESSED"} for asset in ASSETS}
+    try:
+        put("engine_last_decisions", json.dumps(decision_audit, ensure_ascii=False))
+    except Exception as exc:
+        logger.warning("Não foi possível iniciar auditoria de decisões: %s", exc)
+
+    def save_decision(asset, status, reason=""):
+        decision_audit[asset] = {"status": status, "reason": str(reason)[:500]}
+        try:
+            put("engine_last_decisions", json.dumps(decision_audit, ensure_ascii=False))
+        except Exception as exc:
+            logger.warning("Não foi possível persistir decisão de %s: %s", asset, exc)
+
     if len(evaluations) < len(ASSETS):
         notes.append(f"Ciclo parcial: {len(evaluations)}/{len(ASSETS)} ativos com avaliação Swing/Position validada.")
     if paused():
+        for asset in ASSETS: save_decision(asset, "BLOCKED_PAUSED", "bot pausado")
         return notes + ["Bot pausado: posições existentes monitoradas; novas entradas bloqueadas."]
     if macro_multiplier <= 0:
+        for asset in ASSETS: save_decision(asset, "BLOCKED_MACRO", "nenhuma cobertura macro válida")
         return notes + ["Novas entradas bloqueadas: nenhuma cobertura macroeconômica/geopolítica válida nesta coleta."]
 
     # Keep last validated marks for short feed interruptions. Stale marks are never
@@ -515,6 +552,7 @@ def cycle():
         except Exception:
             continue
     if set(valuation_marks) != set(ASSETS):
+        for asset in ASSETS: save_decision(asset, "BLOCKED_PORTFOLIO_VALUATION", "cotação atual/referência validada insuficiente para calcular patrimônio")
         return notes + ["Novas entradas bloqueadas: não há cotação atual ou referência validada recente para calcular o patrimônio com segurança."]
 
     b = balances()
@@ -546,17 +584,30 @@ def cycle():
     active = list(open_positions())
     active_symbols = {p["symbol"] for p in active}
     if len(active) >= MAX_POS:
+        for asset in ASSETS: save_decision(asset, "BLOCKED_MAX_POSITIONS", "limite de posições simultâneas atingido")
         return notes + ["Limite de posições simultâneas atingido."]
 
     for asset in ASSETS:
-        if asset in active_symbols or len(active) >= MAX_POS:
+        if asset in active_symbols:
+            save_decision(asset, "SKIPPED_ALREADY_OPEN", "já existe posição aberta neste ativo")
+            continue
+        if len(active) >= MAX_POS:
+            save_decision(asset, "BLOCKED_MAX_POSITIONS", "limite de posições simultâneas atingido")
             continue
         result = evaluations.get(asset)
         if result is None:
+            save_decision(asset, "NOT_EVALUATED", "dados ou avaliação indisponíveis")
             continue
         if result["score"] >= 55:
             notes.append(f"{asset}: regime {result['regime']} | estratégia {result['strategy']} | score {result['score']}/100. " + "; ".join(result["reasons"]) + ".")
-        if news_alerts.get(asset) or not result["eligible"] or result["score"] < MIN_SCORE:
+        if news_alerts.get(asset):
+            save_decision(asset, "BLOCKED_NEWS", "; ".join(str(x) for x in news_alerts.get(asset, [])))
+            continue
+        if not result["eligible"]:
+            save_decision(asset, "BLOCKED_STRATEGY", "; ".join(result.get("blockers", []) or result.get("reasons", [])))
+            continue
+        if result["score"] < MIN_SCORE:
+            save_decision(asset, "BELOW_MIN_SCORE", f"score {result['score']} abaixo de {MIN_SCORE}")
             continue
         sig = result["fast"]
         mode = result.get("strategy_mode", "SWING")
@@ -564,14 +615,18 @@ def cycle():
         stop_multiple = 2.8
         stop = px - stop_multiple * atr
         if not _positive(stop) or stop >= px:
+            save_decision(asset, "BLOCKED_INVALID_STOP", "stop calculado inválido")
             continue
         risk_per_unit = (px - stop) + (px + stop) * FEE
         if not _positive(risk_per_unit):
+            save_decision(asset, "BLOCKED_INVALID_RISK", "risco por unidade inválido")
             continue
         target = (px * (1 + FEE) + RR * risk_per_unit) / (1 - FEE)
         active_symbols = {p["symbol"] for p in active}
         if active_symbols - set(frames):
-            notes.append(f"{asset}: entrada bloqueada; correlação não pode ser calculada porque falta candle validado de posição aberta ({', '.join(sorted(active_symbols - set(frames)))}).")
+            reason = f"candle validado ausente para posição aberta: {', '.join(sorted(active_symbols - set(frames)))}"
+            notes.append(f"{asset}: entrada bloqueada; correlação não pode ser calculada porque falta {reason}.")
+            save_decision(asset, "BLOCKED_CORRELATION_DATA", reason)
             continue
         correlation_multiplier, correlation_values = correlation_risk(asset, frames, active_symbols)
         risk_cash = eq * RISK * correlation_multiplier * macro_multiplier
@@ -580,17 +635,20 @@ def cycle():
         # execution quality, and MAX_POS remain enforced independently.
         if risk_cash <= 0:
             notes.append(f"{asset}: risco efetivo por operação zerado após ajustes de macro/correlação.")
+            save_decision(asset, "BLOCKED_ZERO_RISK", "ajustes de macro/correlação zeraram o risco")
             continue
         qty_risk = risk_cash / risk_per_unit
         qty_cash = max(0.0, b["USD"] / ((1 + FEE) * px))
         qty_allocation = max(0.0, (eq * MAX_ALLOCATION) / ((1 + FEE) * px))
         qty = min(qty_risk, qty_cash, qty_allocation)
         if not _positive(qty) or qty * px < 10:
+            save_decision(asset, "BLOCKED_SIZE_OR_CASH", "quantidade abaixo do mínimo ou caixa/alocação insuficiente")
             continue
         try:
             quality = execution_quality(asset, qty * px)
         except Exception as exc:
             notes.append(f"{asset}: entrada PAPER bloqueada por qualidade de execução não validada (spread/profundidade/divergência): {type(exc).__name__}: {exc}.")
+            save_decision(asset, "BLOCKED_EXECUTION_QUALITY", f"{type(exc).__name__}: {exc}")
             continue
         # Simulated buy uses a conservative top-of-book adjusted price, never candle mid.
         px = float(quality["paper_buy_price"])
@@ -598,12 +656,14 @@ def cycle():
         risk_per_unit = (px - stop) + (px + stop) * FEE
         target = (px * (1 + FEE) + RR * risk_per_unit) / (1 - FEE)
         if not _positive(risk_per_unit):
+            save_decision(asset, "BLOCKED_INVALID_RISK", "risco por unidade inválido após preço simulado")
             continue
         qty_risk = risk_cash / risk_per_unit
         qty_cash = max(0.0, b["USD"] / ((1 + FEE) * px))
         qty_allocation = max(0.0, (eq * MAX_ALLOCATION) / ((1 + FEE) * px))
         qty = min(qty, qty_risk, qty_cash, qty_allocation)
         if not _positive(qty) or qty * px < 10:
+            save_decision(asset, "BLOCKED_SIZE_OR_CASH", "quantidade final abaixo do mínimo ou caixa/alocação insuficiente")
             continue
         rationale = (f"PAPER híbrido {mode}: {result['strategy']} | horizonte {result.get('timeframe')} | regime {result['regime']} | score {result['score']}/100. "
                      f"Motivos: {'; '.join(result['reasons'])}. Risco-base {RISK:.1%}; ajuste macro {macro_multiplier:.2f}x; "
@@ -613,8 +673,10 @@ def cycle():
                             equity_value=eq, risk_per_unit=risk_per_unit,
                             decision_candle_at=result.get("candle_time"))
         if pid:
+            save_decision(asset, "PAPER_POSITION_OPENED", f"posição PAPER #{pid}")
             notes.append(f"COMPRA PAPER #{pid}: {qty:.6f} {asset} @ ${px:.4f}; {mode}; score {result['score']}/100; {result['strategy']}; alocação máxima {MAX_ALLOCATION:.0%}; risco ajustado por correlação {correlation_multiplier:.2f}x; stop ${stop:.4f}; alvo ${target:.4f}.")
             b = balances(); active = list(open_positions()); active_symbols = {p["symbol"] for p in active}
         else:
+            save_decision(asset, "PAPER_ORDER_REJECTED", "ledger recusou abertura; caixa/limite pode ter mudado")
             notes.append(f"{asset}: sinal aprovado, mas execução PAPER não realizada por caixa insuficiente.")
     return notes or ["Nenhuma operação: score adaptativo abaixo de 75, confirmação diária/semanal, risco, caixa ou limites não atendidos."]

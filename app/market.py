@@ -440,6 +440,8 @@ def volume_validation(asset, interval, primary_frame):
             "aligned": bool(aligned), "candle_at": latest.isoformat(),
             **profiles, **deltas,
             "errors": {k:v for k,v in {"binance":bn_error, "coinbase":cb_error}.items() if v},
+            "ratio_semantics": "cada venue normaliza seu volume atual pela própria média das 20 velas anteriores; ratios entre venues medem atividade relativa, não volume absoluto comparável",
+            "alignment_status": "ALIGNED" if aligned else "MISALIGNED",
             "interpretation": "diagnostic_only_no_score_or_entry_change"}
 
 
@@ -849,9 +851,65 @@ def market_snapshot(interval="15m", limit=250):
             {asset: errors[asset] for asset in ASSETS if asset in errors})
 
 
-def prices():
-    frames, errors = market_snapshot(interval="15m", limit=3)
-    latest = {asset: float(frame.iloc[-1].close) for asset, frame in frames.items()}
-    if errors:
-        raise RuntimeError("Falha na validação cruzada de preços: " + " | ".join(f"{a}: {e}" for a, e in errors.items()))
-    return latest
+def prices(max_age_seconds=180):
+    """Return one shared, fresh 1m-validated price snapshot for all portfolio views.
+
+    Reuses the monitor's persisted snapshot when every asset is fresh. If missing
+    or stale, refreshes all assets together; never silently falls back to 15m data.
+    """
+    import json
+    from .store import get, put
+
+    now = datetime.now(timezone.utc)
+    cached = {}
+    cache_ok = True
+    for asset in ASSETS:
+        try:
+            item = json.loads(get(f"minute_market_{asset}", "{}"))
+            stamp = datetime.fromisoformat(str(item.get("read_at", "")).replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            age = (now - stamp.astimezone(timezone.utc)).total_seconds()
+            price = float(item.get("price", 0))
+            if item.get("status") not in {"OK", "OK_WITH_FALLBACK"} or price <= 0 or age < -30 or age > max_age_seconds:
+                cache_ok = False
+                break
+            cached[asset] = price
+        except Exception:
+            cache_ok = False
+            break
+    if cache_ok and len(cached) == len(ASSETS):
+        return cached
+
+    frames, errors = market_snapshot(interval="1m", limit=3)
+    if errors or any(asset not in frames or frames[asset].empty for asset in ASSETS):
+        detail = " | ".join(f"{a}: {e}" for a, e in errors.items())
+        raise RuntimeError("Snapshot 1m validado indisponível; cotação vencida não será reutilizada. " + detail)
+    statuses = source_health()
+    refreshed = {}
+    read_at = now.isoformat()
+    for asset in ASSETS:
+        frame = frames[asset]
+        latest = frame.iloc[-1]
+        price = float(latest.close)
+        if price <= 0:
+            raise RuntimeError(f"Preço 1m inválido para {asset}.")
+        source = statuses.get(f"{asset}_1m", {})
+        payload = {
+            "status": source.get("status", "OK"), "price": price,
+            "high": float(latest.high), "low": float(latest.low),
+            "candle_at": pd.Timestamp(latest.time).tz_convert("UTC").isoformat(),
+            "read_at": read_at,
+            "analysis_source": source.get("analysis_source", "desconhecida"),
+            "validation_source": source.get("validation_source", "desconhecida"),
+            "failed_source": source.get("failed_source", ""),
+            "fallback_source": source.get("fallback_source", ""),
+        }
+        if payload["status"] not in {"OK", "OK_WITH_FALLBACK"}:
+            raise RuntimeError(f"Validação de preço não está OK para {asset}: {payload['status']}.")
+        put(f"minute_market_{asset}", json.dumps(payload, ensure_ascii=False))
+        refreshed[asset] = price
+    put("minute_monitor_last_at", read_at)
+    put("minute_monitor_status", "OK")
+    put("minute_monitor_errors", "")
+    return refreshed

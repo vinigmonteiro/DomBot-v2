@@ -2,6 +2,8 @@ from telegram import Update
 from telegram.ext import Application,CommandHandler,ContextTypes
 from datetime import time, datetime, timedelta
 import logging
+import json
+import threading
 from zoneinfo import ZoneInfo
 from .config import TOKEN,ALLOWED,DAILY_HOUR,RISK,MAX_POS,RR,MAX_ALLOCATION
 from .store import (init,balances,paused,set_paused,history,open_positions,performance,
@@ -12,6 +14,9 @@ from .strategy import evaluate, resample_4h, resample_1w, select_strategy_candid
 from .version import APP_VERSION, BUILD_COMMIT, PROCESS_ID
 
 logger = logging.getLogger(__name__)
+_ENGINE_MONITOR_LOCK = threading.Lock()
+ENGINE_CYCLE_INTERVAL_SECONDS = 900
+PRICE_SNAPSHOT_MAX_AGE_SECONDS = 180
 
 def auth(u): return u.effective_user and u.effective_user.id in ALLOWED
 async def guard(u):
@@ -96,7 +101,12 @@ def _volume_validation_line(label, audit):
         detail = audit.get("errors") or audit.get("common_candles")
         return f"Volume HL/Binance/Coinbase {label}: {status}" + (f" ({detail})" if detail else "")
     suffix = " | divergências: " + ", ".join(deltas) if deltas else ""
-    return f"Volume HL/Binance/Coinbase {label}: " + " | ".join(profiles) + f" | {status}{suffix}"
+    explanation = ""
+    if status == "DIVERGENCE":
+        explanation = " | atividade relativa diverge (cada venue usa sua própria média; não é comparação de volume absoluto)"
+    elif status == "MISALIGNED":
+        explanation = " | timestamps dos candles não alinhados"
+    return f"Volume HL/Binance/Coinbase {label}: " + " | ".join(profiles) + f" | {status}{suffix}{explanation}"
 
 
 def portfolio(prices_snapshot=None, balances_snapshot=None):
@@ -930,8 +940,15 @@ async def mercado(u,c):
     for asset in ("SOL", "HYPE", "BTC"):
         try:
             data = json.loads(get(f"minute_market_{asset}", "{}"))
-            if data.get("status") == "FAIL" or not data.get("price"):
+            if data.get("status") not in {"OK", "OK_WITH_FALLBACK"} or not data.get("price"):
                 lines.append(f"🔴 {asset}: leitura indisponível — {data.get('error', 'aguardando próxima consulta')}.")
+                continue
+            stamp = datetime.fromisoformat(str(data.get("read_at", "")).replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=__import__('datetime').timezone.utc)
+            age_seconds = max(0, int((datetime.now(__import__('datetime').timezone.utc) - stamp.astimezone(__import__('datetime').timezone.utc)).total_seconds()))
+            if age_seconds > PRICE_SNAPSHOT_MAX_AGE_SECONDS:
+                lines.append(f"🟠 {asset}: cotação vencida ({age_seconds}s); aguardando nova validação 1m.")
                 continue
             change = float(data.get("change_1m_pct", 0.0))
             icon = "🟢" if change > 0 else ("🔴" if change < 0 else "⚪")
@@ -942,7 +959,7 @@ async def mercado(u,c):
                 f"{icon} {asset}: US$ {float(data['price']):,.6f} | variação 1m {change:+.3f}%\n"
                 f"   Máx./mín. candle: US$ {float(data.get('high', data['price'])):,.6f} / US$ {float(data.get('low', data['price'])):,.6f}\n"
                 f"   Candle fechado: {_format_brasilia(data.get('candle_at'))} | leitura: {_format_brasilia(data.get('read_at'))}\n"
-                f"   Fontes: {source} | status: {data.get('status', 'OK')}"
+                f"   Fontes: {source} | status: {data.get('status', 'OK')} | idade: {age_seconds}s"
             )
         except Exception as exc:
             lines.append(f"🔴 {asset}: leitura indisponível ({type(exc).__name__}: {exc}).")
@@ -956,7 +973,7 @@ async def resultado(u,c):
     p = prices()
     realized, unrealized = performance(p)
     await u.message.reply_text(
-        "📊 RESULTADO DO DOMBOT\n" + portfolio() + f"\n{'🟢' if realized >= 0 else '🔴'} P&L realizado: US$ {realized:,.2f}"
+        "📊 RESULTADO DO DOMBOT\n" + portfolio(prices_snapshot=p) + f"\n{'🟢' if realized >= 0 else '🔴'} P&L realizado: US$ {realized:,.2f}"
         + f"\n{'🟢' if unrealized >= 0 else '🔴'} P&L não realizado estimado: US$ {unrealized:,.2f}"
         + "\n🧾 Registros históricos: " + str(len(history(500)))
     )
@@ -987,12 +1004,29 @@ async def retomar(u,c):
     if await guard(u): set_paused(False); await u.message.reply_text("🟢 DomBot retomado. Novas entradas liberadas conforme os critérios da estratégia.")
 
 async def monitor(c):
+    """Serialize scheduled engine runs and always release the in-process lock."""
+    from .store import put
+    if not _ENGINE_MONITOR_LOCK.acquire(blocking=False):
+        put("last_cycle_status", "SKIPPED_OVERLAP")
+        put("last_cycle_skipped_at", datetime.now(_timezone()).isoformat())
+        logger.warning("Ciclo estratégico ignorado: execução anterior ainda está ativa.")
+        return
+    try:
+        await _monitor_locked(c)
+    finally:
+        _ENGINE_MONITOR_LOCK.release()
+
+
+async def _monitor_locked(c):
     """Executa o ciclo PAPER sem depender do chat e registra saúde real do ciclo."""
     from .store import put, score_history, score_statistics
     chat = ""
     started = datetime.now(_timezone())
     started_at = started.isoformat()
     try:
+        put("last_cycle_started_at", started_at)
+        put("last_cycle_status", "EM_EXECUCAO")
+        put("last_cycle_count", int(get("last_cycle_count", "0") or 0) + 1)
         chat = get("chat_id")
         before_stats = score_statistics()
         before_samples = sum(int(item.get("samples") or 0) for item in before_stats.values())
@@ -1181,6 +1215,7 @@ async def saude(u, c):
         f"📂 Banco SQLite: {__import__('os').getenv('DB_PATH', './data/dombot.sqlite3')}",
         f"🤖 Estado: {'PAUSADO' if paused() else 'ATIVO'} | posições abertas: {len(open_positions())}/{MAX_POS}",
         f"⚙️ Último ciclo automático: {last_cycle} (Brasília) | resultado: {cycle_status}",
+        f"🧭 Motor Swing/Position: {'AGENDADO' if get('engine_scheduler_enabled') == '1' else 'ESTADO NÃO REGISTRADO'} | intervalo: {get('engine_cycle_interval_seconds', str(ENGINE_CYCLE_INTERVAL_SECONDS))}s | ciclos iniciados: {get('last_cycle_count', '0')}",
         f"⏱️ Duração do último ciclo: {get('last_cycle_duration_seconds') or 'indisponível'}s | snapshots novos: {get('last_cycle_snapshot_count') or '0'}",
         f"📈 Último snapshot de score: {snapshot_stamp} (Brasília)",
         f"⏱️ Monitor 1m de preços/stops: {_format_brasilia(minute_stamp) if minute_stamp else 'ainda não executado'} | status: {get('minute_monitor_status', 'PENDENTE')}",
@@ -1192,6 +1227,56 @@ async def saude(u, c):
         "ℹ️ O motor PAPER executa independentemente do registro do chat. O chat é necessário apenas para receber notificações e relatórios agendados."
     ]
     await u.message.reply_text("\n".join(lines))
+
+
+async def diagnostico_motor(u, c):
+    """Explain scheduler and last PAPER strategy-cycle decisions without mutating state."""
+    if not await guard(u):
+        return
+    from .store import score_statistics
+    lines = ["🧠 DIAGNÓSTICO DO MOTOR ESTRATÉGICO — PAPER"]
+    lines.append(f"Versão: {APP_VERSION} | agendador registrado: {'sim' if get('engine_scheduler_enabled') == '1' else 'não confirmado'}")
+    lines.append(f"Intervalo configurado: {get('engine_cycle_interval_seconds', str(ENGINE_CYCLE_INTERVAL_SECONDS))}s (15 minutos)")
+    lines.append(f"Ciclos iniciados: {get('last_cycle_count', '0')} | último início: {_format_brasilia(get('last_cycle_started_at')) if get('last_cycle_started_at') else 'nenhum'}")
+    lines.append(f"Última conclusão: {_format_brasilia(get('last_cycle_at')) if get('last_cycle_at') else 'nenhuma'} | status: {get('last_cycle_status', 'SEM REGISTRO')} | duração: {get('last_cycle_duration_seconds', 'indisponível')}s | snapshots novos: {get('last_cycle_snapshot_count', '0')}")
+    try:
+        jobs = c.application.job_queue.get_jobs_by_name("paper_strategy_execution_cycle") if c.application.job_queue else []
+        if jobs:
+            job = jobs[0]
+            next_run = getattr(job, "next_t", None)
+            lines.append(f"JobQueue: PRESENTE | próxima execução: {_format_brasilia(next_run) if next_run else 'não informada'} | intervalo: {getattr(job.job, 'interval', ENGINE_CYCLE_INTERVAL_SECONDS)}s")
+        else:
+            lines.append("JobQueue: AUSENTE — o callback estratégico não está registrado nesta instância.")
+    except Exception as exc:
+        lines.append(f"JobQueue: consulta indisponível ({type(exc).__name__}: {exc})")
+    stats = score_statistics()
+    for asset in ("SOL", "HYPE", "BTC"):
+        item = stats.get(asset, {})
+        modes = item.get("by_mode", {})
+        swing = modes.get("SWING", {})
+        position = modes.get("POSITION", {})
+        lines.append(f"{asset}: snapshots Swing {swing.get('samples', 0)} | Position {position.get('samples', 0)}")
+    try:
+        evaluations = json.loads(get("engine_last_evaluations", "{}"))
+        decisions = json.loads(get("engine_last_decisions", "{}"))
+    except Exception:
+        evaluations, decisions = {}, {}
+    if evaluations:
+        lines.append("Últimas avaliações do ciclo:")
+        for asset in ("SOL", "HYPE", "BTC"):
+            item = evaluations.get(asset, {})
+            if item.get("status") != "EVALUATED":
+                lines.append(f"• {asset}: {item.get('status', 'SEM DADO')} — {item.get('reason', '')}")
+                continue
+            lines.append(f"• {asset}: {item.get('strategy_mode')} {item.get('timeframe')} | score {item.get('score')}/100 | elegível: {'sim' if item.get('eligible') else 'não'} | estratégia: {item.get('strategy')} | bloqueios: {'; '.join(item.get('blockers', [])) or 'nenhum informado'}")
+    if decisions:
+        lines.append("Resultado do fluxo de decisão:")
+        for asset in ("SOL", "HYPE", "BTC"):
+            item = decisions.get(asset, {})
+            lines.append(f"• {asset}: {item.get('status', 'SEM DADO')}" + (f" — {item.get('reason')}" if item.get('reason') else ""))
+    lines.append("Scanner de oportunidades: independente, 60s, não abre posições. Motor estratégico: independente, 900s, avalia e pode abrir posições PAPER após todos os controles.")
+    lines.append("Nenhuma configuração, saldo ou operação foi alterada por este diagnóstico.")
+    await send_report_chunks(u.message.reply_text, "\n".join(lines))
 
 
 async def relatorio(u, c):
@@ -1274,6 +1359,7 @@ async def comandos(u, c):
         ("/mercado", "Mostra a última leitura validada de preços, com atualização a cada minuto."),
         ("/oportunidades", "Mostra scores, estratégias dominantes, filtros e bloqueios de entrada para SOL, HYPE e BTC."),
         ("/diagnostico", "Detalha os critérios técnicos aprovados, pendentes e os motivos que impedem uma entrada."),
+        ("/diagnostico_motor", "Audita o agendador Swing/Position, ciclos executados e motivos de bloqueio por ativo."),
         ("/estrategia", "Explica as regras, indicadores e gestão da estratégia adaptativa."),
         ("/relatorio", "Gera imediatamente o relatório completo de carteira, desempenho, risco e análise técnica."),
         ("/operacoes", "Lista as operações PAPER registradas no histórico."),
@@ -1305,7 +1391,7 @@ def build():
               "operacoes":operacoes,"resultado":resultado,"relatorio":relatorio,"saude":saude,
               "risco":risco,"pausar":pausar,"retomar":retomar,
               "oportunidades":oportunidades,"estrategia":estrategia,"diagnostico":diagnostico,
-              "desempenho":desempenho,"evolucao":evolucao,"macro":macro,"noticias":noticias,
+              "desempenho":desempenho,"evolucao":evolucao,"macro":macro,"noticias":noticias,"diagnostico_motor":diagnostico_motor,
               "correlacao":correlacao,"backtest":backtest}
     for name,fn in handlers.items(): app.add_handler(CommandHandler(name,fn))
     timezone_name = __import__("os").getenv("TIMEZONE", "America/Sao_Paulo")
@@ -1317,8 +1403,12 @@ def build():
         raise RuntimeError("JobQueue indisponível. Verifique a dependência python-telegram-bot[job-queue].")
     app.job_queue.run_repeating(minute_market_monitor, interval=60, first=5, name="minute_market_stop_monitor")
     logger.info("Monitor de mercado, stops/alvos e oportunidades PAPER agendado: primeira execução em 5s; repetição a cada 60s.")
-    app.job_queue.run_repeating(monitor, interval=900, first=10, name="paper_strategy_execution_cycle")
-    logger.info("Ciclo de execução estratégica Swing/Position (entradas) agendado a cada 900s; avaliação de oportunidades ocorre separadamente a cada 60s.")
+    app.job_queue.run_repeating(monitor, interval=ENGINE_CYCLE_INTERVAL_SECONDS, first=10, name="paper_strategy_execution_cycle")
+    from .store import put
+    put("engine_scheduler_enabled", "1")
+    put("engine_cycle_interval_seconds", ENGINE_CYCLE_INTERVAL_SECONDS)
+    put("engine_scheduler_registered_at", datetime.now(timezone).isoformat())
+    logger.info("Ciclo de execução estratégica Swing/Position (entradas) agendado: primeira execução em 10s; repetição a cada %ss; scanner de oportunidades segue independente a cada 60s.", ENGINE_CYCLE_INTERVAL_SECONDS)
     now = datetime.now(timezone)
     next_hour = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
     seconds_until_next_hour = max(1.0, (next_hour - now).total_seconds())
