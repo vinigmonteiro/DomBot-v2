@@ -12,7 +12,9 @@ import pandas as pd
 from zoneinfo import ZoneInfo
 from .strategy import evaluate
 from .store import FEE
-from .config import RR
+from .config import RR, RISK, MAX_ALLOCATION, MAX_POS
+from .store import INITIAL
+from .strategy import correlation_risk
 
 BRASILIA = ZoneInfo("America/Sao_Paulo")
 
@@ -92,7 +94,8 @@ def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0, diagnostics=None
             i += 1
             continue
         initial_stop_distance = entry - stop
-        risk_unit = initial_stop_distance
+        # Match engine sizing: price risk plus estimated entry and stop-exit fees.
+        risk_unit = initial_stop_distance + (entry + stop) * FEE
         target_risk_unit = (entry * (1 + FEE) + RR * (initial_stop_distance + (entry + stop) * FEE)) / (1 - FEE) - entry
         target = entry + target_risk_unit
         one_r = max(initial_stop_distance, (target - entry) / RR)
@@ -319,30 +322,63 @@ def trade_diagnostics(trades):
     }
 
 
-def _simulate_portfolio(asset_trades, initial_cash=600.0, initial_holdings=None,
-                        initial_prices=None, risk_fraction=0.10, allocation_fraction=0.15,
-                        aggregate_risk_fraction=0.05, max_positions=5):
-    """Chronological shared-cash portfolio replay over independently generated signals.
+def _simulate_portfolio(asset_trades, initial_cash=None, initial_holdings=None,
+                        initial_prices=None, risk_fraction=None, allocation_fraction=None,
+                        aggregate_risk_fraction=None, max_positions=None, frames_by_asset=None):
+    """Chronological shared-cash replay using the live engine's sizing constraints.
 
-    Initial inventory is marked to each asset's first available entry price. The
-    simulator uses trade-level entry/exit events and conservative capacity checks.
+    Correlation is recalculated from the same 4h decision frames and only candles
+    closed before each entry. There is deliberately no aggregate-risk ceiling in 2.12.1.
+    Historical macro snapshots are not present in the input data, so macro risk is
+    reported as not replayed rather than applying today's macro state to the past.
     """
-    initial_holdings = initial_holdings or {"SOL": 5.0, "HYPE": 5.0, "BTC": 0.01}
+    initial_cash = float(INITIAL["USD"] if initial_cash is None else initial_cash)
+    initial_holdings = ({k: v for k, v in INITIAL.items() if k != "USD"}
+                        if initial_holdings is None else dict(initial_holdings))
+    initial_holdings.pop("USD", None)
+    risk_fraction = float(RISK if risk_fraction is None else risk_fraction)
+    allocation_fraction = float(MAX_ALLOCATION if allocation_fraction is None else allocation_fraction)
+    max_positions = int(MAX_POS if max_positions is None else max_positions)
+    frames_by_asset = frames_by_asset or {}
     prices = {asset: float(price) for asset, price in (initial_prices or {}).items()
               if float(price) > 0}
     for asset, trades in asset_trades.items():
         for trade in trades:
             if trade.get("entry", 0) > 0:
                 prices.setdefault(asset, float(trade["entry"]))
+
+    def price_at(asset, stamp):
+        frame = frames_by_asset.get(asset)
+        if frame is not None and len(frame):
+            eligible = frame.loc[pd.to_datetime(frame["time"], utc=True) <= stamp]
+            if len(eligible):
+                value = float(eligible.iloc[-1].close)
+                if value > 0:
+                    return value
+        return prices.get(asset, 0.0)
+
+    def equity_at(stamp, cash, active):
+        inventory = sum(float(qty) * price_at(asset, stamp)
+                        for asset, qty in initial_holdings.items())
+        positions_value = 0.0
+        for pos in active.values():
+            mark = price_at(pos["asset"], stamp)
+            mark_pnl_per_unit = mark * (1 - FEE) - pos["entry"] * (1 + FEE)
+            positions_value += pos["cost_basis"] + pos["qty"] * mark_pnl_per_unit
+        return cash + inventory + positions_value
+
+    starting_stamp = min((pd.Timestamp(t["entry_time"]) for trades in asset_trades.values()
+                          for t in trades), default=pd.Timestamp.now(tz="UTC"))
+    starting_equity = float(initial_cash) + sum(
+        float(qty) * prices.get(asset, 0.0) for asset, qty in initial_holdings.items())
     cash = float(initial_cash)
-    inventory_value = sum(float(qty) * prices.get(asset, 0.0)
-                          for asset, qty in initial_holdings.items())
-    starting_equity = cash + inventory_value
     events = []
     for asset, trades in asset_trades.items():
         for index, trade in enumerate(trades):
             events.append((pd.Timestamp(trade["entry_time"]), 1, asset, index, trade))
-            events.append((pd.Timestamp(trade["exit_time"]), 0, asset, index, trade))
+            # A trade still open at the end of the sample is marked, not falsely closed.
+            if trade.get("reason") != "FIM_DA_AMOSTRA":
+                events.append((pd.Timestamp(trade["exit_time"]), 0, asset, index, trade))
     events.sort(key=lambda item: (item[0], item[1]))
     active, accepted = {}, {}
     realized, rejected = 0.0, 0
@@ -354,14 +390,14 @@ def _simulate_portfolio(asset_trades, initial_cash=600.0, initial_holdings=None,
             position = active.pop(key, None)
             if position:
                 pnl = float(trade["pnl_per_unit"]) * position["qty"]
-                cash += position["notional"] + pnl
+                cash += position["cost_basis"] + pnl
                 realized += pnl
-                equity = cash + sum(p["notional"] for p in active.values()) + inventory_value
+                equity = equity_at(stamp, cash, active)
                 peak = max(peak, equity)
                 max_dd = max(max_dd, peak - equity)
                 equity_curve.append({"time": str(stamp), "equity": equity})
             continue
-        if len(active) >= int(max_positions) or asset in {k[0] for k in active}:
+        if len(active) >= max_positions or asset in {k[0] for k in active}:
             rejected += 1
             continue
         price = float(trade["entry"])
@@ -369,27 +405,49 @@ def _simulate_portfolio(asset_trades, initial_cash=600.0, initial_holdings=None,
         if price <= 0 or risk_unit <= 0:
             rejected += 1
             continue
-        equity = cash + sum(p["notional"] for p in active.values()) + inventory_value
-        open_risk = sum(p["risk_cash"] for p in active.values())
-        risk_budget = max(0.0, equity * aggregate_risk_fraction - open_risk)
-        risk_cash = min(equity * risk_fraction, risk_budget)
-        qty = min(risk_cash / risk_unit, equity * allocation_fraction / price)
-        notional = qty * price
-        if qty <= 0 or notional > cash:
+        equity = equity_at(stamp, cash, active)
+        active_symbols = {pos["asset"] for pos in active.values()}
+        corr_frames = {}
+        for symbol, frame in frames_by_asset.items():
+            if frame is not None and len(frame):
+                times = pd.to_datetime(frame["time"], utc=True)
+                corr_frames[symbol] = frame.loc[times < stamp].copy()
+        corr_multiplier, correlations = correlation_risk(asset, corr_frames, active_symbols)
+        risk_cash = equity * risk_fraction * corr_multiplier
+        qty_risk = risk_cash / risk_unit if risk_unit > 0 else 0.0
+        qty_allocation = max(0.0, (equity * allocation_fraction) / ((1 + FEE) * price))
+        qty_cash = max(0.0, cash / ((1 + FEE) * price))
+        qty = min(qty_risk, qty_allocation, qty_cash)
+        if qty <= 0:
             rejected += 1
             continue
-        cash -= notional
-        active[key] = {"qty": qty, "notional": notional,
-                       "risk_cash": qty * risk_unit}
+        cost_basis = qty * price * (1 + FEE)
+        cash -= cost_basis
+        active[key] = {"asset": asset, "qty": qty, "entry": price,
+                       "cost_basis": cost_basis, "risk_cash": qty * risk_unit,
+                       "correlation_multiplier": corr_multiplier,
+                       "correlations": correlations}
         accepted[key] = {"asset": asset, "qty": qty, "entry_time": str(stamp),
-                         "notional": notional, "risk_cash": qty * risk_unit}
-    ending_equity = cash + sum(p["notional"] for p in active.values()) + inventory_value
+                         "notional": qty * price, "risk_cash": qty * risk_unit,
+                         "correlation_multiplier": corr_multiplier,
+                         "correlations": correlations}
+
+    end_stamp = max((pd.Timestamp(t["exit_time"]) for trades in asset_trades.values()
+                     for t in trades), default=starting_stamp)
+    ending_equity = equity_at(end_stamp, cash, active)
+    open_unrealized = sum(pos["qty"] * (price_at(pos["asset"], end_stamp) * (1 - FEE)
+                            - pos["entry"] * (1 + FEE)) for pos in active.values())
     return {"starting_equity": starting_equity, "ending_equity": ending_equity,
-            "realized_pnl": realized, "return_pct": ((ending_equity - starting_equity) / starting_equity * 100.0) if starting_equity else 0.0,
+            "realized_pnl": realized, "unrealized_pnl": open_unrealized,
+            "return_pct": ((ending_equity - starting_equity) / starting_equity * 100.0) if starting_equity else 0.0,
             "max_drawdown_cash": max_dd, "accepted_trades": len(accepted),
             "rejected_trades": rejected, "open_at_end": len(active),
+            "accepted": list(accepted.values()),
             "initial_cash": initial_cash, "initial_holdings": initial_holdings,
-            "assumptions": "Inventário inicial marcado ao primeiro preço de entrada disponível; sem vendas discricionárias da carteira inicial; sem mark-to-market intraperíodo; sinais gerados independentemente por ativo/estratégia."}
+            "risk_fraction": risk_fraction, "allocation_fraction": allocation_fraction,
+            "max_positions": max_positions, "aggregate_risk_limit": "DISABLED",
+            "macro_replay": "NOT_AVAILABLE_NO_HISTORICAL_MACRO_SNAPSHOTS",
+            "assumptions": "Carteira inicial PAPER 2.11.0: US$500 + 19,08 HYPE; SOL/BTC zerados. Risco por operação e alocação replicam o motor, com ajuste de correlação 4h por candles já fechados. Patrimônio marcado a mercado; posições abertas no fim permanecem abertas. Macro histórico não é aplicado porque não há snapshots históricos persistidos; não foi usado o macro atual retroativamente."}
 
 
 def walk_forward(frames_4h, frames_1d, frames_1w, slippage_bps=10.0):
@@ -413,7 +471,22 @@ def walk_forward(frames_4h, frames_1d, frames_1w, slippage_bps=10.0):
         for asset, frame in frames_4h.items()
         if frame is not None and len(frame) and float(frame.iloc[0].close) > 0
     }
-    report["_PORTFOLIO"] = _simulate_portfolio(portfolio_trades, initial_prices=initial_prices)
+    report["_PARITY"] = {"score_minimum": 75, "stop_atr_multiple": 2.8,
+                         "partial_at_r": 1.0, "partial_fraction": 0.35,
+                         "trailing_start_r": 1.5, "trailing_atr_multiple": 1.8,
+                         "fee_bps_per_side": FEE * 10000,
+                         "slippage_bps_per_side": float(slippage_bps),
+                         "macro_historical_replay": False,
+                         "aggregate_risk_limit": "DISABLED",
+                         "latest_candles": {asset: {
+                             "4h": str(frames_4h[asset].iloc[-1].time) if asset in frames_4h and len(frames_4h[asset]) else None,
+                             "1d": str(frames_1d[asset].iloc[-1].time) if asset in frames_1d and len(frames_1d[asset]) else None,
+                             "1w": str(frames_1w[asset].iloc[-1].time) if asset in frames_1w and len(frames_1w[asset]) else None,
+                         } for asset in sorted(set(frames_4h) & set(frames_1d) & set(frames_1w))}}
+    report["_PORTFOLIO"] = _simulate_portfolio(
+        portfolio_trades, initial_cash=INITIAL["USD"],
+        initial_holdings={k: v for k, v in INITIAL.items() if k != "USD"},
+        initial_prices=initial_prices, frames_by_asset=frames_4h)
     return report
 
 def _exit_scenario_summary(trades):

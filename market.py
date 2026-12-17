@@ -7,17 +7,20 @@ agree before analysis can continue. A lone source never authorizes signals.
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
+from email.utils import parsedate_to_datetime
+from datetime import timedelta
 import time
 import os
 
 import pandas as pd
 import requests
+from .version import APP_VERSION
 
-HEADERS = {"User-Agent": "DomBot-Intelligence/2.6.2-paper", "Content-Type": "application/json"}
+HEADERS = {"User-Agent": f"DomBot-Intelligence/{APP_VERSION}-paper", "Content-Type": "application/json"}
 HYPERLIQUID_URL = "https://api.hyperliquid.xyz/info"
 BINANCE_DATA_URL = "https://data-api.binance.vision"
 COINBASE_DATA_URL = "https://api.exchange.coinbase.com"
-MARKET_PROVIDER = "Hyperliquid Spot + Binance Spot (validação cruzada) + Coinbase (contingência automática)"
+MARKET_PROVIDER = "Hyperliquid Spot + Binance Spot (validação cruzada) + Coinbase (contingência e diagnóstico independente de volume)"
 GRANULARITY = {"1m": 60, "3m": 180, "5m": 300, "15m": 900,
                "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400,
                "8h": 28800, "12h": 43200, "1d": 86400}
@@ -44,6 +47,54 @@ _binance_info_loaded_at = 0.0
 _market_meta_lock = Lock()
 _status_lock = Lock()
 _last_source_status = {}
+_coinbase_volume_cache = {}
+_coinbase_volume_lock = Lock()
+_binance_volume_cache = {}
+_binance_volume_lock = Lock()
+_coinbase_request_lock = Lock()
+_coinbase_last_request_at = 0.0
+_coinbase_rate_limit_until = 0.0
+COINBASE_MIN_REQUEST_INTERVAL_SECONDS = max(0.2, float(os.getenv("COINBASE_MIN_REQUEST_INTERVAL_SECONDS", "0.5")))
+COINBASE_429_DEFAULT_COOLDOWN_SECONDS = max(60, int(os.getenv("COINBASE_429_DEFAULT_COOLDOWN_SECONDS", "300")))
+
+
+class CoinbaseRateLimited(RuntimeError):
+    """Coinbase temporarily unavailable after HTTP 429; no immediate retry."""
+
+
+def _coinbase_get(url, *, params=None, headers=None, timeout=(5, 15)):
+    """Serialize Coinbase requests and enforce a shared 429 cooldown.
+
+    A 429 is never retried immediately. Retry-After is honored when present;
+    otherwise a conservative cooldown is applied to every Coinbase endpoint.
+    """
+    global _coinbase_last_request_at, _coinbase_rate_limit_until
+    with _coinbase_request_lock:
+        now = time.monotonic()
+        if now < _coinbase_rate_limit_until:
+            remaining = max(1, int(_coinbase_rate_limit_until - now))
+            raise CoinbaseRateLimited(f"COINBASE_UNAVAILABLE_RATE_LIMIT; cooldown restante: {remaining}s")
+        wait = COINBASE_MIN_REQUEST_INTERVAL_SECONDS - (now - _coinbase_last_request_at)
+        if wait > 0:
+            time.sleep(wait)
+        response = requests.get(url, params=params, headers=headers, timeout=timeout)
+        _coinbase_last_request_at = time.monotonic()
+        if getattr(response, "status_code", None) == 429:
+            retry_after = None
+            raw_retry_after = getattr(response, "headers", {}).get("Retry-After")
+            if raw_retry_after:
+                try:
+                    retry_after = max(1.0, float(raw_retry_after))
+                except (TypeError, ValueError):
+                    try:
+                        retry_after = max(1.0, (parsedate_to_datetime(raw_retry_after) - datetime.now(timezone.utc)).total_seconds())
+                    except Exception:
+                        retry_after = None
+            cooldown = retry_after if retry_after is not None else COINBASE_429_DEFAULT_COOLDOWN_SECONDS
+            _coinbase_rate_limit_until = time.monotonic() + cooldown
+            raise CoinbaseRateLimited(f"COINBASE_UNAVAILABLE_RATE_LIMIT; HTTP 429; cooldown: {int(cooldown)}s")
+        response.raise_for_status()
+        return response
 
 
 def _post_info(payload):
@@ -234,15 +285,14 @@ def _coinbase_candles_window(asset, interval, start, end):
     # with a hard limit of 300 buckets per request.
     while cursor < end_bound:
         chunk_end = min(end_bound, cursor + 299 * source_seconds)
-        response = requests.get(
+        response = _coinbase_get(
             f"{COINBASE_DATA_URL}/products/{product}/candles",
             params={"granularity": source_seconds,
                     "start": pd.to_datetime(cursor, unit="s", utc=True).isoformat(),
                     "end": pd.to_datetime(chunk_end, unit="s", utc=True).isoformat()},
-            headers={"User-Agent": "DomBot-Intelligence/2.11.2-paper", "Accept": "application/json"},
+            headers={"User-Agent": f"DomBot-Intelligence/{APP_VERSION}-paper", "Accept": "application/json"},
             timeout=(5, 15),
         )
-        response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, list):
             raise RuntimeError(f"Resposta Coinbase inválida para {product}.")
@@ -280,6 +330,117 @@ def _coinbase_candles(asset, interval, limit):
         asset, interval, pd.to_datetime(start_ts, unit="s", utc=True),
         pd.to_datetime(end_ts, unit="s", utc=True))
     return _closed_and_fresh(frame, interval).tail(limit).reset_index(drop=True), product
+
+
+def _volume_profile(frame):
+    """Volume of latest closed candle versus the mean of the prior 20 candles."""
+    x = frame.sort_values("time").drop_duplicates("time").copy()
+    x["volume"] = pd.to_numeric(x["volume"], errors="coerce")
+    baseline = x["volume"].shift(1).rolling(20, min_periods=20).mean()
+    if len(x) < 21 or pd.isna(baseline.iloc[-1]) or float(baseline.iloc[-1]) <= 0:
+        raise RuntimeError("menos de 20 candles anteriores válidos para referência de volume")
+    current = float(x.iloc[-1]["volume"])
+    average = float(baseline.iloc[-1])
+    if current < 0 or not pd.notna(current):
+        raise RuntimeError("volume atual inválido")
+    return {"current": current, "average_previous_20": average,
+            "ratio": current / average,
+            "zero_candles": int((x["volume"] == 0).sum()),
+            "candle_at": x.iloc[-1]["time"].isoformat()}
+
+
+def volume_validation(asset, interval, primary_frame):
+    """Read-only three-venue relative-volume audit (HL, Binance, Coinbase).
+
+    Each venue is normalized against its own previous 20 closed candles.
+    Raw volumes are never added or compared across venues. Audit failures are
+    diagnostic only and never alter scores or entry eligibility.
+    """
+    asset = str(asset).upper()
+    if interval not in {"1m", "4h", "1d"}:
+        return {"status": "NOT_SUPPORTED", "interval": interval}
+    if primary_frame is None or primary_frame.empty:
+        return {"status": "PRIMARY_UNAVAILABLE", "interval": interval}
+    ttl = 60 if interval == "1m" else 900
+    key = (asset, interval)
+    now = time.monotonic()
+
+    # Fetch/cached Binance and Coinbase independently so one venue failure
+    # does not hide the diagnostics from the other available venue.
+    with _binance_volume_lock:
+        cached_bn = _binance_volume_cache.get(key)
+        if cached_bn and now - cached_bn["cached_at"] < ttl:
+            bn_frame, bn_symbol, bn_error = cached_bn["frame"], cached_bn["symbol"], cached_bn["error"]
+        else:
+            bn_frame, bn_symbol, bn_error = None, BINANCE_SYMBOLS.get(asset), None
+            try:
+                bn_frame, bn_symbol = _binance_candles(asset, interval, 30)
+            except Exception as exc:
+                bn_error = f"{type(exc).__name__}: {exc}"
+            _binance_volume_cache[key] = {"cached_at": time.monotonic(), "frame": bn_frame,
+                                          "symbol": bn_symbol, "error": bn_error}
+
+    with _coinbase_volume_lock:
+        cached_cb = _coinbase_volume_cache.get(key)
+        if cached_cb and now - cached_cb["cached_at"] < ttl:
+            cb_frame, cb_product, cb_error = cached_cb["frame"], cached_cb["product"], cached_cb["error"]
+        else:
+            cb_frame, cb_product, cb_error = None, COINBASE_PRODUCTS.get(asset), None
+            try:
+                cb_frame, cb_product = _coinbase_candles(asset, interval, 30)
+            except Exception as exc:
+                cb_error = f"{type(exc).__name__}: {exc}"
+            _coinbase_volume_cache[key] = {"cached_at": time.monotonic(), "frame": cb_frame,
+                                           "product": cb_product, "error": cb_error}
+
+    left = primary_frame[["time", "volume"]].copy().tail(80).rename(columns={"volume": "volume_hl"})
+    frames = [left]
+    if bn_frame is not None and not bn_frame.empty:
+        frames.append(bn_frame[["time", "volume"]].copy().tail(80).rename(columns={"volume": "volume_binance"}))
+    if cb_frame is not None and not cb_frame.empty:
+        frames.append(cb_frame[["time", "volume"]].copy().tail(80).rename(columns={"volume": "volume_coinbase"}))
+    common = frames[0]
+    for frame in frames[1:]:
+        common = common.merge(frame, on="time", how="inner")
+    common = common.sort_values("time")
+    available = [name for name in ("volume_hl", "volume_binance", "volume_coinbase") if name in common.columns]
+    if len(available) < 2 or len(common) < 21:
+        failures = {"binance": bn_error, "coinbase": cb_error}
+        return {"status": "INSUFFICIENT_COMMON_CANDLES" if len(available) >= 2 else "PARTIAL_SOURCES",
+                "interval": interval, "binance_symbol": bn_symbol, "coinbase_product": cb_product,
+                "common_candles": int(len(common)), "errors": {k:v for k,v in failures.items() if v}}
+
+    profiles = {}
+    for venue, column in (("hyperliquid", "volume_hl"), ("binance", "volume_binance"), ("coinbase", "volume_coinbase")):
+        if column in common.columns:
+            profiles[venue] = _volume_profile(common[["time", column]].rename(columns={column: "volume"}))
+
+    deltas = {}
+    pairs = (("hyperliquid", "binance"), ("hyperliquid", "coinbase"), ("binance", "coinbase"))
+    for a, b in pairs:
+        if a in profiles and b in profiles:
+            ar, br = profiles[a]["ratio"], profiles[b]["ratio"]
+            deltas[f"{a}_vs_{b}_delta_pct"] = abs(ar / br - 1.0) * 100.0 if br > 0 else None
+
+    latest = pd.Timestamp(common.iloc[-1].time)
+    source_latest = {"hyperliquid": pd.Timestamp(primary_frame.iloc[-1].time)}
+    if bn_frame is not None and not bn_frame.empty: source_latest["binance"] = pd.Timestamp(bn_frame.iloc[-1].time)
+    if cb_frame is not None and not cb_frame.empty: source_latest["coinbase"] = pd.Timestamp(cb_frame.iloc[-1].time)
+    aligned = all(stamp == latest for stamp in source_latest.values()) and len(source_latest) == 3
+    pair_divergences = [v for v in deltas.values() if v is not None and v > 50.0]
+    if len(profiles) < 3:
+        status = "PARTIAL_BINANCE_UNAVAILABLE" if "binance" not in profiles else "PARTIAL_COINBASE_UNAVAILABLE"
+    elif not aligned:
+        status = "MISALIGNED"
+    else:
+        status = "DIVERGENCE" if pair_divergences else "AGREEMENT"
+
+    return {"status": status, "interval": interval, "binance_symbol": bn_symbol,
+            "coinbase_product": cb_product, "common_candles": int(len(common)),
+            "aligned": bool(aligned), "candle_at": latest.isoformat(),
+            **profiles, **deltas,
+            "errors": {k:v for k,v in {"binance":bn_error, "coinbase":cb_error}.items() if v},
+            "interpretation": "diagnostic_only_no_score_or_entry_change"}
 
 
 def _coinbase_audit_text(primary, secondary, asset, interval, error):

@@ -23,6 +23,18 @@ class PortfolioReplay210Tests(unittest.TestCase):
         self.assertEqual(result["open_at_end"], 0)
         self.assertGreater(result["ending_equity"], result["starting_equity"])
 
+    def test_aggregate_risk_argument_no_longer_caps_concurrent_positions(self):
+        trades = {
+            "SOL": [self._trade("2026-01-01T00:00:00Z", "2026-01-01T03:00:00Z", entry=100.0, risk=100.0)],
+            "HYPE": [self._trade("2026-01-01T00:30:00Z", "2026-01-01T03:30:00Z", entry=100.0, risk=100.0)],
+        }
+        result = _simulate_portfolio(
+            trades, initial_cash=1000, initial_holdings={},
+            risk_fraction=0.10, allocation_fraction=0.15,
+            aggregate_risk_fraction=0.01, max_positions=5,
+        )
+        self.assertEqual(result["accepted_trades"], 2)
+
     def test_initial_inventory_is_marked_into_starting_equity(self):
         result = _simulate_portfolio({}, initial_cash=600,
                                      initial_holdings={"SOL": 5},

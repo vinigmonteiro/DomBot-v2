@@ -3,7 +3,7 @@ import json
 from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
-from .config import DB, MAX_AGGREGATE_RISK, MAX_POS
+from .config import DB, MAX_POS
 
 INITIAL = {"SOL": 0.0, "HYPE": 19.08, "BTC": 0.0, "USD": 500.0}
 INITIAL_HYPE_AVG_COST = 37.89
@@ -197,11 +197,6 @@ def open_position(symbol, qty, price, stop, target, rationale, strategy_mode="SW
             equity_value = float(equity_value)
             proposed_risk = float(qty) * float(risk_per_unit)
             if equity_value <= 0 or proposed_risk <= 0:
-                return False
-            rows = c.execute("SELECT qty,entry_price,stop,entry_fee_remaining FROM positions WHERE status='OPEN'").fetchall()
-            committed = sum(max(0.0, (float(r['entry_price'])-float(r['stop']))*float(r['qty']) +
-                                float(r['entry_fee_remaining']) + float(r['qty'])*float(r['stop'])*FEE) for r in rows)
-            if committed + proposed_risk > equity_value * MAX_AGGREGATE_RISK + 1e-8:
                 return False
         c.execute("UPDATE state SET v=? WHERE k='bal_USD'", (str(cash - notional - fee),))
         c.execute(
@@ -533,12 +528,30 @@ def opportunity_events(symbol, limit=8):
                          (symbol.upper(), int(limit))).fetchall()
 
 
+def _prune_irrelevant_macro_events(conn):
+    """Remove legacy history rows that fail the current market-relevance policy."""
+    from .macro import is_market_relevant
+    rows = conn.execute("SELECT id,source,category,severity,title,url,published_at,summary FROM macro_events").fetchall()
+    stale_ids = []
+    for row in rows:
+        item = {key: row[key] for key in row.keys()}
+        if not is_market_relevant(item):
+            stale_ids.append((int(row["id"]),))
+    if stale_ids:
+        conn.executemany("DELETE FROM macro_events WHERE id=?", stale_ids)
+    return len(stale_ids)
+
+
 def record_macro_events(items):
-    """Persist newly observed macro/geopolitical items without duplicating source URLs."""
+    """Persist only market-relevant events and prune irrelevant legacy headlines."""
+    from .macro import is_market_relevant
     now = datetime.now(timezone.utc).isoformat()
     added = 0
     with db() as c:
+        _prune_irrelevant_macro_events(c)
         for item in items or []:
+            if not is_market_relevant(item):
+                continue
             url = str(item.get("url") or "")
             if not url:
                 continue
@@ -546,11 +559,12 @@ def record_macro_events(items):
                 "INSERT OR IGNORE INTO macro_events(source,category,severity,title,url,published_at,first_seen_at,summary) VALUES(?,?,?,?,?,?,?,?)",
                 (str(item.get("source", "")), str(item.get("category", "")),
                  str(item.get("severity", "")), str(item.get("title", ""))[:400], url,
-                 str(item.get("published_at", now)), now, str(item.get("summary", ""))[:800]))
+                 str(item.get("published_at", now) or now), now, str(item.get("summary", ""))[:800]))
             added += max(0, cur.rowcount)
     return added
 
 
 def recent_macro_events(limit=20):
     with db() as c:
+        _prune_irrelevant_macro_events(c)
         return c.execute("SELECT * FROM macro_events ORDER BY first_seen_at DESC LIMIT ?", (int(limit),)).fetchall()

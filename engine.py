@@ -3,11 +3,12 @@ import logging
 import time
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from .config import RISK, MAX_POS, RR, MAX_ALLOCATION, MAX_AGGREGATE_RISK
+from .config import RISK, MAX_POS, RR, MAX_ALLOCATION
 from .store import (balances, equity, open_position, close_position, open_positions,
                     paused, FEE, update_position_management, record_score_snapshot, put, get, sell_wallet_inventory)
-from .market import market_snapshot, ASSETS, execution_quality, source_health
+from .market import market_snapshot, ASSETS, execution_quality, source_health, volume_validation
 from .news import severe_news_alerts
 from .macro import collect as collect_macro
 from .strategy import evaluate, resample_4h, resample_1w, correlation_risk, select_strategy_candidate
@@ -61,8 +62,8 @@ OPPORTUNITY_SLOW_CACHE_SECONDS = 900
 def opportunity_monitor(frames_1m=None):
     """Re-score Swing and Position opportunities every minute without placing trades.
 
-    Swing uses the latest validated 1m candle for fast momentum, with 1d confirmation
-    and closed 4h structure. Position remains based on closed 1d/1w candles.
+    Swing uses 1m momentum for alerts and also persists a separate 4h/1d
+    execution preview matching cycle(). Position remains based on closed 1d/1w.
     The slow frames are refreshed every 15 minutes to avoid excessive exchange calls.
     """
     from datetime import datetime, timezone
@@ -112,6 +113,30 @@ def opportunity_monitor(frames_1m=None):
         from .store import put
         from .strategy import resample_1w
         evaluated_assets = 0
+
+        # Coinbase volume is an independent read-only diagnostic. It is never
+        # summed with Hyperliquid volume and never changes score or eligibility.
+        volume_inputs = []
+        for asset in ASSETS:
+            f1m = frames_1m.get(asset) if frames_1m else None
+            f4h = None if asset in refresh_failed_assets else cache["frames_4h"].get(asset)
+            f1d = None if asset in refresh_failed_assets else cache["frames_1d"].get(asset)
+            for interval, frame in (("1m", f1m), ("4h", f4h), ("1d", f1d)):
+                if frame is not None and not frame.empty:
+                    volume_inputs.append((asset, interval, frame))
+        volume_audits = {}
+        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="volume-audit") as pool:
+            futures = {pool.submit(volume_validation, asset, interval, frame): (asset, interval)
+                       for asset, interval, frame in volume_inputs}
+            for future in as_completed(futures):
+                asset, interval = futures[future]
+                try:
+                    volume_audits[(asset, interval)] = future.result()
+                except Exception as exc:
+                    volume_audits[(asset, interval)] = {
+                        "status": "AUDIT_ERROR", "interval": interval,
+                        "error": f"{type(exc).__name__}: {exc}"}
+
         for asset in ASSETS:
             frame_1m = frames_1m.get(asset) if frames_1m else None
             frame_4h = None if asset in refresh_failed_assets else cache["frames_4h"].get(asset)
@@ -127,9 +152,27 @@ def opportunity_monitor(frames_1m=None):
                 swing = evaluate(asset, frame_1m, frame_1d, frame_4h, mode="SWING")
                 swing["strategy_mode"] = "SWING"
                 swing["timeframe"] = "1m/4h/1d"
+                swing["volume_validation"] = {
+                    "momentum_1m": volume_audits.get((asset, "1m"), {"status": "NOT_CHECKED"}),
+                    "structure_4h": volume_audits.get((asset, "4h"), {"status": "NOT_CHECKED"}),
+                    "confirmation_1d": volume_audits.get((asset, "1d"), {"status": "NOT_CHECKED"}),
+                }
+                # The execution preview mirrors cycle(): 4h decision + 1d
+                # confirmation. The 1m score is an alert, not an order signal.
+                execution_preview = evaluate(asset, frame_4h, frame_1d, frame_4h, mode="SWING")
+                execution_preview["strategy_mode"] = "SWING_EXECUTION"
+                execution_preview["timeframe"] = "4h/1d"
+                execution_preview["volume_validation"] = {
+                    "decision_4h": volume_audits.get((asset, "4h"), {"status": "NOT_CHECKED"}),
+                    "confirmation_1d": volume_audits.get((asset, "1d"), {"status": "NOT_CHECKED"}),
+                }
+                swing["execution_preview"] = execution_preview
                 position = evaluate(asset, frame_1d, frame_1w, frame_1d, mode="POSITION")
                 position["strategy_mode"] = "POSITION"
                 position["timeframe"] = "1d/1w"
+                position["volume_validation"] = {
+                    "decision_1d": volume_audits.get((asset, "1d"), {"status": "NOT_CHECKED"}),
+                }
                 selected_mode, selected = select_strategy_candidate([("SWING", swing), ("POSITION", position)])
                 # Scan timestamps represent when the assessment was actually run;
                 # candle timestamps remain available in each result for audit/debug.
@@ -532,11 +575,11 @@ def cycle():
             continue
         correlation_multiplier, correlation_values = correlation_risk(asset, frames, active_symbols)
         risk_cash = eq * RISK * correlation_multiplier * macro_multiplier
-        aggregate_used = _aggregate_stop_risk(active)
-        aggregate_budget = max(0.0, eq * MAX_AGGREGATE_RISK - aggregate_used)
-        risk_cash = min(risk_cash, aggregate_budget)
+        # 2.12.1: no portfolio-wide aggregate stop-risk ceiling. Per-trade
+        # risk, allocation, cash, correlation adjustment, macro reduction,
+        # execution quality, and MAX_POS remain enforced independently.
         if risk_cash <= 0:
-            notes.append(f"{asset}: entrada bloqueada pelo teto agregado de risco de {MAX_AGGREGATE_RISK:.1%}; risco já comprometido US$ {aggregate_used:.2f}.")
+            notes.append(f"{asset}: risco efetivo por operação zerado após ajustes de macro/correlação.")
             continue
         qty_risk = risk_cash / risk_per_unit
         qty_cash = max(0.0, b["USD"] / ((1 + FEE) * px))

@@ -329,6 +329,23 @@ class MarketSnapshotTests(unittest.TestCase):
 
 
 class NewsFetchTests(unittest.TestCase):
+    def test_market_irrelevant_headlines_do_not_trigger_asset_veto(self):
+        from app import news
+        alerts = news.severe_news_alerts([
+            ("New Zealand mayor faces conflict training after threat to journalist", "https://example.com/local"),
+            ("Health facilities sanctioned over unauthorized insurance charges", "https://example.com/ghana"),
+        ])
+        self.assertEqual(alerts, {"SOL": [], "HYPE": [], "BTC": []})
+
+    def test_asset_specific_crypto_exploit_remains_a_severe_veto(self):
+        from app import news
+        alerts = news.severe_news_alerts([
+            ("Hyperliquid suffers security breach after protocol exploit", "https://example.com/hype"),
+        ])
+        self.assertEqual(len(alerts["HYPE"]), 1)
+        self.assertEqual(alerts["SOL"], [])
+        self.assertEqual(alerts["BTC"], [])
+
     def test_rss_fetch_uses_explicit_timeout(self):
         from app import news
         response = MagicMock()
@@ -383,3 +400,17 @@ class CycleHealthTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VolumeBaseline2116Tests(unittest.TestCase):
+    def test_latest_volume_is_compared_to_previous_twenty_not_inclusive_window(self):
+        count = 80
+        close = [100.0 + i * 0.1 for i in range(count)]
+        volume = [100.0] * (count - 1) + [1000.0]
+        frame = pd.DataFrame({
+            "open": close, "high": [v + 1 for v in close],
+            "low": [v - 1 for v in close], "close": close,
+            "volume": volume,
+        })
+        result = analysis.indicators(frame)
+        self.assertAlmostEqual(result["vol_ratio"], 10.0, places=6)

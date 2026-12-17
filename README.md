@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.12.1 — Macro Market-Relevance / Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.12.2 — Backtest Parity / Swing & Position / PAPER ONLY
 
 ## Escopo operacional
 - **Swing Trade:** decisão em candles fechados de 4h, com confirmação diária (1d).
@@ -103,3 +103,8 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 - A seleção interna avalia elegibilidade por estratégia e prefere uma alternativa que realmente cumpra todos os critérios e score mínimo, em vez de selecionar apenas a estratégia de maior score bruto. Os critérios de confirmação de tendência, RSI, volume, score 75 e gestão de risco permanecem.
 - Nenhuma alteração no perfil de risco, limites, estratégia Swing/Position, Day Trade desativado, carteira inicial ou modo PAPER.
 - Migração de banco: nenhuma alteração de esquema necessária.
+
+
+## 2.12.2 — Backtest parity
+
+Consulte `RELEASE_NOTES_2.12.2.md` para as correções do replay de carteira, sizing, correlação, carteira-base, posições abertas no fim da amostra e limitações de replay macro histórico.
