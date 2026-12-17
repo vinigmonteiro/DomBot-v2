@@ -152,6 +152,40 @@ class MacroClassificationTests(unittest.TestCase):
         finally:
             macro._cache.update(old_cache)
 
+
+    def test_bbc_fatal_florida_jet_crash_is_not_market_relevant(self):
+        from app.macro import is_market_relevant, _fallback_geo_severity
+        headline = "Pilots were warned of bad weather before fatal Florida jet crash"
+        summary = "A new report reveals the Learjet was plummeting before the crash."
+        self.assertFalse(is_market_relevant(headline + " " + summary, "BBC World RSS (fallback)"))
+        self.assertEqual(_fallback_geo_severity(headline + " " + summary), "BAIXO")
+
+    def test_news_dict_cannot_bypass_relevance_with_market_relevant_flag(self):
+        from app.macro import is_market_relevant
+        item = {"source": "BBC World RSS (fallback)", "title": "Fatal Florida jet crash",
+                "summary": "Pilots were warned about bad weather.", "market_relevant": True}
+        self.assertFalse(is_market_relevant(item))
+
+    def test_geopolitical_fallback_rechecks_raw_text_and_excludes_local_accident(self):
+        from unittest.mock import patch
+        from datetime import datetime, timezone
+        import app.macro as macro
+        item = {"source": "BBC World RSS (fallback)", "title": "Pilots warned before fatal Florida jet crash",
+                "summary": "Bad weather preceded the accident.", "url": "https://bbc.example/crash",
+                "published_at": datetime.now(timezone.utc).isoformat(), "market_relevant": True}
+        with patch.object(macro, "_read_rss", return_value=[item]):
+            self.assertEqual(macro._geopolitical_rss_fallback(), [])
+
+    def test_geopolitical_fallback_requires_specific_transmission_channel(self):
+        from app.macro import is_market_relevant
+        self.assertFalse(is_market_relevant("Russia and Ukraine begin prisoner exchange", "BBC World RSS (fallback)"))
+        self.assertTrue(is_market_relevant("Military escalation threatens oil shipping through Strait of Hormuz", "BBC World RSS (fallback)"))
+
+    def test_generic_diplomatic_verbs_do_not_create_moderate_alert(self):
+        from app.macro import _fallback_geo_severity
+        self.assertEqual(_fallback_geo_severity("Officials announced a prisoner exchange and released detainees"), "BAIXO")
+        self.assertEqual(_fallback_geo_severity("Major sanctions imposed on energy exports"), "MODERADO")
+
     def test_macro_risk_never_increases_risk(self):
         self.assertEqual(_risk_policy(5, 0, 0)[0], 1.0)
         self.assertEqual(_risk_policy(5, 0, 1)[0], 0.75)

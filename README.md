@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.12.4 — Alert-Driven Macro Risk / Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.12.5 — Strict Macro News Relevance / Swing & Position / PAPER ONLY
 
 
 ## Correções de auditoria do backtest (2.12.3)
@@ -125,3 +125,12 @@ Consulte `RELEASE_NOTES_2.12.2.md` para as correções do replay de carteira, si
 - Alerta alto: **0,50x** (prioridade sobre moderado).
 - Nenhuma fonte primária válida: novas entradas permanecem bloqueadas por segurança; isso não é tratado como alerta de mercado.
 - O fallback BBC é contextual e não substitui cobertura primária.
+
+
+## 2.12.5 — Filtro estrito de relevância macro/geopolítica
+- O classificador não confia mais em `market_relevant=True` previamente anexado a uma notícia; título e resumo são reavaliados na ingestão e no fallback.
+- Notícias geopolíticas só são retidas quando combinam evento geopolítico identificável com canal específico de transmissão econômica/financeira (energia, petróleo/gás, rotas marítimas, comércio, sanções, cadeias de suprimento, liquidez, dívida ou criptoativos).
+- Acidentes locais, ocorrências policiais e notícias sem ligação econômica demonstrável são descartados, mesmo que tenham verbos como “alertou”, “anunciou” ou “liberou”.
+- O fallback BBC deixa de transformar verbos genéricos de ação em alerta moderado; severidade moderada/alta exige expressões explícitas de risco econômico/geopolítico.
+- Multiplicadores macro da 2.12.4 permanecem: 1,00x sem alertas; 0,75x com alerta moderado; 0,50x com alerta alto; zero fontes primárias válidas mantém bloqueio de novas entradas.
+- PAPER exclusivo; Swing/Position mantidos; Day Trade desativado. Nenhuma migração ou alteração do SQLite, carteira, saldos, posições, histórico ou variáveis de ambiente.

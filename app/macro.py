@@ -85,6 +85,19 @@ MARKET_CHANNEL_TERMS = (
     "bitcoin", "crypto", "cryptocurrency", "digital asset", "stablecoin", "crypto exchange",
     "etf", "sec", "cftc", "crypto regulation", "token", "blockchain", "solana", "hyperliquid",
 )
+# Geopolitical stories require a specific, plausible transmission mechanism.
+# Broad words such as "market", "warned" or "announced" are not sufficient.
+GEO_MARKET_TRANSMISSION_TERMS = (
+    "oil", "crude", "brent", "wti", "natural gas", "lng", "energy supply",
+    "energy infrastructure", "oil facility", "pipeline", "strait of hormuz",
+    "red sea", "suez canal", "shipping route", "maritime trade", "shipping attacked",
+    "port closed", "blockade", "supply chain", "global trade", "trade route",
+    "export ban", "trade restriction", "tariff", "financial sanctions", "secondary sanctions",
+    "currency", "foreign exchange", "treasury", "bond market", "stock market",
+    "financial market", "banking system", "liquidity", "sovereign debt", "default",
+    "bitcoin", "crypto", "cryptocurrency", "digital asset", "stablecoin", "crypto exchange",
+    "crypto regulation", "solana", "hyperliquid",
+)
 DIRECT_MARKET_TERMS = (
     "central bank", "fomc", "federal reserve", "interest rate", "inflation", "cpi", "ppi",
     "pce", "payroll", "unemployment", "employment report", "gdp", "treasury yield",
@@ -143,8 +156,8 @@ def is_market_relevant(item_or_text, source=None):
     """Strict market-impact gate shared by ingestion and historical cleanup."""
     if isinstance(item_or_text, dict):
         item = item_or_text
-        if item.get("market_relevant") is True:
-            return True
+        # Never trust a previously attached boolean for news: re-evaluate the
+        # actual headline/summary at every ingestion and fallback boundary.
         text = f"{item.get('title', '')} {item.get('summary', '')}"
         source = str(item.get("source", source or ""))
         category = str(item.get("category", ""))
@@ -163,7 +176,7 @@ def is_market_relevant(item_or_text, source=None):
     if src in ("GDELT", "BBC World RSS (fallback)"):
         direct = any(term in t for term in DIRECT_MARKET_TERMS)
         geopolitical = any(term in t for term in GEO_ESCALATION_TERMS)
-        transmission = any(term in t for term in MARKET_CHANNEL_TERMS)
+        transmission = any(term in t for term in GEO_MARKET_TRANSMISSION_TERMS)
         return direct or (geopolitical and transmission)
     # Unknown news sources must explicitly identify a financial/crypto market channel.
     return any(term in t for term in DIRECT_MARKET_TERMS) or any(term in t for term in MARKET_CHANNEL_TERMS)
@@ -865,6 +878,13 @@ GEO_HIGH_RISK_PHRASES = (
     "cross-border attack", "invasion", "nuclear threat", "major offensive", "declares war",
     "war declared", "strait of hormuz closed", "troops cross border",
 )
+GEO_MODERATE_RISK_PHRASES = (
+    "financial sanctions", "secondary sanctions", "major sanctions", "sanctions imposed",
+    "oil supply disruption", "energy supply disruption", "shipping disruption",
+    "shipping route closed", "port closed", "trade blockade", "export ban",
+    "trade restriction", "tariff imposed", "naval blockade", "energy infrastructure attacked",
+    "military buildup", "troop buildup", "border clashes", "naval attack",
+)
 
 
 def _canonical_news_url(value):
@@ -880,10 +900,11 @@ def _canonical_news_url(value):
 
 
 def _fallback_geo_severity(text):
+    """Severity requires an explicit risk event, not merely an action verb."""
     value = str(text or "").lower()
     if any(term in value for term in GEO_HIGH_RISK_PHRASES):
         return "ALTO"
-    if any(term in value for term in GEO_EVENT_ACTION_TERMS):
+    if any(term in value for term in GEO_MODERATE_RISK_PHRASES):
         return "MODERADO"
     return "BAIXO"
 
@@ -906,7 +927,9 @@ def _geopolitical_rss_fallback():
         # Require both a concrete event and a plausible transmission path to markets.
         if not any(term in text for term in GEO_EVENT_ACTION_TERMS):
             continue
-        if not is_market_relevant(item):
+        # Recompute relevance from raw title/summary. The RSS parser's prior
+        # market_relevant flag must never bypass this stricter fallback gate.
+        if not is_market_relevant(text, source="BBC World RSS (fallback)"):
             continue
         counts["action_matches"] += 1
         if not published:
