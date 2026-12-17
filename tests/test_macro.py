@@ -23,17 +23,36 @@ class MacroClassificationTests(unittest.TestCase):
         self.assertEqual(_category("FOMC interest rate decision", "FED"), "POLÍTICA MONETÁRIA")
 
     def test_gdelt_filters_irrelevant_article(self):
-        self.assertIsNone(_item("Bitcoin rises after ETF inflows", "https://example.com/a", "GDELT"))
+        self.assertIsNone(_item("New Zealand mayor to undergo conflict resolution training after threat to kill journalist", "https://example.com/a", "GDELT"))
 
-    def test_geopolitical_item(self):
-        item = _item("Military escalation raises regional tensions", "https://example.com/b", "GDELT")
-        self.assertEqual(item["category"], "GEOPOLÍTICA")
+    def test_geopolitical_item_requires_financial_transmission_channel(self):
+        self.assertIsNone(_item("Military escalation raises regional tensions", "https://example.com/b", "GDELT"))
+        item = _item("Military escalation threatens oil shipping through the Strait of Hormuz", "https://example.com/c", "GDELT")
+        self.assertEqual(item["category"], "GEOPOLÍTICA / COMÉRCIO / ENERGIA")
+
+    def test_market_relevance_keeps_financial_crypto_events(self):
+        from app.macro import is_market_relevant
+        self.assertTrue(is_market_relevant("SEC approves spot Bitcoin ETF", "GDELT"))
+        self.assertTrue(is_market_relevant("Central bank unexpectedly raises interest rates", "GDELT"))
+        self.assertTrue(is_market_relevant("Military escalation threatens oil shipping through Strait of Hormuz", "GDELT"))
+
+    def test_market_relevance_discards_local_crime_and_unrelated_politics(self):
+        from app.macro import is_market_relevant
+        self.assertFalse(is_market_relevant("Mayor undergoes conflict resolution training after threat to journalist", "BBC World RSS (fallback)"))
+        self.assertFalse(is_market_relevant("Health facilities sanctioned over unauthorized insurance charges", "GDELT"))
+        self.assertFalse(is_market_relevant("Conscientious objector discharged after refusing military service", "GDELT"))
+
+    def test_official_macro_releases_remain_relevant(self):
+        from app.macro import is_market_relevant
+        self.assertTrue(is_market_relevant("Federal Reserve issues FOMC statement", "FED"))
+        self.assertTrue(is_market_relevant("Consumer Price Index Summary", "BLS"))
+        self.assertTrue(is_market_relevant({"source": "BEA", "category": "PCE / PIB — DADO OFICIAL", "title": "PCE price index", "summary": "Official observation"}))
 
     def test_gdelt_retries_once_before_failing(self):
         from unittest.mock import patch
         import app.macro as macro
         response = type("Response", (), {"raise_for_status": lambda self: None,
-                                         "json": lambda self: {"articles": [{"title": "Missile attack reported", "url": "https://example.com/a", "seendate": "20261215T120000Z"}]}})()
+                                         "json": lambda self: {"articles": [{"title": "Missile strike threatens oil shipping through Strait of Hormuz", "url": "https://example.com/a", "seendate": "20261215T120000Z"}]}})()
         with patch.object(macro, "_gdelt_request", side_effect=[TimeoutError("timeout"), response]) as get_call, \
              patch.object(macro.time, "sleep"):
             items = macro._gdelt_geopolitics()
@@ -407,14 +426,14 @@ class MacroReliability266Tests(unittest.TestCase):
         import app.macro as macro
         now = datetime.now(timezone.utc).isoformat()
         candidates = [
-            {"title": "Military escalation reported", "summary": "Conflict update", "published_at": now, "source": "BBC World RSS (fallback)"},
+            {"title": "Military escalation threatens oil shipping", "summary": "Conflict disrupts energy supply", "published_at": now, "source": "BBC World RSS (fallback)"},
             {"title": "Bitcoin rises", "summary": "Market update", "published_at": now, "source": "BBC World RSS (fallback)"},
             {"title": "Old war report", "summary": "Conflict", "published_at": "2020-01-01T00:00:00+00:00", "source": "BBC World RSS (fallback)"},
         ]
         with patch.object(macro, "_read_rss", return_value=candidates):
             items = macro._geopolitical_rss_fallback()
         self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]["title"], "Military escalation reported")
+        self.assertEqual(items[0]["title"], "Military escalation threatens oil shipping")
         self.assertIn("FONTE ALTERNATIVA", items[0]["summary"])
 
     def test_fallback_does_not_count_as_primary_coverage_or_remove_caution(self):
@@ -422,7 +441,7 @@ class MacroReliability266Tests(unittest.TestCase):
         import app.macro as macro
         old_cache = dict(macro._cache)
         macro._cache.update(at=0.0, data=None)
-        with patch.object(macro, "_read_rss", side_effect=[[], [], [{"title": "Military escalation", "summary": "Conflict", "published_at": datetime.now(timezone.utc).isoformat(), "source": "BBC World RSS (fallback)", "severity": "ALTO", "category": "GEOPOLÍTICA", "url": "https://bbc.example/news"}]]), \
+        with patch.object(macro, "_read_rss", side_effect=[[], [], [{"title": "Military escalation threatens oil shipping", "summary": "Energy supply disruption", "published_at": datetime.now(timezone.utc).isoformat(), "source": "BBC World RSS (fallback)", "severity": "ALTO", "category": "GEOPOLÍTICA", "url": "https://bbc.example/news"}]]), \
              patch.object(macro, "_bls_latest", return_value=[{"title": "BLS", "source": "BLS API", "severity": "INFORMATIVO"}]), \
              patch.object(macro, "_bea_nipa_items", return_value=[{"title": "BEA", "source": "BEA", "severity": "INFORMATIVO"}]), \
              patch.object(macro, "_gdelt_geopolitics", side_effect=TimeoutError("read timeout=5")), \
@@ -446,9 +465,9 @@ class MacroReliability267Tests(unittest.TestCase):
         candidates = [
             {"title": "Ukraine war: leaders discuss diplomacy", "summary": "A meeting took place", "published_at": now,
              "url": "https://bbc.example/story/1", "source": "BBC World RSS (fallback)"},
-            {"title": "Missile strike reported near border", "summary": "Military escalation", "published_at": now,
+            {"title": "Missile strike threatens oil shipping near Strait of Hormuz", "summary": "Military escalation disrupts energy supply", "published_at": now,
              "url": "https://bbc.example/story/2?utm_source=rss", "source": "BBC World RSS (fallback)"},
-            {"title": "Missile strike reported near border", "summary": "Military escalation", "published_at": now,
+            {"title": "Missile strike threatens oil shipping near Strait of Hormuz", "summary": "Military escalation disrupts energy supply", "published_at": now,
              "url": "https://bbc.example/story/2?utm_medium=feed", "source": "BBC World RSS (fallback)"},
             {"title": "Old invasion reported", "summary": "Troops advanced", "published_at": "2020-01-01T00:00:00+00:00",
              "url": "https://bbc.example/old", "source": "BBC World RSS (fallback)"},
@@ -456,7 +475,7 @@ class MacroReliability267Tests(unittest.TestCase):
         with patch.object(macro, "_read_rss", return_value=candidates):
             items = macro._geopolitical_rss_fallback()
         self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]["title"], "Missile strike reported near border")
+        self.assertEqual(items[0]["title"], "Missile strike threatens oil shipping near Strait of Hormuz")
         self.assertEqual(items[0]["severity"], "ALTO")
         self.assertEqual(macro._gdelt_diagnostics["fallback_filter_counts"]["feed_items"], 4)
         self.assertEqual(macro._gdelt_diagnostics["fallback_filter_counts"]["selected"], 1)
@@ -466,22 +485,22 @@ class MacroReliability267Tests(unittest.TestCase):
         import app.macro as macro
         now = datetime.now(timezone.utc).isoformat()
         candidates = [
-            {"title": "Russia warns of response after new sanctions", "summary": "Officials warned that measures would trigger retaliation.", "published_at": now, "url": "https://bbc.example/a"},
-            {"title": "Ukraine war discussed by analysts", "summary": "A historical overview of the conflict.", "published_at": now, "url": "https://bbc.example/b"},
-            {"title": "Iran signs regional ceasefire agreement", "summary": "Officials signed an agreement today.", "published_at": "2020-01-01T00:00:00+00:00", "url": "https://bbc.example/c"},
+            {"title": "Russia warns of response after new financial sanctions on oil exports", "summary": "Officials warned that measures would disrupt energy trade.", "published_at": now, "url": "https://bbc.example/a", "source": "BBC World RSS (fallback)"},
+            {"title": "Ukraine war discussed by analysts", "summary": "A historical overview of the conflict.", "published_at": now, "url": "https://bbc.example/b", "source": "BBC World RSS (fallback)"},
+            {"title": "Iran signs regional ceasefire agreement", "summary": "Officials signed an agreement today.", "published_at": "2020-01-01T00:00:00+00:00", "url": "https://bbc.example/c", "source": "BBC World RSS (fallback)"},
         ]
         with patch.object(macro, "_read_rss", return_value=candidates):
             items = macro._geopolitical_rss_fallback()
         self.assertEqual([x["url"] for x in items], ["https://bbc.example/a"])
         counts = macro._gdelt_diagnostics["fallback_filter_counts"]
         self.assertEqual(counts["geopolitical_matches"], 3)
-        self.assertEqual(counts["action_matches"], 2)
+        self.assertEqual(counts["action_matches"], 1)
         self.assertEqual(counts["recent_matches"], 1)
 
     def test_rss_parser_reads_dublin_core_date(self):
         from unittest.mock import patch
         import app.macro as macro
-        body = b"<?xml version=\"1.0\"?><rss xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><channel><item><title>Russia warns after sanctions</title><link>https://bbc.example/item</link><dc:date>2026-12-15T15:00:00Z</dc:date><description>Officials warned of retaliation.</description></item></channel></rss>"
+        body = b"<?xml version=\"1.0\"?><rss xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><channel><item><title>Russia warns after financial sanctions on oil exports</title><link>https://bbc.example/item</link><dc:date>2026-12-15T15:00:00Z</dc:date><description>Officials warned of energy trade disruption.</description></item></channel></rss>"
         response = type("Response", (), {"content": body, "raise_for_status": lambda self: None})()
         with patch.object(macro.requests, "get", return_value=response):
             items = macro._read_rss("https://example.test/rss", "BBC World RSS (fallback)")
@@ -580,3 +599,23 @@ class MacroReliability270Tests(unittest.TestCase):
             self.assertIn("T10101", " ".join(result["source_status"]["BEA"]["partial_errors"]))
         finally:
             macro._cache.update(old_cache)
+
+
+class MacroHistoryRelevanceTests(unittest.TestCase):
+    def test_history_prunes_irrelevant_legacy_rows_and_keeps_market_events(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from app import store
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "macro-test.sqlite3")
+            with patch.object(store, "DB", db_path):
+                store.init()
+                with store.db() as conn:
+                    conn.execute("INSERT INTO macro_events(source,category,severity,title,url,published_at,first_seen_at,summary) VALUES(?,?,?,?,?,?,?,?)",
+                                 ("BBC World RSS (fallback)", "GEOPOLÍTICA", "MODERADO", "Mayor conflict resolution training after threat to journalist", "https://example.com/local", "2026-12-17", "2026-12-17", "Local political story"))
+                    conn.execute("INSERT INTO macro_events(source,category,severity,title,url,published_at,first_seen_at,summary) VALUES(?,?,?,?,?,?,?,?)",
+                                 ("FED", "POLÍTICA MONETÁRIA", "BAIXO", "Federal Reserve issues FOMC statement", "https://example.com/fomc", "2026-12-17", "2026-12-17", "Monetary policy statement"))
+                rows = store.recent_macro_events(10)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["url"], "https://example.com/fomc")
