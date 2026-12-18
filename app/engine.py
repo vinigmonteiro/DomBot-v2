@@ -11,11 +11,10 @@ from .store import (balances, equity, open_position, close_position, open_positi
 from .market import market_snapshot, ASSETS, execution_quality, source_health, volume_validation
 from .news import severe_news_alerts
 from .macro import collect as collect_macro
-from .strategy import evaluate, resample_4h, resample_1w, correlation_risk, select_strategy_candidate
+from .strategy import evaluate, resample_4h, resample_1w, correlation_risk, select_strategy_candidate, MIN_SCORE
 from .analysis import indicators
 
 logger = logging.getLogger(__name__)
-MIN_SCORE = 75
 
 
 def _positive(value):
@@ -149,7 +148,7 @@ def opportunity_monitor(frames_1m=None):
                 continue
             try:
                 frame_1w = resample_1w(frame_1d)
-                swing = evaluate(asset, frame_1m, frame_1d, frame_4h, mode="SWING")
+                swing = evaluate(asset, frame_1m, frame_1d, frame_4h, mode="SWING", signal_context="MONITOR")
                 swing["strategy_mode"] = "SWING"
                 swing["timeframe"] = "1m/4h/1d"
                 swing["volume_validation"] = {
@@ -679,4 +678,4 @@ def cycle():
         else:
             save_decision(asset, "PAPER_ORDER_REJECTED", "ledger recusou abertura; caixa/limite pode ter mudado")
             notes.append(f"{asset}: sinal aprovado, mas execução PAPER não realizada por caixa insuficiente.")
-    return notes or ["Nenhuma operação: score adaptativo abaixo de 75, confirmação diária/semanal, risco, caixa ou limites não atendidos."]
+    return notes or [f"Nenhuma operação: score adaptativo abaixo de {MIN_SCORE}, filtros técnicos, risco, caixa ou limites não atendidos."]

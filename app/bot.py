@@ -10,7 +10,7 @@ from .store import (init,balances,paused,set_paused,history,open_positions,perfo
                     equity,FEE,get,score_history,score_statistics,opportunity_status,opportunity_events,strategy_performance,wallet_liquidation_summary,wallet_realized_pnl_summary,latest_opportunity_scan)
 from .market import prices, market_snapshot, MARKET_PROVIDER, spot_market_map, binance_market_map, source_health, COINBASE_PRODUCTS
 from .engine import cycle, minute_monitor
-from .strategy import evaluate, resample_4h, resample_1w, select_strategy_candidate
+from .strategy import evaluate, resample_4h, resample_1w, select_strategy_candidate, MIN_SCORE
 from .version import APP_VERSION, BUILD_COMMIT, PROCESS_ID
 
 logger = logging.getLogger(__name__)
@@ -73,9 +73,17 @@ def _age_label(value):
 
 def _entry_state(result):
     """Return a transparent state without changing any strategy eligibility rule."""
-    if result.get("eligible") and int(result.get("score", 0)) >= 75:
+    if result.get("signal_context") == "MONITOR":
+        if result.get("eligible"):
+            return "🔵 ALERTA MONITOR — NÃO AUTORIZA ORDEM"
+        if int(result.get("score", 0)) >= MIN_SCORE:
+            return "🟠 SCORE ATINGIDO — VALIDAR PRÉVIA 4h/1d"
+        if result.get("pre_entry"):
+            return "🔵 PRÉ-ENTRADA MONITOR"
+        return "🟡 MONITORAMENTO 1m"
+    if result.get("eligible") and int(result.get("score", 0)) >= MIN_SCORE:
         return "🟢 ELEGÍVEL"
-    if int(result.get("score", 0)) >= 75:
+    if int(result.get("score", 0)) >= MIN_SCORE:
         return "🟠 SCORE ATINGIDO — BLOQUEADO"
     if result.get("pre_entry"):
         return "🔵 PRÉ-ENTRADA"
@@ -272,7 +280,7 @@ def build_report(title="📊 DOMBOT INTELLIGENCE"):
         lines += [
             f"\n🔸 {asset} | Cotação: US$ {sig['close']:,.4f} | Regime: {trend}",
             f"🎯 Horizonte: {mode} ({result.get('timeframe')}) | Score: {result['score']}/100 | Estratégia: {result['strategy']} | Entrada: {_entry_state(result)}",
-            *([f"⛔ Bloqueios: {'; '.join(result.get('blockers', []))}"] if result['score'] >= 75 and not result['eligible'] else []),
+            *([f"⛔ Bloqueios: {'; '.join(result.get('blockers', []))}"] if result['score'] >= MIN_SCORE and not result['eligible'] else []),
             f"{fast_tf} — RSI: {sig['rsi']:.1f} | EMA9: US$ {sig['ema9']:,.4f} | EMA21: US$ {sig['ema21']:,.4f}",
             f"{fast_tf} — SMA20: US$ {sig['sma20']:,.4f} | SMA50: US$ {sig['sma50']:,.4f} | MACD: {macd_state}",
             f"{fast_tf} — ATR: US$ {sig['atr']:,.4f} ({result['atr_pct']:.2f}%) | Volume: {sig['vol_ratio']:.4f}x média",
@@ -326,7 +334,7 @@ def _adaptive_snapshot():
             continue
         try:
             frame1w = resample_1w(frames1d[asset])
-            swing = evaluate(asset, frames1m[asset], frames1d[asset], frames4h[asset], mode="SWING")
+            swing = evaluate(asset, frames1m[asset], frames1d[asset], frames4h[asset], mode="SWING", signal_context="MONITOR")
             swing["strategy_mode"] = "SWING"; swing["timeframe"] = "1m/4h/1d"
             position = evaluate(asset, frames1d[asset], frame1w, frames1d[asset], mode="POSITION")
             position["strategy_mode"] = "POSITION"; position["timeframe"] = "1d/1w"
@@ -355,7 +363,7 @@ async def oportunidades(u, c):
     scan = latest_opportunity_scan()
     scan_at = scan.get("ts")
     snapshots = scan.get("results", {})
-    lines = ["🎯 OPORTUNIDADES — DOMBOT", "🧪 PAPER | Swing (1m momentum + 4h/1d confirmação) + Position (1d/1w) | Day Trade desativado | Score mínimo: 75/100",
+    lines = ["🎯 OPORTUNIDADES — DOMBOT", f"🧪 PAPER | Swing (1m momentum + 4h/1d confirmação) + Position (1d/1w) | Day Trade desativado | Score mínimo: {MIN_SCORE}/100",
              f"⏱️ Snapshot compartilhado do monitor: {_format_brasilia(scan_at) if scan_at else 'ainda não disponível'} | idade: {_age_label(scan_at) if scan_at else 'N/D'} | intervalo configurado: 60s"]
     if not scan_at:
         lines.append("Aguardando o primeiro ciclo automático completo. Os comandos não farão uma consulta independente para evitar scores divergentes.")
@@ -388,7 +396,7 @@ async def oportunidades(u, c):
             lines.append(f"\n🔴 {asset}: {r['error']}"); continue
         state = _entry_state(r)
         h4 = "ALTA" if r["trend_4h"] else ("BAIXA" if r["four"]["ema9"] < r["four"]["ema21"] and r["four"]["close"] < r["four"]["sma20"] else "NEUTRA")
-        score_gap_label = "mínimo atingido" if r["score"] >= 75 else f"faltam {r['score_gap']} pontos"
+        score_gap_label = "mínimo atingido" if r["score"] >= MIN_SCORE else f"faltam {r['score_gap']} pontos"
         alternatives = r.get("alternatives", {})
         swing_score = alternatives.get("SWING", {}).get("score", r["score"] if r.get("strategy_mode") == "SWING" else "N/D")
         position_score = alternatives.get("POSITION", {}).get("score", r["score"] if r.get("strategy_mode") == "POSITION" else "N/D")
@@ -401,7 +409,8 @@ async def oportunidades(u, c):
                   "Detalhamento: " + " | ".join(f"{name} {value:.0f}" for name,value in r["score_parts"][r["strategy"]].items()),
                   f"Momentum: {_momentum_description(r['momentum'])} | aceleração normalizada: {r['momentum']['acceleration']:+.3f} ATR",
                   f"MACD: {'acima' if r['fast']['macd'] > r['fast']['signal'] else 'abaixo'} da linha de sinal | histograma: {'positivo' if r['momentum'].get('histogram', 0) > 0 else 'negativo'}",
-                  f"Volume exigido: {'0,75x' if r['strategy'] == 'TENDÊNCIA' else ('1,20x' if r['strategy'] == 'ROMPIMENTO' else 'ponderado; reversão não usa corte fixo de elegibilidade')} | atual: {r['fast']['vol_ratio']:.4f}x",
+                  (f"Volume 1m: {r['fast']['vol_ratio']:.4f}x | informativo; não pontua nem bloqueia Swing" if r.get("signal_context") == "MONITOR" else
+                   f"Volume exigido: {'0,75x' if r['strategy'] == 'TENDÊNCIA' else ('1,20x' if r['strategy'] == 'ROMPIMENTO' else 'ponderado; reversão não usa corte fixo de elegibilidade')} | atual: {r['fast']['vol_ratio']:.4f}x"),
                   f"Divergência altista RSI: {'SIM' if r['bullish_divergence'] else 'não detectada'}"]
         swing_alt = alternatives.get("SWING", {})
         execution_preview = swing_alt.get("execution_preview", {}) if isinstance(swing_alt, dict) else {}
@@ -421,7 +430,7 @@ async def oportunidades(u, c):
             lines.append(f"Ciclo da oportunidade: {lifecycle['status']} há {_opportunity_age(lifecycle)} | última amostra: {_format_brasilia(lifecycle['last_ts'])}")
         else:
             lines.append("Ciclo da oportunidade: aguardando primeiro registro automático")
-        if r["score"] >= 75 and not r["eligible"]:
+        if r["score"] >= MIN_SCORE and not r["eligible"]:
             lines.append("⛔ BLOQUEIOS DE ENTRADA: " + "; ".join(r.get("blockers", []) or ["condição técnica adicional não satisfeita"]))
         if r.get("pre_entry"):
             lines.append("Pré-entrada: " + "; ".join(r["pre_entry_reasons"]))
@@ -438,14 +447,16 @@ async def estrategia(u, c):
         "• Reversão: procura sobrevenda em regime lateral com sinal de recuperação; RSI baixo isolado não compra.\n"
         "• Momentum: acompanha a aceleração do histograma MACD normalizada pelo ATR; histograma negativo subindo significa pressão vendedora perdendo força, não momentum comprador confirmado.\n"
         "• Divergência: procura fundos descendentes no preço acompanhados por fundos ascendentes no RSI; é um alerta, não um sinal isolado.\n"
-        "• Pré-entrada: identifica scores de 60 a 74 e lista as confirmações pendentes; não autoriza ordem.\n"
+        "• Pré-entrada: identifica scores de 60 a 69 e lista as confirmações pendentes; não autoriza ordem.\n"
         "• Correlação: reduz o risco dimensionado quando uma nova posição tem alta correlação com posições abertas.\n"
         "• Monitor de oportunidades: reavalia scores a cada 60 segundos; Swing usa momentum 1m com estrutura 4h e confirmação 1d.\n"
         "• Scanner Swing 1m é alerta de momentum; o motor de execução decide em 4h com confirmação 1d. O relatório mostra os dois scores separadamente.\n"
         "• Position Trade: reavalia em 1d com confirmação semanal (1w), usando somente semanas completas.\n"
         "• Day Trade foi desativado: não gera sinais nem novas posições.\n"
         "• Seleção automática somente entre Swing Trade e Position Trade conforme score e elegibilidade.\n"
-        "• Entrada: score mínimo 75/100, filtros específicos e confirmação dos respectivos horizontes.\n"
+        "• Entrada: score mínimo 70/100, filtros específicos e confirmação dos respectivos horizontes.\n"
+        "• RSI esticado penaliza a pontuação; só bloqueia com RSI extremo e perda simultânea de momentum.\n"
+        "• No Swing, volume de 1m é informativo; volume de 4h e estrutura de 4h são considerados pelo motor de execução. Tendência diária é contexto, não veto isolado.\n"
         "• Gestão: parcial de 35% em +1R; stop protegido no preço de entrada; trailing ATR após +1,5R.\n"
         "• Stop nunca é alargado. Carteira inicial é negociável; quantidades reservadas em posições abertas são protegidas.\n"
         "• PAPER exclusivo; sem short, alavancagem ou ordens reais."
@@ -483,19 +494,19 @@ async def diagnostico(u, c):
             fast_tf = "1m" if mode == "SWING" else "1d"
             decision_tf = "4h" if mode == "SWING" else "1d"
             confirm_tf = "1d" if mode == "SWING" else "1w"
-            confirm_ok = bool(r.get("trend_daily")) if mode == "SWING" else bool(r.get("trend_weekly"))
-            decision_ok = bool(r.get("trend_4h"))
+            confirm_ok = (not bool(r.get("bearish_daily"))) if mode == "SWING" else bool(r.get("trend_weekly"))
+            decision_ok = not bool(r.get("bearish_4h"))
             checks = [
                 (f"EMA9 > EMA21 ({fast_tf})", fast["ema9"] > fast["ema21"]),
                 (f"Preço > SMA20 ({fast_tf})", fast["close"] > fast["sma20"]),
                 (f"MACD > sinal ({fast_tf})", fast["macd"] > fast["signal"]),
-                (f"Confirmação {confirm_tf} positiva", confirm_ok),
-                (f"Estrutura decisória {decision_tf} positiva", decision_ok),
-                (f"RSI abaixo de 75 ({fast_tf})", fast["rsi"] < 75),
+                ((f"Contexto {confirm_tf} não fortemente contrário" if mode == "SWING" else f"Confirmação {confirm_tf} positiva"), confirm_ok),
+                (f"Estrutura decisória {decision_tf} não negativa", decision_ok),
+                (f"Sem exaustão confirmada ({fast_tf})", not r.get("rsi_exhaustion", False)),
             ]
             lines.append(f"\n{asset} | {mode} ({'1m/4h/1d' if mode == 'SWING' else '1d/1w'}) | {r['score']}/100 | {r['regime']} | {r['strategy']}")
             lines.extend(("🟢 " if ok else "🟡 ") + label for label, ok in checks)
-            min_volume = "0,75x" if r["strategy"] == "TENDÊNCIA" else ("1,20x" if r["strategy"] == "ROMPIMENTO" else "critério próprio de reversão")
+            min_volume = ("informativo; não bloqueia Swing isoladamente" if mode == "SWING" else ("0,75x" if r["strategy"] == "TENDÊNCIA" else ("1,20x" if r["strategy"] == "ROMPIMENTO" else "critério próprio de reversão")))
             lines.append(f"Volume relativo ({fast_tf}): {fast['vol_ratio']:.4f}x | referência: {min_volume}")
             lines.append(f"MACD: {'acima' if fast['macd'] > fast['signal'] else 'abaixo'} do sinal | histograma: {'positivo' if r['momentum'].get('histogram', 0) > 0 else 'negativo'}")
             lines.append("Pontuação por fator: " + " | ".join(f"{k} {v}" for k,v in r["score_parts"][r["strategy"]].items()))
@@ -503,7 +514,7 @@ async def diagnostico(u, c):
             lines.append("Estado da entrada: " + _entry_state(r))
             if r.get("blockers"):
                 lines.append("Bloqueios/pendências: " + "; ".join(r["blockers"]))
-            elif r.get("eligible") and r.get("score", 0) >= 75:
+            elif r.get("eligible") and r.get("score", 0) >= MIN_SCORE:
                 lines.append("Bloqueios/pendências: nenhum — setup elegível no scanner; ciclo de execução ainda aplica risco e validações finais.")
             else:
                 lines.append("Bloqueios/pendências: score ou condições técnicas insuficientes.")
@@ -629,12 +640,12 @@ async def desempenho(u, c):
         for asset in ("SOL", "HYPE", "BTC"):
             item = stats.get(asset)
             if item:
-                lines.append(f"{asset}: {item['samples']} amostras totais | pico {item['peak']}/100 | >=60: {item['near_entry']} | >=75: {item['threshold_hits']} | elegíveis: {item['eligible_samples']}")
+                lines.append(f"{asset}: {item['samples']} amostras totais | pico {item['peak']}/100 | >=60: {item['near_entry']} | >={MIN_SCORE}: {item['threshold_hits']} | elegíveis: {item['eligible_samples']}")
                 for mode in ("SWING", "POSITION"):
                     detail = item.get("by_mode", {}).get(mode)
                     if detail:
                         label = "SWING TRADE" if mode == "SWING" else "POSITION TRADE"
-                        lines.append(f"  {label}: {detail['samples']} amostras | pico {detail['peak']}/100 | >=75: {detail['threshold_hits']} | elegíveis: {detail['eligible_samples']}")
+                        lines.append(f"  {label}: {detail['samples']} amostras | pico {detail['peak']}/100 | >={MIN_SCORE}: {detail['threshold_hits']} | elegíveis: {detail['eligible_samples']}")
             else:
                 lines.append(f"{asset}: aguardando primeiras amostras do ciclo automático.")
         if len(sells) < 10:

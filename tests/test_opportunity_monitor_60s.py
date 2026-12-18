@@ -43,7 +43,7 @@ class OpportunityMonitor60sTests(unittest.TestCase):
         frames_1m = {a: self._frame(100, "1min") for a in market.ASSETS}
         frames_4h = {a: self._frame(250, "4h") for a in market.ASSETS}
         frames_1d = {a: self._frame(600, "1D") for a in market.ASSETS}
-        def fake_evaluate(asset, fast, slow, confirm, mode):
+        def fake_evaluate(asset, fast, slow, confirm, mode, **kwargs):
             return self._result(asset, mode)
         with patch.object(engine, "market_snapshot", side_effect=[(frames_4h, {}), (frames_1d, {})]), \
              patch.object(engine, "volume_validation", return_value={"status": "AGREEMENT"}), \
@@ -74,7 +74,7 @@ class OpportunityMonitor60sTests(unittest.TestCase):
         frames_4h = {a: self._frame(250, "4h") for a in market.ASSETS}
         frames_1d = {a: self._frame(600, "1D") for a in market.ASSETS}
         calls = []
-        def fake_evaluate(asset, fast, slow, confirm, mode):
+        def fake_evaluate(asset, fast, slow, confirm, mode, **kwargs):
             calls.append((asset, len(fast), len(slow), len(confirm), mode))
             return self._result(asset, mode)
         with patch.object(engine, "market_snapshot", side_effect=[(frames_4h, {}), (frames_1d, {})]), \

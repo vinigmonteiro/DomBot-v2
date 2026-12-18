@@ -1,28 +1,31 @@
-# DomBot Intelligence 2.12.8 — Multi-Exchange Equal Consensus
+# DomBot Intelligence 2.12.8 — flexibilização controlada de entradas (PAPER)
 
-## Objetivo
-Eliminar a hierarquia entre Hyperliquid, Binance e Coinbase. As três fontes participam simultaneamente e com peso idêntico nas decisões do DomBot.
+## Escopo
 
-## Mudanças
-- Coleta concorrente de candles das três venues para cada ativo/timeframe.
-- Consenso OHLC pela média aritmética simples dos três valores (1/3 cada), com timestamps exatamente alinhados e validação de divergência par a par.
-- Pesos fixos de 1/3 por fonte; nenhuma redistribuição de peso em caso de falha.
-- Volume normalizado dentro de cada venue pela média dos 20 candles anteriores; média aritmética dos índices relativos (1/3 cada), sem somar volumes absolutos.
-- Bloqueio do consenso se qualquer fonte estiver indisponível, atrasada, desalinhada, com dados inválidos ou divergência superior a 1,00%.
-- Validação dos livros Hyperliquid, Binance e Coinbase em paralelo na qualidade de execução PAPER. O preço de referência usa média aritmética igualitária; spread e profundidade são avaliados conservadoramente.
-- Snapshot persistido sem `consensus_method=equal_weight_mean` não é reutilizado após atualização; será renovado pelas três fontes.
+Versão experimental derivada da base estável 2.12.7. Exclusivamente PAPER; não habilita endpoints de ordem real, short ou alavancagem.
 
-## Preservação
-- PAPER exclusivo; spot sem alavancagem.
-- Swing + Position; Day Trade desativado.
-- Nenhuma alteração de critérios estratégicos, score mínimo, risco, alocação, limites, saldo, carteira, posições ou histórico.
-- Nenhuma migração destrutiva. O SQLite persistente em `/data/dombot.sqlite3` não é incluído no pacote.
+## Alterações
 
-## Verificações pós-deploy
-1. `/saude`: versão 2.12.8, três fontes, peso 1/3 cada e consenso OK para SOL/HYPE/BTC em 1m, 4h e 1d.
-2. `/mercado`: preço vindo do consenso igualitário.
-3. `/diagnostico_motor`: confirmar que ciclos Swing/Position só recebem dados após consenso válido.
-4. `/oportunidades`: verificar indicadores e scores após o novo consenso.
-5. `/carteira`, `/risco` e `/operacoes`: confirmar preservação de saldo, parâmetros, posições e histórico.
+- Score mínimo de entrada reduzido de 75 para **70/100** em estratégia, motor de execução, backtest, relatórios e estatísticas de oportunidades.
+- RSI esticado nas estratégias de Tendência e Rompimento passou a penalizar a pontuação: -5 pontos acima de 72, -10 acima de 80 e -15 a partir de 85.
+- RSI extremo (>=85) só bloqueia quando acompanhado simultaneamente de RSI em queda e MACD sem melhora, como sinal de possível exaustão.
+- No scanner Swing de 1m, volume é apenas informativo: não bloqueia e não contribui para o score. O relatório distingue o alerta 1m da prévia de execução 4h/1d.
+- No motor de execução Swing, volume do timeframe decisório de 4h continua pontuando e mantendo filtros mínimos próprios para Tendência e Rompimento.
+- Estrutura de 4h permanece como filtro principal do Swing. Tendência diária passa a ser contexto/penalização de score, não veto isolado.
+- Position mantém a estrutura diária e confirmação semanal; Day Trade continua desativado.
+- Risco, alocação e gestão preservados: risco planejado 10%, alocação máxima 15%, RR mínimo 2:1, até 5 posições simultâneas.
 
-**PAPER ONLY. Não habilitar execução real.**
+## Integridade preservada
+
+- Validação de dados OHLCV, proteção contra candles incompletos e dados vencidos mantidas.
+- Stops, alvos, validação de execução PAPER, macro, correlação, caixa e limites de posição permanecem ativos.
+- Nenhuma alteração de carteira, saldo, histórico ou banco de dados é necessária para atualizar o código.
+
+## Testes
+
+Adicionados testes para RSI esticado, RSI extremo com perda de momentum, volume 1m informativo, tendência diária como contexto e estrutura 4h como filtro principal. Resultado da suíte deve ser registrado no artefato final após execução.
+
+## Validação local
+
+- `python -m compileall -q app tests`: concluído sem erros.
+- `python -m pytest -q`: **210 passed**.

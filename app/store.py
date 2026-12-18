@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 from .config import DB, MAX_POS
+from .strategy import MIN_SCORE
 
 INITIAL = {"SOL": 0.0, "HYPE": 19.08, "BTC": 0.0, "USD": 500.0}
 INITIAL_HYPE_AVG_COST = 37.89
@@ -428,9 +429,16 @@ def record_score_snapshot(result, ts=None, update_lifecycle=True):
             return
         symbol = str(result["asset"]).upper()
         score = int(result["score"])
-        if score >= 75 and bool(result.get("eligible")):
+        monitor_only = str(result.get("signal_context", "")).upper() == "MONITOR"
+        if monitor_only and score >= MIN_SCORE and bool(result.get("eligible")):
+            status = "ALERTA_MONITOR"
+        elif monitor_only and score >= MIN_SCORE:
+            status = "SCORE_ATINGIDO_MONITOR"
+        elif monitor_only and bool(result.get("pre_entry")):
+            status = "PRE_ENTRADA_MONITOR"
+        elif score >= MIN_SCORE and bool(result.get("eligible")):
             status = "ELEGÍVEL"
-        elif score >= 75:
+        elif score >= MIN_SCORE:
             status = "BLOQUEADA"
         elif bool(result.get("pre_entry")):
             status = "PRÉ-ENTRADA"
@@ -493,18 +501,18 @@ def score_statistics():
         rows = c.execute(
             """SELECT symbol, COUNT(*) AS samples, MAX(score) AS peak,
                       SUM(CASE WHEN score>=60 THEN 1 ELSE 0 END) AS near_entry,
-                      SUM(CASE WHEN score>=75 THEN 1 ELSE 0 END) AS threshold_hits,
+                      SUM(CASE WHEN score>=? THEN 1 ELSE 0 END) AS threshold_hits,
                       SUM(CASE WHEN eligible=1 THEN 1 ELSE 0 END) AS eligible_samples
-               FROM score_snapshots GROUP BY symbol"""
+               FROM score_snapshots GROUP BY symbol""", (MIN_SCORE,)
         ).fetchall()
     result = {row["symbol"]: dict(row) for row in rows}
     with db() as c:
         mode_rows = c.execute(
             """SELECT symbol, strategy_mode, COUNT(*) AS samples, MAX(score) AS peak,
                       SUM(CASE WHEN score>=60 THEN 1 ELSE 0 END) AS near_entry,
-                      SUM(CASE WHEN score>=75 THEN 1 ELSE 0 END) AS threshold_hits,
+                      SUM(CASE WHEN score>=? THEN 1 ELSE 0 END) AS threshold_hits,
                       SUM(CASE WHEN eligible=1 THEN 1 ELSE 0 END) AS eligible_samples
-               FROM score_snapshots GROUP BY symbol, strategy_mode"""
+               FROM score_snapshots GROUP BY symbol, strategy_mode""", (MIN_SCORE,)
         ).fetchall()
     for row in mode_rows:
         result.setdefault(row["symbol"], {"samples": 0, "peak": 0, "near_entry": 0, "threshold_hits": 0, "eligible_samples": 0})

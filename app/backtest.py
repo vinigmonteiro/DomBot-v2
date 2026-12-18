@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import pandas as pd
 from zoneinfo import ZoneInfo
-from .strategy import evaluate
+from .strategy import evaluate, MIN_SCORE
 from .store import FEE
 from .config import RR, RISK, MAX_ALLOCATION, MAX_POS
 from .store import INITIAL, INITIAL_HYPE_AVG_COST
@@ -81,7 +81,7 @@ def _simulate_one(fast, slow, confirm, mode, slippage_bps=10.0, diagnostics=None
             diagnostics["last_evaluation_error"] = f"{type(exc).__name__}: {exc}"
             i += 1
             continue
-        if not result.get("eligible") or int(result.get("score", 0)) < 75:
+        if not result.get("eligible") or int(result.get("score", 0)) < MIN_SCORE:
             i += 1
             continue
 
@@ -553,7 +553,7 @@ def walk_forward(frames_4h, frames_1d, frames_1w, slippage_bps=10.0):
         for asset, frame in frames_4h.items()
         if frame is not None and len(frame) and float(frame.iloc[0].close) > 0
     }
-    report["_PARITY"] = {"score_minimum": 75, "stop_atr_multiple": 2.8,
+    report["_PARITY"] = {"score_minimum": MIN_SCORE, "stop_atr_multiple": 2.8,
                          "partial_at_r": 1.0, "partial_fraction": 0.35,
                          "trailing_start_r": 1.5, "trailing_atr_multiple": 1.8,
                          "fee_bps_per_side": FEE * 10000,

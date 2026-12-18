@@ -32,7 +32,7 @@ class Presentation233Tests(unittest.TestCase):
         self.assertEqual(bot._entry_state(result), "🟢 ELEGÍVEL")
 
     def test_entry_state_pre_entry(self):
-        result = {"score": 70, "eligible": False, "pre_entry": True}
+        result = {"score": 69, "eligible": False, "pre_entry": True}
         self.assertEqual(bot._entry_state(result), "🔵 PRÉ-ENTRADA")
 
     def test_entry_state_observation(self):

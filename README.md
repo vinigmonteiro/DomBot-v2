@@ -1,4 +1,4 @@
-# DomBot Intelligence 2.12.7 — Volume Data Integrity & Cross-Exchange Audit / Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.12.8 — Controlled Entry Flexibility / Swing & Position / PAPER ONLY
 
 
 ## Correções de auditoria do backtest (2.12.3)
@@ -75,10 +75,10 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 - O ZIP não inclui banco de dados nem credenciais.
 
 ## Verificação após deploy
-1. `/saude`: confirmar 2.12.1, PAPER, monitor 1m e scanner de oportunidades ativos, seis snapshots por ciclo, Swing + Position e Day Trade desativado.
+1. `/saude`: confirmar 2.12.8, PAPER, monitor 1m e scanner de oportunidades ativos, Swing + Position e Day Trade desativado.
 2. `/mercado`: confirmar horário de leitura recente e preços 1m validados para SOL, HYPE e BTC.
 3. `/carteira`: confirmar US$ 500, 19,08 HYPE, SOL 0 e BTC 0.
-4. `/risco`: confirmar 10%, alocação 15%, risco agregado 5%, até 5 posições e RR 2:1.
+4. `/risco`: confirmar risco planejado 10%, alocação máxima 15%, até 5 posições e RR mínimo 2:1.
 5. `/operacoes`: confirmar que o histórico persistido foi preservado e não houve reset adicional.
 6. `/desempenho`: confirmar P&L inicial zerado e custo médio HYPE US$ 37,89.
 7. Após as verificações, iniciar o teste de 7 dias sem atualizações.
@@ -109,7 +109,7 @@ Na primeira inicialização da versão 2.11.0, a migração transacional limpa t
 - Coinbase passa a fornecer validação independente de volume para 1m, 4h e 1d. Os ratios são calculados por exchange, em candles sincronizados; volumes brutos nunca são somados.
 - Falha ou divergência de volume Coinbase é somente diagnóstica nesta versão: não reduz score, não libera entrada e não bloqueia uma entrada por si só.
 - A média de referência de volume agora usa os 20 candles anteriores, excluindo o candle avaliado.
-- A seleção interna avalia elegibilidade por estratégia e prefere uma alternativa que realmente cumpra todos os critérios e score mínimo, em vez de selecionar apenas a estratégia de maior score bruto. Os critérios de confirmação de tendência, RSI, volume, score 75 e gestão de risco permanecem.
+- A seleção interna avalia elegibilidade por estratégia e prefere uma alternativa que realmente cumpra todos os critérios e score mínimo, em vez de selecionar apenas a estratégia de maior score bruto. Na versão 2.12.8, score mínimo 70; RSI esticado penaliza a pontuação e só bloqueia quando extremo com perda de momentum. O volume de 1m é informativo no monitor Swing; a execução usa volume e estrutura de 4h, com tendência diária como contexto.
 - Nenhuma alteração no perfil de risco, limites, estratégia Swing/Position, Day Trade desativado, carteira inicial ou modo PAPER.
 - Migração de banco: nenhuma alteração de esquema necessária.
 
@@ -145,7 +145,7 @@ Consulte `RELEASE_NOTES_2.12.2.md` para as correções do replay de carteira, si
 - Carteira, risco, resultado e relatórios reutilizam cotações 1m validadas; snapshots com mais de 180s são atualizados em conjunto ou rejeitados, sem fallback silencioso para 15m.
 - `/mercado` apresenta idade da cotação e sinaliza leituras vencidas.
 - Auditoria de volume explica que os ratios são normalizados pela média histórica de cada venue; divergência relativa não é comparação de volume absoluto.
-- Mantidos PAPER-only, spot sem alavancagem, Swing + Position, score mínimo 75, limites de risco existentes e banco SQLite persistente.
+- Mantidos PAPER-only, spot sem alavancagem, Swing + Position, score mínimo 75 nesta versão, limites de risco existentes e banco SQLite persistente.
 
 
 ## 2.12.7 — Integridade de volume e auditoria entre corretoras
@@ -156,3 +156,16 @@ Consulte `RELEASE_NOTES_2.12.2.md` para as correções do replay de carteira, si
 - Relatório distingue volume-base observado e estimativa de notional na moeda de cotação (USD/USDT aproximado), sem tratar USDT como paridade exata.
 - Falhas e divergências permanecem diagnósticas: não alteram score, elegibilidade, sizing, risco, carteira ou execução.
 - Preservados PAPER, Swing + Position, Day Trade desativado, parâmetros e persistência SQLite.
+
+
+## 2.12.8 — Flexibilização controlada de entradas (experimental / PAPER)
+
+- Score mínimo reduzido de 75 para **70/100**, aplicado na estratégia, execução PAPER, backtest, relatórios e estatísticas.
+- RSI esticado aplica penalidade progressiva de 5, 10 ou 15 pontos; não bloqueia sozinho. RSI >=85 só bloqueia quando também há RSI em queda e MACD sem melhora.
+- No scanner Swing de 1m, o volume é exclusivamente informativo: não pontua e não bloqueia. A leitura 1m é explicitamente identificada como alerta, não autorização de ordem.
+- O motor de execução Swing continua decidindo em 4h com confirmação diária; volume de 4h mantém pontuação e filtros próprios para Tendência e Rompimento.
+- Estrutura de 4h permanece como filtro principal. Tendência diária é fator de contexto e pontuação, não veto isolado.
+- Position mantém decisão diária e confirmação semanal; Day Trade permanece desativado.
+- Risco e dimensionamento preservados: 10% de risco planejado, alocação máxima 15%, RR mínimo 2:1, até 5 posições simultâneas.
+- Nenhuma migração SQLite, alteração de carteira, saldos, posições, histórico ou variáveis de ambiente é necessária.
+- Atualização experimental derivada da 2.12.7 estável; validar em PAPER antes de qualquer decisão sobre uso posterior.

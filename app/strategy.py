@@ -2,6 +2,8 @@
 import pandas as pd
 from .analysis import indicators
 
+MIN_SCORE = 70
+
 
 def _clamp(value, low=0.0, high=100.0):
     return max(low, min(high, float(value)))
@@ -149,11 +151,15 @@ def select_strategy_candidate(candidates):
     return max(candidates, key=lambda item: (bool(item[1].get("eligible")), int(item[1].get("score", 0))))
 
 
-def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
-    """Evaluate a long-only horizon; 2.11.6 evaluates Swing and Position PAPER horizons."""
+def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING", signal_context="EXECUTION"):
+    """Evaluate a long-only horizon; MONITOR context is alert-only, never an order signal."""
     mode = str(mode or "SWING").upper()
     if mode not in {"SWING", "POSITION"}:
-        raise ValueError(f"Modo indisponível na versão 2.11.6: {mode}. Use SWING ou POSITION.")
+        raise ValueError(f"Modo indisponível nesta versão: {mode}. Use SWING ou POSITION.")
+    signal_context = str(signal_context or "EXECUTION").upper()
+    if signal_context not in {"EXECUTION", "MONITOR"}:
+        raise ValueError("signal_context deve ser EXECUTION ou MONITOR.")
+    monitor_only = signal_context == "MONITOR" and mode == "SWING"
     fast = indicators(frame_15m)
     slow = indicators(frame_1h)
     four = indicators(frame_4h if frame_4h is not None else resample_4h(frame_1h))
@@ -176,6 +182,15 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
     momentum_improving = fast['macd'] > previous['macd'] or fast['macd'] > fast['signal']
     momentum = _momentum_state(frame_15m, atr)
     bullish_divergence = _bullish_rsi_divergence(frame_15m)
+    # RSI extension is a score penalty, not an automatic veto. Only an extreme
+    # reading accompanied by fading RSI and MACD momentum is a hard exhaustion block.
+    rsi_penalty = (-15 if fast['rsi'] >= 85 else (-10 if fast['rsi'] > 80 else (-5 if fast['rsi'] > 72 else 0)))
+    rsi_exhaustion = bool(fast['rsi'] >= 85 and not rsi_rising and not momentum_improving)
+    # 1m volume is displayed as context only. Actual Swing execution is scored
+    # on closed 4h candles, where the volume confirmation remains active.
+    trend_volume_points = 0 if monitor_only else _volume_points(fast['vol_ratio'], [(1.1, 10), (0.9, 7), (0.75, 4)])
+    breakout_volume_points = 0 if monitor_only else _volume_points(fast['vol_ratio'], [(1.5, 25), (1.3, 20), (1.1, 12), (0.9, 5)])
+    reversal_volume_points = 0 if monitor_only else _volume_points(fast['vol_ratio'], [(1.1, 10), (0.9, 7), (0.7, 4)])
 
     # Confirmation horizons are independent: DAY = 15m + 1h + 4h;
     # SWING = 4h + 1d; POSITION = 1d + 1w. The third argument is the
@@ -187,7 +202,8 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
             'MACD': 10 if fast['macd'] > fast['signal'] else (4 if fast['macd'] > previous['macd'] else 0),
             'aceleração momentum': 5 if momentum['accelerating'] else (2 if momentum['acceleration'] > 0 else 0),
             'RSI': 10 if 50 <= fast['rsi'] <= 68 else (5 if 45 <= fast['rsi'] < 50 else 0),
-            'volume': _volume_points(fast['vol_ratio'], [(1.1, 10), (0.9, 7), (0.75, 4)]),
+            'penalidade RSI esticado': rsi_penalty,
+            'volume': trend_volume_points,
             'confirmação 1h': 10 if trend_1h else (4 if not bearish_1h else 0),
             'confirmação 4h': 15 if trend_4h else (7 if not bearish_4h else 0),
         }
@@ -202,7 +218,8 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
             'MACD': 10 if fast['macd'] > fast['signal'] else (4 if fast['macd'] > previous['macd'] else 0),
             'aceleração momentum': 5 if momentum['accelerating'] else (2 if momentum['acceleration'] > 0 else 0),
             'RSI': 10 if 50 <= fast['rsi'] <= 68 else (5 if 45 <= fast['rsi'] < 50 else 0),
-            'volume': _volume_points(fast['vol_ratio'], [(1.1, 10), (0.9, 7), (0.75, 4)]),
+            'penalidade RSI esticado': rsi_penalty,
+            'volume': trend_volume_points,
             f'confirmação {confirm_fast_label}': 25 if trend_1h else (10 if not bearish_1h else 0),
         }
         breakout_confirm = {f'confirmação {confirm_fast_label}': 25 if trend_1h else 0}
@@ -210,10 +227,11 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
 
     breakout_parts = {
         'rompimento': 30 if breakout else 0,
-        'volume': _volume_points(fast['vol_ratio'], [(1.5, 25), (1.3, 20), (1.1, 12), (0.9, 5)]),
+        'volume': breakout_volume_points,
         'MACD': 10 if fast['macd'] > fast['signal'] else 0,
         **breakout_confirm,
         'RSI': 10 if 52 <= fast['rsi'] <= 72 else (5 if 48 <= fast['rsi'] < 52 else 0),
+        'penalidade RSI esticado': rsi_penalty,
     }
 
     # Reversal uses its own confirmation logic; no breakout-style volume requirement.
@@ -226,7 +244,7 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
         'MACD melhorando': 5 if momentum_improving else 0,
         'aceleração momentum': 5 if momentum['accelerating'] else (2 if momentum['acceleration'] > 0 else 0),
         'divergência altista RSI': 10 if bullish_divergence else 0,
-        'volume': _volume_points(fast['vol_ratio'], [(1.1, 10), (0.9, 7), (0.7, 4)]),
+        'volume': reversal_volume_points,
         **reversal_confirm,
     }
 
@@ -234,16 +252,23 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
     scores = {name: _clamp(sum(values.values())) for name, values in parts.items()}
 
     # Evaluate each strategy's hard conditions independently. A high score in
-    # one setup must not hide another setup that is both valid and above 75.
-    common_confirmation_ok = not bearish_1h and not bearish_4h
+    # one setup must not hide another setup that is valid and above MIN_SCORE.
+    # Swing: 4h is the principal structural filter; a bearish daily trend
+    # reduces score but is not an automatic veto. Position retains daily
+    # structure plus weekly confirmation. The 1m monitor is alert-only and
+    # cannot veto Swing based on 1m volume.
+    common_confirmation_ok = (not bearish_4h) if mode == "SWING" else (not bearish_1h and not bearish_4h)
+    trend_volume_ok = monitor_only or fast['vol_ratio'] >= 0.75
+    breakout_volume_ok = monitor_only or fast['vol_ratio'] >= 1.2
+    breakout_confirmation_ok = (not bearish_4h) if mode == "SWING" else (trend_1h and not bearish_4h)
     strategy_checks = {
-        'TENDÊNCIA': fast['vol_ratio'] >= 0.75 and common_confirmation_ok,
-        'ROMPIMENTO': breakout and fast['vol_ratio'] >= 1.2 and trend_1h and not bearish_4h,
+        'TENDÊNCIA': trend_volume_ok and common_confirmation_ok and not rsi_exhaustion,
+        'ROMPIMENTO': breakout and breakout_volume_ok and breakout_confirmation_ok and not rsi_exhaustion,
         'REVERSÃO': (fast['rsi'] <= 45 and recovery and
                      (rsi_rising or momentum_improving) and common_confirmation_ok),
     }
     strategy_eligibility = {
-        name: bool(scores[name] >= 75 and strategy_checks[name] and atr > 0 and fast['rsi'] < 75)
+        name: bool(scores[name] >= MIN_SCORE and strategy_checks[name] and atr > 0)
         for name in scores
     }
     # Prefer an actually eligible setup over a higher-scoring but blocked one.
@@ -256,30 +281,30 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
         regime += ' / VOLATILIDADE ELEVADA'
 
     blockers = []
-    if bearish_1h:
-        blockers.append(f'tendência de {confirm_fast_label} contrária')
+    if mode == "POSITION" and bearish_1h:
+        blockers.append('tendência semanal contrária')
     if mode == "DAY" and bearish_4h:
         blockers.append("tendência de 4h contrária")
     if mode in {"SWING", "POSITION"} and bearish_4h:
         blockers.append("estrutura decisória contrária")
-    if fast['rsi'] >= 75:
-        blockers.append('RSI elevado: risco de entrada esticada')
-    if strategy == 'TENDÊNCIA' and fast['vol_ratio'] < 0.75:
-        blockers.append('volume muito fraco para tendência')
+    if rsi_exhaustion:
+        blockers.append('RSI extremo acompanhado de perda de momentum: possível exaustão')
+    if strategy == 'TENDÊNCIA' and fast['vol_ratio'] < 0.75 and not monitor_only:
+        blockers.append('volume insuficiente no timeframe decisório para tendência')
     if strategy == 'ROMPIMENTO':
         if not breakout: blockers.append('rompimento ainda não confirmado')
-        if fast['vol_ratio'] < 1.2: blockers.append('rompimento exige volume mínimo de 1,20x')
-        if not trend_1h: blockers.append(f'rompimento exige confirmação de {confirm_fast_label}')
+        if fast['vol_ratio'] < 1.2 and not monitor_only: blockers.append('rompimento exige volume mínimo de 1,20x no timeframe decisório')
+        if mode == "POSITION" and not trend_1h: blockers.append(f'rompimento exige confirmação de {confirm_fast_label}')
     if strategy == 'REVERSÃO':
         if fast['rsi'] > 45: blockers.append('RSI ainda não indica sobrevenda suficiente')
         if not recovery: blockers.append('candle ainda não confirma recuperação compradora')
         if not rsi_rising and not momentum_improving: blockers.append('momentum ainda não confirma reversão')
 
-    if score < 75:
-        blockers.append(f'score abaixo do mínimo por {75 - int(round(score))} pontos')
+    if score < MIN_SCORE:
+        blockers.append(f'score abaixo do mínimo por {MIN_SCORE - int(round(score))} pontos')
 
     eligible = strategy_eligibility[strategy]
-    pre_entry = 60 <= score < 75 and atr > 0 and fast['rsi'] < 75
+    pre_entry = 60 <= score < MIN_SCORE and atr > 0
     pre_entry_reasons = []
     if pre_entry:
         if not momentum['accelerating']:
@@ -288,15 +313,23 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
             pre_entry_reasons.append('aguardando MACD acima da linha de sinal')
         if strategy == 'REVERSÃO' and not (recovery and (rsi_rising or momentum_improving or bullish_divergence)):
             pre_entry_reasons.append('aguardando confirmação de recuperação')
-        if not trend_1h:
-            pre_entry_reasons.append(f'aguardando confirmação positiva em {confirm_fast_label}')
-        if mode == "DAY" and not trend_4h:
-            pre_entry_reasons.append('aguardando confirmação positiva em 4h')
+        if mode == "POSITION" and not trend_1h:
+            pre_entry_reasons.append('aguardando confirmação positiva em 1w')
+        if mode == "SWING" and bearish_1h:
+            pre_entry_reasons.append('tendência diária contrária: contexto desfavorável, não veto isolado')
         if mode in {"SWING", "POSITION"} and not trend_4h:
             pre_entry_reasons.append('aguardando estrutura positiva no timeframe decisório')
         if not pre_entry_reasons:
             pre_entry_reasons.append('score próximo do mínimo; aguardando novo candle fechado')
-    reasons = [f"volume {fast['vol_ratio']:.4f}x: {'adequado' if fast['vol_ratio'] >= 0.75 else 'fraco'} para a estratégia"]
+    if monitor_only:
+        volume_reason = f"volume 1m {fast['vol_ratio']:.4f}x: informativo; não bloqueia Swing isoladamente"
+    else:
+        volume_reason = f"volume {fast['vol_ratio']:.4f}x: {'adequado' if fast['vol_ratio'] >= 0.75 else 'fraco'} no timeframe decisório"
+    reasons = [volume_reason]
+    if rsi_penalty < 0:
+        reasons.append(f'RSI esticado: penalidade de {abs(rsi_penalty)} pontos; não é bloqueio automático')
+    if mode == "SWING" and bearish_1h:
+        reasons.append('tendência diária contrária: fator de contexto/penalização, não veto isolado')
     if trend_1h: reasons.append(f'timeframe de {confirm_fast_label} confirma tendência positiva')
     if trend_4h:
         reasons.append(f'estrutura decisória {"4h" if mode == "SWING" else "1d"} positiva' if mode in {"SWING", "POSITION"}
@@ -311,13 +344,16 @@ def evaluate(asset, frame_15m, frame_1h, frame_4h=None, mode="SWING"):
         'scores': scores, 'score_parts': parts, 'strategy_eligibility': strategy_eligibility, 'eligible': eligible,
         'reasons': list(dict.fromkeys(reasons)), 'blockers': blockers,
         'breakout': breakout, 'atr_pct': atr_pct,
-        'score_gap': max(0, 75 - int(round(score))),
+        'score_gap': max(0, MIN_SCORE - int(round(score))),
         'trend_15m': trend_15 if mode == 'DAY' else None, 'trend_1h': trend_1h if mode == 'DAY' else None,
         'trend_4h': trend_4h, 'trend_daily': trend_1h if mode == 'SWING' else None,
         'trend_weekly': trend_1h if mode == 'POSITION' else None, 'strategy_mode': mode,
         'volume_ratio': fast['vol_ratio'],
         'momentum': momentum,
         'bullish_divergence': bullish_divergence,
+        'rsi_penalty': rsi_penalty, 'rsi_exhaustion': rsi_exhaustion,
+        'bearish_daily': bool(bearish_1h) if mode == 'SWING' else None,
+        'bearish_4h': bool(bearish_4h), 'signal_context': signal_context,
         'pre_entry': pre_entry,
         'pre_entry_reasons': pre_entry_reasons,
     }

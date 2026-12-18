@@ -30,7 +30,7 @@ class Opportunities2111Tests(unittest.TestCase):
     def test_adaptive_snapshot_imports_weekly_resampler_and_evaluates_all_assets(self):
         frame4h = self._frame(250, "4h")
         frame1d = self._frame(600, "1D")
-        def fake_evaluate(asset, fast, slow, confirm, mode):
+        def fake_evaluate(asset, fast, slow, confirm, mode, **kwargs):
             return {"eligible": False, "score": 40, "strategy": "TEST"}
         frame1m = self._frame(100, "1min")
         with patch.object(bot, "market_snapshot", side_effect=[
