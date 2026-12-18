@@ -1,32 +1,43 @@
-# DomBot Intelligence 2.12.9 — Independent Signals & Equal Consensus
+# DomBot Intelligence 2.12.9 — Global Market Data Audit (PAPER)
 
 ## Objetivo
-Evoluir o consenso igualitário da 2.12.8: Hyperliquid, Binance e Coinbase continuam consultadas em paralelo e com o mesmo peso, mas agora cada mercado calcula seus próprios indicadores e scores antes da consolidação. O bot não calcula indicadores técnicos sobre um candle sintético como fonte única de sinal.
+Adicionar CoinGecko e CoinMarketCap como fontes externas de contexto e auditoria para SOL, HYPE e BTC. A camada é estritamente informativa e independente do motor Swing/Position.
 
-## Mudanças
-- Indicadores, regimes, scores por estratégia, volume relativo e elegibilidade são calculados separadamente em cada uma das três exchanges. O volume relativo próprio de cada mercado participa do seu score; volumes absolutos nunca são somados.
-- Cada fonte contribui com exatamente 1/3. O score consolidado de cada estratégia é a média aritmética dos três scores independentes; votos de elegibilidade são contados sem reponderação.
-- Consenso FORTE: as três fontes consideram a estratégia elegível e o score médio é pelo menos 75.
-- Consenso MODERADO: duas fontes consideram a estratégia elegível, score médio mínimo 80 e a terceira fonte não apresenta regime baixista. O score mínimo regular permanece 75; o patamar 80 é a confirmação adicional do cenário 2/3.
-- Menos de duas fontes elegíveis não autoriza entrada. Nenhuma fonte recebe peso maior e nenhuma fonte é descartada silenciosamente.
-- Medianas de indicadores são usadas apenas para exibição consolidada; não substituem nem recalculam os scores independentes.
-- O candle de referência usa abertura/fechamento médios e envelope conservador de máxima/mínima (máxima mais alta e mínima mais baixa entre as fontes) para o monitor de stops/alvos; não alimenta indicadores estratégicos.
-- Divergência atual entre fontes acima do limite bloqueia a leitura. Divergências antigas e dos últimos três candles são reportadas como diagnóstico, sem bloquear automaticamente um candle atual válido.
-- Limite de divergência configurável por ativo/timeframe via `MAX_CROSS_SOURCE_DIVERGENCE_PCT_<ATIVO>_<TIMEFRAME>`; o padrão permanece 1,00% até haver telemetria PAPER suficiente para calibração empírica.
-- Qualidade de execução PAPER usa os três livros em paralelo, exige disponibilidade, spread e profundidade aceitáveis em todos; preço de compra simulado usa a média igualitária dos asks e venda usa a média igualitária dos bids, com slippage conservador baseado no pior spread.
-- `/oportunidades`, `/diagnostico` e `/diagnostico_motor` exibem nível de consenso, votos e score/RSI/volume de cada exchange.
+## Implementação
+- Novo módulo `app/global_market.py` consulta CoinGecko `/coins/markets` e CoinMarketCap `/v3/cryptocurrency/quotes/latest` em uma chamada agrupada por provedor para os três ativos.
+- CoinMarketCap usa a rota pública sem chave (`/public-api`) quando `CMC_API_KEY` não está configurada; se a chave estiver configurada, usa a rota Pro.
+- CoinGecko aceita `COINGECKO_API_KEY` opcional no cabeçalho `x-cg-demo-api-key`; se não houver chave, tenta o endpoint público e registra eventual indisponibilidade sem interromper o bot.
+- CMC IDs fixos e verificados: BTC 1, SOL 5426 e HYPE 32196. CoinGecko IDs: bitcoin, solana e hyperliquid.
+- Dados coletados: preço, volume agregado de 24h, market cap, variações 24h/7d quando fornecidas e timestamps da fonte. CMC também registra volume reportado e decomposição CEX/DEX quando retornados.
+- Compara preços CoinGecko x CMC e, quando disponível, contra o snapshot local de 1m já validado por Hyperliquid/Binance/Coinbase. A referência local é apenas lida do SQLite; nenhuma consulta adicional ao motor de execução é disparada.
+- Divergência de preço acima de 1% é sinalizada para auditoria. Divergência de volume agregado é apenas informativa, pois as metodologias e a cobertura de mercados podem diferir.
+- Snapshot persistido em chaves SQLite (`global_market_last_snapshot`, `global_market_last_status`, `global_market_last_checked_at`); nenhuma alteração de esquema, carteira, trades ou posições.
+- Novo comando Telegram `/global`, status resumido em `/saude` e coleta automática independente a cada 15 minutos.
+- Requisições executadas fora do event loop do Telegram, com timeout, cache e tratamento isolado de falhas por provedor.
 
-## Preservação
-- PAPER exclusivo; spot sem alavancagem.
-- Swing + Position; Day Trade desativado.
-- Universo SOL/HYPE/BTC preservado.
-- Parâmetros de risco, alocação, limite de posições, score mínimo regular, RR, saldos, posições e histórico não são resetados nem migrados destrutivamente.
-- O SQLite persistente em `/data/dombot.sqlite3` não é incluído no pacote.
-- Nenhum endpoint de envio de ordens reais foi adicionado.
+## Limites deliberados
+- CoinGecko e CoinMarketCap podem agregar mercados sobrepostos; não são tratados como confirmações estatísticas independentes.
+- Volume global de 24h não substitui volume por candle 4h/1d nem volume de uma exchange específica.
+- Nenhum dado global entra em indicadores, score, elegibilidade, sizing, preços de execução, stops, alvos ou risco.
+- Falha, rate limit ou dado desatualizado de qualquer agregador não bloqueia nem autoriza operação.
+- PAPER permanece obrigatório; Day Trade permanece desativado.
+
+## Variáveis opcionais
+- `COINGECKO_API_KEY`: chave Demo/Premium da CoinGecko, se disponível.
+- `CMC_API_KEY`: chave Pro da CoinMarketCap; opcional porque a integração possui rota pública keyless para `quotes/latest`.
+- `GLOBAL_MARKET_CACHE_TTL_SECONDS` (padrão 900), `GLOBAL_MARKET_MAX_AGE_SECONDS` (padrão 3600) e `GLOBAL_MARKET_PRICE_DIVERGENCE_PCT` (padrão 1.0).
+
+## Comandos e agendamento
+- `/global`: força uma coleta e mostra os dados e divergências.
+- `/saude`: informa status e idade do último snapshot sem forçar chamadas externas.
+- Coleta automática independente a cada 900 segundos; não compartilha locks nem altera a cadência do motor estratégico.
+
+## Migração e deploy
+- Sem migração de schema SQLite.
+- Preservar `/data/dombot.sqlite3`, variáveis existentes, carteira e histórico. Não apagar o Persistent Disk.
+- Não habilitar execução real.
 
 ## Validação local
-- `python -m compileall -q app tests`
-- `PYTHONPATH=. python -m pytest -q`
-- Integridade do ZIP verificada com `unzip -t`.
-
-**PAPER ONLY. Não habilitar execução real.**
+- `python -m compileall -q app tests`: concluído sem erros.
+- `python -m pytest -q`: **216 passed**.
+- Testes cobrem parsing CoinGecko, formatos de resposta CMC V3/legado, comparação simétrica de preço, divergência de volume somente informativa e rota pública keyless CMC.

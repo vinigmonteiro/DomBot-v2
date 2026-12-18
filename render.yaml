@@ -19,3 +19,7 @@ services:
         sync: false
       - key: BEA_API_KEY
         sync: false
+      - key: COINGECKO_API_KEY
+        sync: false
+      - key: CMC_API_KEY
+        sync: false

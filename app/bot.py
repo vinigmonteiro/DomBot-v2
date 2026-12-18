@@ -1,4 +1,5 @@
 from telegram import Update
+import asyncio
 from telegram.ext import Application,CommandHandler,ContextTypes
 from datetime import time, datetime, timedelta
 import logging
@@ -1098,6 +1099,29 @@ async def _monitor_locked(c):
             logger.exception("Ciclo PAPER concluído, mas falhou o envio da notificação Telegram.")
 
 
+async def global_market(u, c):
+    """Read-only CoinGecko/CoinMarketCap audit; never feeds strategy decisions."""
+    if not await guard(u):
+        return
+    from .global_market import collect_global_market, format_global_market
+    try:
+        snapshot = await asyncio.to_thread(collect_global_market, force=True)
+        await send_report_chunks(u.message.reply_text, format_global_market(snapshot))
+    except Exception as exc:
+        logger.exception("Falha no comando de auditoria global")
+        await u.message.reply_text(f"⚠️ Auditoria global não concluída: {type(exc).__name__}: {exc}")
+
+
+async def global_market_monitor(c):
+    """Scheduled read-only market-data audit, isolated from the strategy engine."""
+    try:
+        from .global_market import collect_global_market
+        snapshot = await asyncio.to_thread(collect_global_market, force=False)
+        logger.info("Auditoria global concluída: status=%s fontes=%s/2.", snapshot.get("status"), snapshot.get("providers_ok"))
+    except Exception:
+        logger.exception("Falha no agendamento da auditoria global; motor estratégico não afetado.")
+
+
 async def saude(u, c):
     """Diagnóstico operacional, incluindo execução do motor e snapshots."""
     if not await guard(u):
@@ -1221,6 +1245,20 @@ async def saude(u, c):
         macro_error = get("macro_last_error")
         if macro_error:
             lines.append(f"⚠️ Último detalhe de falha macro persistido: {macro_error}")
+    try:
+        from .global_market import last_global_market_snapshot
+        global_snapshot = last_global_market_snapshot()
+        if global_snapshot:
+            global_age = _age_label(global_snapshot.get("checked_at"))
+            lines.append(
+                f"🌍 Auditoria global CoinGecko/CMC: {global_snapshot.get('status', 'N/D')} | "
+                f"fontes {global_snapshot.get('providers_ok', 0)}/2 | última coleta {global_age} "
+                f"(somente informativa; não altera sinais ou risco)"
+            )
+        else:
+            lines.append("🌍 Auditoria global CoinGecko/CMC: ainda sem coleta; monitor independente agendado.")
+    except Exception as exc:
+        lines.append(f"🌍 Auditoria global CoinGecko/CMC: indisponível ({type(exc).__name__}).")
     latest_snapshot = score_history(None, 1)
     snapshot_stamp = _format_brasilia(latest_snapshot[0]["ts"]) if latest_snapshot else "nenhum"
     minute_stamp = get("minute_monitor_last_at")
@@ -1375,6 +1413,7 @@ async def comandos(u, c):
         ("/comandos", "Exibe esta lista de comandos e suas descrições."),
         ("/status", "Mostra se o motor está ativo ou pausado e resume a carteira."),
         ("/saude", "Verifica fontes de mercado, candles, ciclos automáticos, snapshots e Telegram; horários em Brasília."),
+        ("/global", "Consulta a auditoria externa CoinGecko + CoinMarketCap: preço, volume 24h, market cap e divergências; somente informativa."),
         ("/carteira", "Mostra patrimônio estimado, caixa e distribuição dos ativos da carteira PAPER."),
         ("/mercado", "Mostra a última leitura validada de preços, com atualização a cada minuto."),
         ("/oportunidades", "Mostra scores, estratégias dominantes, filtros e bloqueios de entrada para SOL, HYPE e BTC."),
@@ -1408,7 +1447,7 @@ def build():
     if not TOKEN or not ALLOWED: raise RuntimeError("Configure TELEGRAM_BOT_TOKEN e TELEGRAM_ALLOWED_USER_IDS.")
     init(); app=Application.builder().token(TOKEN).build()
     handlers={"start":start,"comandos":comandos,"status":status,"carteira":carteira,"mercado":mercado,
-              "operacoes":operacoes,"resultado":resultado,"relatorio":relatorio,"saude":saude,
+              "operacoes":operacoes,"resultado":resultado,"relatorio":relatorio,"saude":saude,"global":global_market,
               "risco":risco,"pausar":pausar,"retomar":retomar,
               "oportunidades":oportunidades,"estrategia":estrategia,"diagnostico":diagnostico,
               "desempenho":desempenho,"evolucao":evolucao,"macro":macro,"noticias":noticias,"diagnostico_motor":diagnostico_motor,
@@ -1429,6 +1468,8 @@ def build():
     put("engine_cycle_interval_seconds", ENGINE_CYCLE_INTERVAL_SECONDS)
     put("engine_scheduler_registered_at", datetime.now(timezone).isoformat())
     logger.info("Ciclo de execução estratégica Swing/Position (entradas) agendado: primeira execução em 10s; repetição a cada %ss; scanner de oportunidades segue independente a cada 60s.", ENGINE_CYCLE_INTERVAL_SECONDS)
+    app.job_queue.run_repeating(global_market_monitor, interval=900, first=45, name="global_market_data_audit")
+    logger.info("Auditoria externa CoinGecko/CoinMarketCap PAPER-only agendada: primeira execução em 45s; repetição a cada 900s; sem influência no motor estratégico.")
     now = datetime.now(timezone)
     next_hour = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
     seconds_until_next_hour = max(1.0, (next_hour - now).total_seconds())

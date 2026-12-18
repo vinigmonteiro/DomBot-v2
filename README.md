@@ -1,4 +1,15 @@
-# DomBot Intelligence 2.12.8 — Controlled Entry Flexibility / Swing & Position / PAPER ONLY
+# DomBot Intelligence 2.12.9 — Global Market Data Audit / Swing & Position / PAPER ONLY
+
+## Auditoria global CoinGecko + CoinMarketCap (2.12.9)
+- Nova camada somente informativa para SOL, HYPE e BTC: preço, volume agregado de 24h, market cap, variação 24h/7d e timestamps, conforme disponibilidade de cada API.
+- Compara CoinGecko x CoinMarketCap e, quando o snapshot local de 1m está fresco, compara também com o preço validado pelas fontes operacionais existentes.
+- CoinMarketCap usa IDs estáveis (BTC 1, SOL 5426, HYPE 32196) e rota pública keyless para `quotes/latest` quando `CMC_API_KEY` não está configurada. A chave Pro é opcional.
+- CoinGecko aceita `COINGECKO_API_KEY` opcional (Demo/Premium). Sem chave, a consulta pública é tentada e eventual bloqueio/rate limit é registrado como indisponibilidade parcial.
+- `/global` força auditoria; `/saude` mostra o estado do último snapshot. Coleta automática independente a cada 15 minutos.
+- Volume agregado 24h é contextual, não substitui volume por candle 4h/1d nem volume de exchange. Agregadores podem compartilhar mercados e não contam como confirmações independentes.
+- Nenhum dado global altera score, elegibilidade, preço de execução, sizing, stop, alvo, risco ou decisões Swing/Position. Falha dos agregadores não bloqueia nem autoriza entradas.
+- Sem migração de schema; snapshot persistido em chaves de estado SQLite. Preservar `/data/dombot.sqlite3` e o Persistent Disk.
+
 
 
 ## Correções de auditoria do backtest (2.12.3)
